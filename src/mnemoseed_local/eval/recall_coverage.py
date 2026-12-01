@@ -16,22 +16,28 @@ copy and classified by the stage that loses it:
   candidate and it cleared the floor, so the collapse is the only term left
   that could have removed it;
 - ``RANK_CAPPED``: the source cleared the floor and the collapse could not be
-  the sole cause, and the assembler's top-k slots were already full;
+  the sole cause, and the cap was full at the end of the gate, so the source
+  was refused by the cap or by the token budget;
 - ``BUDGET_KILLED``: the source cleared the floor and the collapse could not
-  be the sole cause, a top-k slot was still free, so the gate's remaining
-  term (the token budget) rejected it.
+  be the sole cause, and a top-k slot was still free at the end of the gate,
+  so the gate's remaining term (the token budget) rejected it.
 
 Every bucket is read from evidence the wire records per probe: the similarity
 floor is tested on the measured source score, the collapse and the floor read
 their own coverage counters (a zero count proves the term did not fire), and
-the gate's top-k term is tested against the served slot count. The wire
-reports the collapse as a per-query count and never the collapsed ids, so a
-collapse is attributed only when ``dedup_collapsed > 0`` and
-``dropped_count == 0``: with a rejection on the same query the source itself
-may be one of the gate's casualties, and the ladder falls through to the gate
-buckets. A source whose own score is below the floor without a recorded
-rejection is not attributed to the floor either; it falls through to the gate
-buckets, because the hybrid admits a rescued pin past the floor.
+the gate's two terms are separated by the served slot count as the gate left
+it. That count only grows, so an end count below top-k proves a slot was free
+at the source's own turn (the cap could not have refused it, and the budget
+did); an end count at top-k is consistent with the cap refusing it and with
+the budget refusing it before cheaper candidates refilled the slots, so the
+bucket states that end state and claims no more. The wire reports the collapse
+as a per-query count and never the collapsed ids, so a collapse is attributed
+only when ``dedup_collapsed > 0`` and ``dropped_count == 0``: with a rejection
+on the same query the source itself may be one of the gate's casualties, and
+the ladder falls through to the gate buckets. A source whose own score is
+below the floor without a recorded rejection is not attributed to the floor
+either; it falls through to the gate buckets, because the hybrid admits a
+rescued pin past the floor.
 
 The probe plan is the baseline's own (same seed, 30 paraphrase + 30 exact from
 the stratified order); the disjoint family is planned for the invariant checks
@@ -53,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import random
 import sys
@@ -72,6 +79,7 @@ from mnemoseed_local.eval.corpus_baseline import (
     _SOURCE_FAMILIES,
     _TOP_K,
     Probe,
+    ProbePlan,
     _chunk_epoch,
     _corpus_totals,
     _family_quotas,
@@ -140,8 +148,16 @@ _REASON_SERVED = "served"
 _REASON_WINDOW = "window"
 _REASON_FLOOR = "similarity-floor"
 _REASON_DEDUP = "exact-duplicate"
-_REASON_TOPK = "top-k-cap"
+_REASON_TOPK = "top-k-cap-or-budget"
 _REASON_BUDGET = "token-budget"
+
+#: The wire counters the ladder reads: a missing one would read as zero, so
+#: each set is refused rather than defaulted. The coverage block carries the
+#: funnel terms; the recall payload carries the gate's own admission numbers.
+_COVERAGE_COUNTERS: frozenset[str] = frozenset(
+    {"pool_size", "vector_hits", "graph_hits", "floor_dropped", "dedup_collapsed"}
+)
+_GATE_COUNTERS: frozenset[str] = frozenset({"dropped_count", "tokens_used", "budget_tokens"})
 
 #: The boot artifacts an earlier daemon run leaves in the copy: the durable log
 #: and its one-generation archive are the only files the daemon writes there.
@@ -172,6 +188,10 @@ _DISCLOSURES: tuple[str, ...] = (
     "candidate's similarity at the deepest measured window.",
     "the collapse is attributed only when the wire records a collapse and no admission "
     "rejection on the same query; the wire reports a per-query count and never the ids.",
+    "the top-k bucket is an end-of-gate slot state, so it separates the cap from the token "
+    "budget only in one direction: counts grow, so a source the budget refused can be followed "
+    "by cheaper candidates that refill the cap, and token cost varies with the text (roughly "
+    "one token per character of CJK against one per four characters of English).",
     "the embedder identity is read before and after the run, because a downloaded cache is "
     "materialized at first embed; a cache that differs between the two reads is flagged.",
 )
@@ -197,7 +217,8 @@ class FunnelResult:
 
     ``served_rank`` and ``served_count`` are the chunk entries the hit rate
     reads; ``served_entries`` counts entries of every kind, which is what the
-    assembler's top-k cap fills.
+    assembler's top-k cap fills, and ``cap_full_at_end`` is that count against
+    ``top_k`` once the gate has walked the pool.
     """
 
     probe_id: str
@@ -223,6 +244,7 @@ class FunnelResult:
     served_count: int
     served_entries: int
     top_k: int
+    cap_full_at_end: bool
     floor_dropped: int
     dedup_collapsed: int
     tokens_used: int
@@ -309,25 +331,52 @@ def _require_unwritten_copy(home: Path, *, marker_root: Path | None = None) -> d
     }
 
 
-def _embedder_state(home: Path, staged: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def _identity_index(state: Mapping[str, Any] | None) -> dict[tuple[str, int, int], str]:
+    """The (name, size, stamp) -> digest pairs an earlier identity read
+    established, so an unchanged artifact is not hashed a second time."""
+    index: dict[tuple[str, int, int], str] = {}
+    for row in cast(Sequence[Mapping[str, Any]], (state or {}).get("rows") or ()):
+        index[(str(row["name"]), int(row["bytes"]), int(row["mtime_ns"]))] = str(row["sha256"])
+    return index
+
+
+def _embedder_state(
+    home: Path,
+    staged: Mapping[str, Any] | None = None,
+    *,
+    known: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """The embedder artifacts on disk now, by name, and a hash over their
     name/bytes pairs: the identity the record attributes the run to. A cache the
-    staging call shipped hands over its digests rather than being re-hashed."""
+    staging call shipped hands over its digests rather than being re-hashed, and
+    an artifact whose name, size and stamp still match an earlier read reuses
+    that digest instead of re-reading a multi-gigabyte file."""
     target = home / "models" / "bge-m3"
     delivered = {
         str(row["name"]): row
         for row in cast(Sequence[Mapping[str, Any]], (staged or {}).get("files") or ())
         if "sha256" in row
     }
-    rows = [
-        {
-            "name": name,
-            "bytes": (target / name).stat().st_size,
-            "sha256": delivered[name]["sha256"] if name in delivered else _sha256_file(target / name),
-        }
-        for name in _MODEL_ARTIFACTS
-        if (target / name).is_file()
-    ]
+    reusable = _identity_index(known)
+    rows: list[dict[str, Any]] = []
+    for name in _MODEL_ARTIFACTS:
+        path = target / name
+        if not path.is_file():
+            continue
+        stat = path.stat()
+        digest = (
+            delivered[name]["sha256"]
+            if name in delivered
+            else reusable.get((name, stat.st_size, stat.st_mtime_ns))
+        )
+        rows.append(
+            {
+                "name": name,
+                "bytes": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "sha256": digest if digest is not None else _sha256_file(path),
+            }
+        )
     aggregate = hashlib.sha256()
     for row in rows:
         aggregate.update(f"{row['name']}:{row['sha256']}\n".encode("ascii"))
@@ -335,6 +384,7 @@ def _embedder_state(home: Path, staged: Mapping[str, Any] | None = None) -> dict
         "model": "bge-m3",
         "artifacts": len(rows),
         "files": [str(row["name"]) for row in rows],
+        "rows": rows,
         "version": f"bge-m3@{aggregate.hexdigest()[:16]}" if rows else None,
     }
 
@@ -365,9 +415,10 @@ def _staging_after_run(staging: Mapping[str, Any], home: Path) -> dict[str, Any]
     """The staging record plus a second read of the embedder cache: the download
     path materializes the artifacts at first embed, so the identity read before
     the run is empty there, and a cache that moved between the two reads is
-    flagged rather than reported as one embedder."""
+    flagged rather than reported as one embedder. The second read reuses the
+    digests of every artifact the first read already identified."""
     before = cast(Mapping[str, Any], staging["embedder"])
-    after = _embedder_state(home)
+    after = _embedder_state(home, known=before)
     before_version = before.get("version")
     record = dict(staging)
     record["after_run"] = {
@@ -443,10 +494,16 @@ def _search_hits(
 
 def _settle_reinforcement(rig: SweepRig, timeout: float = 15.0) -> bool:
     """Drain the daemon's background reinforcement queue so the store state the
-    next measurement reads is stable rather than racing the worker."""
+    next measurement reads is stable rather than racing the worker. A coroutine
+    flush answers with an unawaited object instead of an answer, which reads as
+    drained while the queue is still moving, so it is refused."""
     flush = getattr(getattr(rig.state, "memory", None), _FLUSH_ATTRIBUTE, None)
     if not callable(flush):
         raise RuntimeError(f"daemon memory service exposes no {_FLUSH_ATTRIBUTE}; membership is unstable")
+    if inspect.iscoroutinefunction(flush):
+        raise RuntimeError(
+            f"daemon memory service {_FLUSH_ATTRIBUTE} is a coroutine; a synchronous drain is required"
+        )
     return bool(flush(timeout=timeout))
 
 
@@ -472,10 +529,28 @@ class _SettleLog:
         }
 
 
+def _require_settled(record: Mapping[str, Any]) -> None:
+    """Refuse a run whose drain timed out: membership measured against a store
+    the queue was still moving is not comparable between probes."""
+    timeouts = int(record["timeouts"])
+    if timeouts:
+        raise RuntimeError(
+            f"{timeouts} of {record['flushes']} reinforcement drains timed out; the store was "
+            "moving while membership was measured"
+        )
+
+
 def _above_floor(score: float | None, floor: float) -> bool | None:
     """Whether a measured store similarity clears the hybrid's floor: the
     floor's own comparison, so equality admits."""
     return None if score is None else score >= floor
+
+
+def _cap_full_at_end(served_entries: int, top_k: int) -> bool:
+    """Whether the gate's top-k slots were full as the gate left them: the only
+    top-k evidence the wire carries, and it cannot separate a source the cap
+    refused from one the token budget refused before a cheaper refill."""
+    return served_entries >= top_k
 
 
 def _classify_fate(
@@ -497,6 +572,12 @@ def _classify_fate(
     rejected bucket is claimed only when its term left evidence on the wire; a
     gate bucket is claimed only when the earlier terms provably did not fire.
 
+    The gate's two terms are separated by the slot count the gate left behind.
+    That count only grows, so a count below ``top_k`` proves the cap was open at
+    the source's own turn and the budget refused it; a count at ``top_k`` may be
+    the cap refusing the source or the budget refusing it and cheaper candidates
+    refilling the slots afterwards, so the bucket names both.
+
     The collapse is claimed as the sole cause only when the wire recorded a
     collapse and the gate rejected nothing: the collapse is a per-query count,
     so a query that also dropped entries may have dropped this source itself.
@@ -509,17 +590,27 @@ def _classify_fate(
         return "FLOOR_KILLED", _REASON_FLOOR
     if dedup_collapsed > 0 and dropped_count == 0:
         return "DEDUP_COLLAPSED", _REASON_DEDUP
-    if served_entries >= top_k:
+    if _cap_full_at_end(served_entries, top_k):
         return "RANK_CAPPED", _REASON_TOPK
     return "BUDGET_KILLED", _REASON_BUDGET
 
 
-def _require_coverage_counters(coverage: Mapping[str, Any]) -> None:
-    """Refuse a wire payload that cannot feed the ladder: the gate buckets read
-    these counters, and a missing one would silently read as zero."""
-    missing = {"pool_size", "vector_hits", "graph_hits", "floor_dropped", "dedup_collapsed"} - set(coverage)
+def _require_evidence(payload: Mapping[str, Any], required: frozenset[str], scope: str) -> None:
+    """Refuse a wire payload that cannot feed the ladder: the ladder reads these
+    counters, and a missing one would silently read as zero."""
+    missing = required - set(payload)
     if missing:
-        raise RuntimeError(f"wire coverage is missing the fate evidence {sorted(missing)}")
+        raise RuntimeError(f"{scope} is missing the fate evidence {sorted(missing)}")
+
+
+def _require_coverage_counters(coverage: Mapping[str, Any]) -> None:
+    """Refuse a wire payload whose coverage block cannot feed the ladder."""
+    _require_evidence(coverage, _COVERAGE_COUNTERS, "wire coverage")
+
+
+def _require_gate_counters(memory: Mapping[str, Any]) -> None:
+    """Refuse a wire payload whose gate counters cannot feed the ladder."""
+    _require_evidence(memory, _GATE_COUNTERS, "wire recall")
 
 
 def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLog) -> FunnelResult:
@@ -531,6 +622,7 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
     served = _served_chunks(memory)
     coverage = dict(memory["coverage"])
     _require_coverage_counters(coverage)
+    _require_gate_counters(memory)
     settled = settle.settle(rig)
     window = _probe_window(config)
     store = cast(LanceDbEmbeddedStore, rig.state.stores.vector)
@@ -560,6 +652,8 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
 
     served_rank = next((entry.rank for entry in served if entry.chunk_id == source_id), None)
     served_entries = len(memory["entries"])
+    top_k = AssembleConfig().top_k
+    cap_full_at_end = _cap_full_at_end(served_entries, top_k)
     first_depth = next((measure.label for measure in depths if measure.present), None)
     above_floor = _above_floor(source_score, config.min_similarity)
     fate, reason = _classify_fate(
@@ -570,7 +664,7 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
         dedup_collapsed=int(coverage["dedup_collapsed"]),
         dropped_count=int(memory["dropped_count"]),
         served_entries=served_entries,
-        top_k=AssembleConfig().top_k,
+        top_k=top_k,
     )
     return FunnelResult(
         probe_id=probe.probe_id,
@@ -595,7 +689,8 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
         served_ids=tuple(entry.chunk_id for entry in served),
         served_count=len(served),
         served_entries=served_entries,
-        top_k=AssembleConfig().top_k,
+        top_k=top_k,
+        cap_full_at_end=cap_full_at_end,
         floor_dropped=int(coverage["floor_dropped"]),
         dedup_collapsed=int(coverage["dedup_collapsed"]),
         tokens_used=int(memory["tokens_used"]),
@@ -801,6 +896,19 @@ def _instrument_contract(config: HybridConfig) -> dict[str, Any]:
     }
 
 
+def _plan_record(plan: ProbePlan, run_families: Sequence[str]) -> dict[str, Any]:
+    """The probe plan as the record states it: what was planned, what the plan
+    selected, every planned family this run never measures, and the probes the
+    run performed."""
+    return {
+        "requested": _PLAN_PROBES,
+        "quotas": plan.quotas,
+        "selected": plan.selected,
+        "not_run": [family for family in _FAMILIES if family not in run_families],
+        "run": len(run_families),
+    }
+
+
 def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
     """One coverage pass over a corpus-copy home: the baseline's seeded probe
     plan, each probe's funnel measurement on the live daemon, the per-family
@@ -829,6 +937,8 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
         probes = [probe for probe in plan.probes if probe.family in _SOURCE_FAMILIES]
         results = [_funnel(rig, probe, config, settle) for probe in probes]
         settle.settle(rig)
+    settle_record = settle.record()
+    _require_settled(settle_record)
     families: dict[str, dict[str, Any]] = {}
     for family in _SOURCE_FAMILIES:
         family_results = [result for result in results if result.family == family]
@@ -844,13 +954,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
         "contract": contract,
         "model_staging": _staging_after_run(staging, home),
         "corpus": corpus,
-        "plan": {
-            "requested": _PLAN_PROBES,
-            "quotas": plan.quotas,
-            "selected": plan.selected,
-            "not_run": [family for family in _FAMILIES if family not in _SOURCE_FAMILIES],
-            "run": len(results),
-        },
+        "plan": _plan_record(plan, [result.family for result in results]),
         "method": {
             "served_window": _TOP_K,
             "depth_multipliers": list(_DEPTH_STEPS),
@@ -862,7 +966,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
             "fates": list(_FATES),
         },
         "windows": windows,
-        "settle": settle.record(),
+        "settle": settle_record,
         "verification": plan.verification,
         "families": families,
         "aggregate": _aggregate_metrics(families),

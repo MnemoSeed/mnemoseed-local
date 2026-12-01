@@ -10,12 +10,14 @@ artifact, no port.
 
 from __future__ import annotations
 
+import inspect
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -109,6 +111,10 @@ def _probe(**overrides: object) -> FunnelResult:
         "coverage": {},
     }
     defaults.update(overrides)
+    defaults.setdefault(
+        "cap_full_at_end",
+        cast(int, defaults["served_entries"]) >= cast(int, defaults["top_k"]),
+    )
     return FunnelResult(**defaults)  # type: ignore[arg-type]
 
 
@@ -206,8 +212,8 @@ def test_fate_a_collapse_alongside_gate_rejections_falls_through_to_the_gate() -
 
 
 def test_fate_rank_capped_stays_reachable_when_a_collapse_also_fired() -> None:
-    """The top-k term is tested whenever the collapse cannot be the sole
-    cause, so a query with both events still reports the cap."""
+    """The end-of-gate count is read whenever the collapse cannot be the sole
+    cause, so a query with both events still reports the cap bucket."""
     fate, reason = _classify_fate(
         served_rank=None,
         present_at_window=True,
@@ -218,10 +224,12 @@ def test_fate_rank_capped_stays_reachable_when_a_collapse_also_fired() -> None:
         served_entries=_TOP_K,
         top_k=_TOP_K,
     )
-    assert (fate, reason) == ("RANK_CAPPED", "top-k-cap")
+    assert (fate, reason) == ("RANK_CAPPED", "top-k-cap-or-budget")
 
 
 def test_fate_rank_capped_when_every_slot_is_taken() -> None:
+    """The bucket is the end-of-gate slot state, so its reason names both terms
+    the wire cannot separate."""
     fate, reason = _classify_fate(
         served_rank=None,
         present_at_window=True,
@@ -232,7 +240,26 @@ def test_fate_rank_capped_when_every_slot_is_taken() -> None:
         served_entries=_TOP_K,
         top_k=_TOP_K,
     )
-    assert (fate, reason) == ("RANK_CAPPED", "top-k-cap")
+    assert (fate, reason) == ("RANK_CAPPED", "top-k-cap-or-budget")
+
+
+def test_fate_a_full_end_count_does_not_pin_the_term_that_refused_the_source() -> None:
+    """Counts only grow, so the budget can refuse a source and cheaper
+    candidates can refill the cap afterwards: the bucket reports the state it
+    can read (full slots at the end of the gate) and never claims the cap did
+    the refusing."""
+    fate, reason = _classify_fate(
+        served_rank=None,
+        present_at_window=True,
+        above_floor=True,
+        floor_dropped=0,
+        dedup_collapsed=0,
+        dropped_count=3,
+        served_entries=_TOP_K + 1,
+        top_k=_TOP_K,
+    )
+    assert (fate, reason) == ("RANK_CAPPED", "top-k-cap-or-budget")
+    assert "cap" in reason and "budget" in reason
 
 
 def test_fate_budget_killed_when_the_gate_had_a_free_slot() -> None:
@@ -259,6 +286,13 @@ def test_fate_ladder_is_exactly_the_documented_four_buckets_plus_two() -> None:
         "BUDGET_KILLED",
     )
     assert _LOSS_FATES == ("POOL_MISS", "FLOOR_KILLED", "DEDUP_COLLAPSED", "RANK_CAPPED", "BUDGET_KILLED")
+
+
+def test_cap_full_at_end_reads_the_one_top_k_evidence_the_wire_carries() -> None:
+    assert coverage._cap_full_at_end(_TOP_K, _TOP_K) is True
+    assert coverage._cap_full_at_end(_TOP_K + 2, _TOP_K) is True
+    assert coverage._cap_full_at_end(_TOP_K - 1, _TOP_K) is False
+    assert coverage._cap_full_at_end(0, _TOP_K) is False
 
 
 def test_above_floor_is_inclusive_at_the_floor() -> None:
@@ -350,9 +384,14 @@ def _stub_state(memory: object, vector: object, embedder: object) -> SimpleNames
 
 
 def test_the_memory_service_defines_the_flush_the_instrument_calls() -> None:
-    """The instrument reads the service by attribute, so the attribute has to
-    exist on the real class, not only on a test double."""
-    assert callable(getattr(MemoryService, coverage._FLUSH_ATTRIBUTE, None))
+    """The instrument reads the service by attribute and calls it synchronously
+    with that keyword, so the real class has to carry that exact shape: a
+    renamed keyword raises at the first probe and a coroutine answers with an
+    unawaited object that every probe would read as settled."""
+    flush = getattr(MemoryService, coverage._FLUSH_ATTRIBUTE, None)
+    assert callable(flush)
+    assert not inspect.iscoroutinefunction(flush)
+    inspect.signature(flush).bind(None, timeout=15.0)
 
 
 def test_settle_reinforcement_reports_the_flushers_answer() -> None:
@@ -365,10 +404,31 @@ def test_settle_reinforcement_reports_the_flushers_answer() -> None:
     assert memory.calls == [15.0, 3.0]
 
 
+def test_settle_reinforcement_refuses_a_coroutine_flush() -> None:
+    """An unawaited coroutine object is truthy, so a coroutine flush would
+    record every probe as settled while the queue is still moving."""
+
+    class _AsyncMemory:
+        async def _flush_reinforcement(self, timeout: float = 15.0) -> bool:  # noqa: ASYNC109
+            return True
+
+    rig = SimpleNamespace(state=SimpleNamespace(memory=_AsyncMemory()))
+    with pytest.raises(RuntimeError, match="synchronous"):
+        _settle_reinforcement(rig)
+
+
 def test_settle_reinforcement_refuses_a_service_without_the_flush() -> None:
     rig = SimpleNamespace(state=SimpleNamespace(memory=object()))
     with pytest.raises(RuntimeError, match="reinforcement"):
         _settle_reinforcement(rig)
+
+
+def test_require_settled_refuses_a_run_whose_drain_timed_out() -> None:
+    """A timed-out drain leaves membership measured against a moving store, so
+    the run is refused rather than reported with a footnote."""
+    coverage._require_settled({"flushes": 3, "timeouts": 0, "final_settle": True})
+    with pytest.raises(RuntimeError, match="timed out"):
+        coverage._require_settled({"flushes": 3, "timeouts": 1, "final_settle": False})
 
 
 def test_settle_log_counts_the_flushes_it_performed() -> None:
@@ -506,7 +566,18 @@ def test_funnel_counts_every_slot_kind_against_the_top_k_cap() -> None:
     result = coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
     assert result.served_count == 2
     assert result.served_entries == 8
+    assert result.cap_full_at_end is True
     assert result.fate == "RANK_CAPPED"
+
+
+def test_funnel_records_an_open_cap_at_the_end_of_the_gate() -> None:
+    """A gate that left slots free cannot have refused the source at the cap,
+    and the record says so instead of leaving the reader to infer it."""
+    rig = _stub_rig(_wire_memory(["c1", "c2"]), [f"c{index}" for index in range(1, 31)], _StubMemory())
+    result = coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+    assert result.served_entries == 2
+    assert result.cap_full_at_end is False
+    assert result.fate == "BUDGET_KILLED"
 
 
 def test_funnel_refuses_a_probe_without_a_source_chunk() -> None:
@@ -532,6 +603,24 @@ def test_require_coverage_counters_refuses_a_payload_missing_any_term(missing: s
     payload.pop(missing)
     with pytest.raises(RuntimeError, match=rf"fate evidence \['{missing}'\]"):
         _require_coverage_counters(payload)
+
+
+@pytest.mark.parametrize("missing", ["dropped_count", "tokens_used", "budget_tokens"])
+def test_require_gate_counters_refuses_a_payload_missing_any_term(missing: str) -> None:
+    payload: dict[str, Any] = {"dropped_count": 0, "tokens_used": 100, "budget_tokens": 800}
+    payload.pop(missing)
+    with pytest.raises(RuntimeError, match=rf"fate evidence \['{missing}'\]"):
+        coverage._require_gate_counters(payload)
+
+
+def test_funnel_refuses_a_wire_that_drops_a_gate_counter() -> None:
+    """The gate counters are load-bearing: a wire without them must refuse
+    rather than raise a bare KeyError."""
+    memory = _wire_memory(["c1", "c2"])
+    del memory["budget_tokens"]
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    with pytest.raises(RuntimeError, match="budget_tokens"):
+        coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
 
 
 # ---------------------------------------------------------------- depth curve
@@ -594,7 +683,7 @@ def test_family_metrics_verdict_ranks_the_full_loss_ladder() -> None:
     results = [
         _probe(probe_id="a", fate="DEDUP_COLLAPSED", served_rank=None, reason="exact-duplicate"),
         _probe(probe_id="b", fate="DEDUP_COLLAPSED", served_rank=None, reason="exact-duplicate"),
-        _probe(probe_id="c", fate="RANK_CAPPED", served_rank=None, reason="top-k-cap"),
+        _probe(probe_id="c", fate="RANK_CAPPED", served_rank=None, reason="top-k-cap-or-budget"),
         _probe(probe_id="d", fate="SERVED", served_rank=2),
     ]
     metrics = _family_metrics("exact", results)
@@ -703,12 +792,33 @@ def test_instrument_contract_fails_loudly_when_the_hybrid_window_drifts() -> Non
         _instrument_contract(HybridConfig(vector_top_k=7))
 
 
+# ---------------------------------------------------------------- plan record
+
+
+def test_the_plan_record_names_every_planned_family_the_run_never_measures() -> None:
+    """The record states which planned family was skipped, computed from the
+    families actually run rather than asserted as a constant."""
+    plan = SimpleNamespace(
+        quotas={"paraphrase": 30, "exact": 30, "disjoint": 30},
+        selected={"paraphrase": 30, "exact": 30, "disjoint": 30},
+    )
+    record = coverage._plan_record(plan, ["paraphrase", "exact", "paraphrase"])
+    assert record["not_run"] == ["disjoint"]
+    assert record["run"] == 3
+    assert record["quotas"] == plan.quotas
+    assert record["selected"] == plan.selected
+    assert coverage._plan_record(plan, list(coverage._FAMILIES))["not_run"] == []
+
+
 # ---------------------------------------------------------------- module surface
 
 
-def test_the_module_docstring_is_ascii() -> None:
+def test_the_module_source_is_ascii() -> None:
+    """The pin reads the file, not only the docstring object: an en dash in a
+    comment is just as far outside the public surface's encoding."""
     assert coverage.__doc__ is not None
-    assert coverage.__doc__.isascii()
+    source = Path(coverage.__file__).read_text(encoding="utf-8")
+    assert source.isascii()
 
 
 def test_the_module_docstring_states_the_collapse_attribution_rule() -> None:
@@ -717,6 +827,20 @@ def test_the_module_docstring_states_the_collapse_attribution_rule() -> None:
     doc = coverage.__doc__ or ""
     assert "dedup_collapsed > 0" in doc
     assert "dropped_count == 0" in doc
+
+
+def test_the_module_docstring_states_the_cap_bucket_is_an_end_state() -> None:
+    """The count is read after the gate, so the bucket may name both terms it
+    cannot separate; prose that names only the cap overclaims the wire."""
+    doc = coverage.__doc__ or ""
+    assert "the cap was full at the end of the gate" in doc
+    assert "cap or by the token budget" in doc
+
+
+def test_the_record_discloses_the_cap_direction_the_wire_cannot_prove() -> None:
+    disclosed = [text for text in _DISCLOSURES if "cap" in text and "budget" in text]
+    assert disclosed
+    assert any("token cost" in text for text in disclosed)
 
 
 # ---------------------------------------------------------------- home guards
@@ -793,6 +917,49 @@ def test_the_after_run_read_flags_a_cache_that_moved_during_the_run(tmp_path: Pa
     after = coverage._staging_after_run(staging, home)
     assert after["after_run"]["changed"] is True
     assert after["after_run"]["resolved"] is True
+
+
+def test_the_after_run_read_reuses_the_digest_of_an_unchanged_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-hashing a multi-gigabyte cache on the second read is the run's
+    largest avoidable read; an artifact whose name, size and stamp still match
+    the first read reuses that digest."""
+    home = tmp_path / "corpus"
+    target = home / "models" / "bge-m3"
+    target.mkdir(parents=True)
+    (target / "model_quantized.onnx").write_bytes(b"weights")
+    staging = _staging_record(home, {"mode": "download", "source": None, "files": []})
+
+    reads: list[str] = []
+
+    def counting(path: Path) -> str:
+        reads.append(path.name)
+        return "0" * 64
+
+    monkeypatch.setattr(coverage, "_sha256_file", counting)
+    after = coverage._staging_after_run(staging, home)
+    assert reads == []
+    assert after["after_run"]["embedder"]["version"] == staging["embedder"]["version"]
+    assert after["after_run"]["changed"] is False
+
+
+def test_the_after_run_read_rehashes_an_artifact_rewritten_at_the_same_size(tmp_path: Path) -> None:
+    """A same-size rewrite only moves the stamp, so the stamp is part of what
+    the reuse compares."""
+    home = tmp_path / "corpus"
+    target = home / "models" / "bge-m3"
+    target.mkdir(parents=True)
+    artifact = target / "model_quantized.onnx"
+    artifact.write_bytes(b"weights")
+    staging = _staging_record(home, {"mode": "download", "source": None, "files": []})
+
+    artifact.write_bytes(b"changed")
+    stamp = artifact.stat()
+    os.utime(artifact, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+    after = coverage._staging_after_run(staging, home)
+    assert artifact.stat().st_size == 7
+    assert after["after_run"]["changed"] is True
 
 
 # ---------------------------------------------------------------- boot artifacts
