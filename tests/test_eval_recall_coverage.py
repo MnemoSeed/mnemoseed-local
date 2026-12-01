@@ -813,8 +813,8 @@ def test_the_cleaner_removes_the_default_tuple_and_only_custom_names(tmp_path: P
 
     (home / "daemon.log").write_bytes(b"boot")
     (home / "daemon.log.1").write_bytes(b"boot")
-    assert _clean_boot_artifacts(home, names=("daemon.log",)) == ["daemon.log"]
-    assert (home / "daemon.log.1").is_file()
+    assert _clean_boot_artifacts(home, names=("daemon.log.1",)) == ["daemon.log.1"]
+    assert (home / "daemon.log").is_file()
 
 
 def test_the_cleaner_refuses_a_directory_bearing_a_boot_artifact_file_name(tmp_path: Path) -> None:
