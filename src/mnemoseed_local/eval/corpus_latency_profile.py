@@ -133,7 +133,7 @@ class ProbeProfile:
 # ---------------------------------------------------------------- home
 
 
-def _clean_boot_artifacts(home: Path) -> list[str]:
+def _clean_boot_artifacts(home: Path, *, names: Sequence[str] = _BOOT_ARTIFACTS) -> list[str]:
     """Remove an earlier run's boot artifacts from the copy so the manifest
     check sees the clean copy set. Only the named entries are touched, each
     one a direct child of ``home`` (printed before it is removed)."""
@@ -141,7 +141,7 @@ def _clean_boot_artifacts(home: Path) -> list[str]:
         raise RuntimeError(f"corpus home {home} is not a directory")
     root = home.resolve()
     removed: list[str] = []
-    for name in _BOOT_ARTIFACTS:
+    for name in names:
         target = home / name
         if not target.exists():
             continue
