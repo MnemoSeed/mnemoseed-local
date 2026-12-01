@@ -235,6 +235,7 @@ def _make_installer(tmp_path: Path, *, extra_shims: tuple[str, ...] = ()):
 # ---------------------------------------------------------------- path control pin
 
 
+@needs_sh
 def test_child_path_is_fully_controlled(tmp_path: Path) -> None:
     """The child PATH is exactly the shim dir plus the wrapper tools dir and
     nothing inherited, and the tools dir never carries ollama or a downloader:
