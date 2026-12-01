@@ -86,6 +86,10 @@ _BOOT_ARTIFACTS: tuple[str, ...] = (
     "daemon.coordination.lock",
 )
 
+#: The boot artifacts that are directories: the only entries the cleaner may
+#: remove recursively.
+_BOOT_ARTIFACT_DIRS: frozenset[str] = frozenset({"secrets", "eval"})
+
 #: The execution provider the embed driver hands to its InferenceSession.
 _DRIVER_PROVIDERS: tuple[str, ...] = ("CPUExecutionProvider",)
 
@@ -133,10 +137,17 @@ class ProbeProfile:
 # ---------------------------------------------------------------- home
 
 
-def _clean_boot_artifacts(home: Path, *, names: Sequence[str] = _BOOT_ARTIFACTS) -> list[str]:
+def _clean_boot_artifacts(
+    home: Path,
+    *,
+    names: Sequence[str] = _BOOT_ARTIFACTS,
+    directories: frozenset[str] = _BOOT_ARTIFACT_DIRS,
+) -> list[str]:
     """Remove an earlier run's boot artifacts from the copy so the manifest
     check sees the clean copy set. Only the named entries are touched, each
-    one a direct child of ``home`` (printed before it is removed)."""
+    one a direct child of ``home`` (printed before it is removed). A directory
+    is removed only when it is declared a directory artifact, and never a
+    directory that merely bears a file artifact's name."""
     if not home.is_dir():
         raise RuntimeError(f"corpus home {home} is not a directory")
     root = home.resolve()
@@ -148,6 +159,8 @@ def _clean_boot_artifacts(home: Path, *, names: Sequence[str] = _BOOT_ARTIFACTS)
         resolved = target.resolve()
         if resolved.parent != root:
             raise RuntimeError(f"refusing to remove {resolved}: not a direct child of {root}")
+        if target.is_dir() and name not in directories:
+            raise RuntimeError(f"refusing to remove {resolved}: a directory, not a boot artifact file")
         print(f"[clean] removing boot artifact {resolved}")
         if target.is_dir():
             shutil.rmtree(target)

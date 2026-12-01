@@ -1,20 +1,28 @@
-"""Pure-helper oracles for the recall-coverage funnel instrument.
+"""Oracles for the recall-coverage funnel instrument.
 
-Every test here reads the module's pure helpers over synthetic records: the
-fate ladder, the ANN window derivation, the depth curve and its recovery, the
-family/aggregate roll-ups, the score summary, the run-start contract and the
-copy-state refusal. No daemon, no corpus copy, no stored artifact.
+Every test here reads the module's helpers over synthetic records: the fate
+ladder, the ANN window derivation, the depth curve and its recovery, the
+family/aggregate roll-ups, the score summary, the run-start contract, the
+copy-state refusal, the staging record, and the measurement of one probe
+through the funnel on a stub rig. No daemon, no corpus copy, no stored
+artifact, no port.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.eval import recall_coverage as coverage
+from mnemoseed_local.eval.corpus_baseline import Probe
+from mnemoseed_local.eval.corpus_latency_profile import _BOOT_ARTIFACTS, _clean_boot_artifacts
 from mnemoseed_local.eval.recall_coverage import (
     _DISCLOSURES,
     _FATES,
@@ -32,9 +40,11 @@ from mnemoseed_local.eval.recall_coverage import (
     _instrument_contract,
     _percentage,
     _probe_window,
+    _require_coverage_counters,
     _require_directory,
     _require_unwritten_copy,
     _score_summary,
+    _settle_reinforcement,
     _staging_record,
     _window_checks,
 )
@@ -88,6 +98,7 @@ def _probe(**overrides: object) -> FunnelResult:
         "served_rank": 1,
         "served_ids": ("c1",),
         "served_count": 1,
+        "served_entries": 1,
         "top_k": _TOP_K,
         "floor_dropped": 0,
         "dedup_collapsed": 0,
@@ -111,7 +122,8 @@ def test_fate_served_beats_every_other_evidence() -> None:
         above_floor=False,
         floor_dropped=4,
         dedup_collapsed=2,
-        served_count=_TOP_K,
+        dropped_count=2,
+        served_entries=_TOP_K,
         top_k=_TOP_K,
     )
     assert (fate, reason) == ("SERVED", "served")
@@ -124,7 +136,8 @@ def test_fate_pool_miss_when_absent_from_operative_window() -> None:
         above_floor=None,
         floor_dropped=0,
         dedup_collapsed=0,
-        served_count=_TOP_K,
+        dropped_count=0,
+        served_entries=_TOP_K,
         top_k=_TOP_K,
     )
     assert (fate, reason) == ("POOL_MISS", "window")
@@ -137,7 +150,8 @@ def test_fate_floor_killed_requires_a_recorded_floor_rejection() -> None:
         above_floor=False,
         floor_dropped=3,
         dedup_collapsed=0,
-        served_count=_TOP_K - 1,
+        dropped_count=0,
+        served_entries=_TOP_K - 1,
         top_k=_TOP_K,
     )
     assert (fate, reason) == ("FLOOR_KILLED", "similarity-floor")
@@ -152,25 +166,59 @@ def test_fate_below_floor_without_a_rejection_does_not_claim_the_floor() -> None
         above_floor=False,
         floor_dropped=0,
         dedup_collapsed=0,
-        served_count=_TOP_K - 1,
+        dropped_count=0,
+        served_entries=_TOP_K - 1,
         top_k=_TOP_K,
     )
     assert fate == "BUDGET_KILLED"
 
 
-def test_fate_dedup_collapsed_precedes_the_admission_gate() -> None:
-    """``_dedup_exact`` runs before ``_select``: a collapsed source is lost to
-    the exact-duplicate collapse even when the top-k slots are full."""
+def test_fate_dedup_collapsed_claims_the_collapse_only_when_the_gate_rejected_nothing() -> None:
+    """``_dedup_exact`` runs before ``_select``, so a collapse with an empty
+    gate rejection count is a collapse the source cannot have survived."""
     fate, reason = _classify_fate(
         served_rank=None,
         present_at_window=True,
         above_floor=True,
         floor_dropped=0,
         dedup_collapsed=1,
-        served_count=_TOP_K,
+        dropped_count=0,
+        served_entries=_TOP_K,
         top_k=_TOP_K,
     )
     assert (fate, reason) == ("DEDUP_COLLAPSED", "exact-duplicate")
+
+
+def test_fate_a_collapse_alongside_gate_rejections_falls_through_to_the_gate() -> None:
+    """A per-query collapse count says nothing about which source it removed:
+    when the gate also rejected something, the source may have died there."""
+    fate, _reason = _classify_fate(
+        served_rank=None,
+        present_at_window=True,
+        above_floor=True,
+        floor_dropped=0,
+        dedup_collapsed=6,
+        dropped_count=6,
+        served_entries=_TOP_K - 2,
+        top_k=_TOP_K,
+    )
+    assert fate == "BUDGET_KILLED"
+
+
+def test_fate_rank_capped_stays_reachable_when_a_collapse_also_fired() -> None:
+    """The top-k term is tested whenever the collapse cannot be the sole
+    cause, so a query with both events still reports the cap."""
+    fate, reason = _classify_fate(
+        served_rank=None,
+        present_at_window=True,
+        above_floor=True,
+        floor_dropped=0,
+        dedup_collapsed=5,
+        dropped_count=7,
+        served_entries=_TOP_K,
+        top_k=_TOP_K,
+    )
+    assert (fate, reason) == ("RANK_CAPPED", "top-k-cap")
 
 
 def test_fate_rank_capped_when_every_slot_is_taken() -> None:
@@ -180,7 +228,8 @@ def test_fate_rank_capped_when_every_slot_is_taken() -> None:
         above_floor=True,
         floor_dropped=0,
         dedup_collapsed=0,
-        served_count=_TOP_K,
+        dropped_count=2,
+        served_entries=_TOP_K,
         top_k=_TOP_K,
     )
     assert (fate, reason) == ("RANK_CAPPED", "top-k-cap")
@@ -193,7 +242,8 @@ def test_fate_budget_killed_when_the_gate_had_a_free_slot() -> None:
         above_floor=True,
         floor_dropped=0,
         dedup_collapsed=0,
-        served_count=_TOP_K - 1,
+        dropped_count=1,
+        served_entries=_TOP_K - 1,
         top_k=_TOP_K,
     )
     assert (fate, reason) == ("BUDGET_KILLED", "token-budget")
@@ -251,15 +301,237 @@ def test_window_checks_record_the_wire_pool_separately_and_enforce_the_bound() -
     assert checks["max_wire_pool_size"] == 34
     assert checks["wire_pool_within_bound"] is True
 
+
+def test_window_checks_refuses_a_fused_pool_beyond_the_ann_bound() -> None:
     over = [
         _probe(
-            probe_id="p3",
+            probe_id="pool_over",
             wire_pool_size=41,
-            coverage={"pool_size": 41, "vector_hits": 21, "graph_hits": 20},
+            coverage={"pool_size": 41, "vector_hits": 20, "graph_hits": 20},
         ),
     ]
-    with pytest.raises(RuntimeError, match="ann window"):
+    with pytest.raises(RuntimeError, match="fused pool of 41"):
         _window_checks(over, HybridConfig())
+
+
+def test_window_checks_refuses_vector_hits_beyond_the_vector_window() -> None:
+    over = [
+        _probe(
+            probe_id="vector_over",
+            wire_pool_size=21,
+            coverage={"pool_size": 21, "vector_hits": 21, "graph_hits": 0},
+        ),
+    ]
+    with pytest.raises(RuntimeError, match="21 vector hits"):
+        _window_checks(over, HybridConfig())
+
+
+# ---------------------------------------------------------------- settle
+
+
+class _StubMemory:
+    """A memory service shaped like the daemon's: the queue is drained by the
+    private flush alone."""
+
+    def __init__(self, drained: bool = True) -> None:
+        self.calls: list[float] = []
+        self.drained = drained
+
+    def _flush_reinforcement(self, timeout: float = 15.0) -> bool:
+        self.calls.append(timeout)
+        return self.drained
+
+
+def _stub_state(memory: object, vector: object, embedder: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        memory=memory,
+        stores=SimpleNamespace(vector=vector, embed=embedder),
+    )
+
+
+def test_the_memory_service_defines_the_flush_the_instrument_calls() -> None:
+    """The instrument reads the service by attribute, so the attribute has to
+    exist on the real class, not only on a test double."""
+    assert callable(getattr(MemoryService, coverage._FLUSH_ATTRIBUTE, None))
+
+
+def test_settle_reinforcement_reports_the_flushers_answer() -> None:
+    memory = _StubMemory(drained=True)
+    rig = SimpleNamespace(state=_stub_state(memory, None, None))
+    assert _settle_reinforcement(rig) is True
+    assert memory.calls == [15.0]
+    memory.drained = False
+    assert _settle_reinforcement(rig, timeout=3.0) is False
+    assert memory.calls == [15.0, 3.0]
+
+
+def test_settle_reinforcement_refuses_a_service_without_the_flush() -> None:
+    rig = SimpleNamespace(state=SimpleNamespace(memory=object()))
+    with pytest.raises(RuntimeError, match="reinforcement"):
+        _settle_reinforcement(rig)
+
+
+def test_settle_log_counts_the_flushes_it_performed() -> None:
+    memory = _StubMemory(drained=True)
+    rig = SimpleNamespace(state=_stub_state(memory, None, None))
+    log = coverage._SettleLog()
+    assert log.settle(rig) is True
+    memory.drained = False
+    assert log.settle(rig) is False
+    assert log.record()["flushes"] == 2
+    assert log.record()["timeouts"] == 1
+    assert log.record()["final_settle"] is False
+
+
+# ---------------------------------------------------------------- funnel measurement
+
+
+class _StubHit:
+    def __init__(self, chunk_id: str, similarity: float) -> None:
+        self.chunk = SimpleNamespace(chunk_id=chunk_id)
+        self.similarity = similarity
+
+
+class _StubVectorStore:
+    """A vector store over a fixed ranked list, sliced to the asked width."""
+
+    def __init__(self, chunk_ids: Sequence[str], similarity: float = 0.7) -> None:
+        self._hits = [_StubHit(chunk_id, similarity) for chunk_id in chunk_ids]
+        self.depths: list[int] = []
+
+    def search(self, dense: object, sparse: object, store_filter: object, depth: int) -> list[_StubHit]:
+        self.depths.append(depth)
+        return self._hits[:depth]
+
+
+class _StubEmbedder:
+    def embed(self, query: str) -> SimpleNamespace:
+        return SimpleNamespace(dense=[0.1, 0.2], sparse=None)
+
+
+class _StubResponse:
+    def __init__(self, memory: dict[str, Any]) -> None:
+        self.status_code = 200
+        self.text = ""
+        self._memory = memory
+
+    def json(self) -> dict[str, Any]:
+        return {"memory": self._memory}
+
+
+class _StubClient:
+    def __init__(self, memory: dict[str, Any]) -> None:
+        self.memory = memory
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def post(self, path: str, json: dict[str, Any]) -> _StubResponse:
+        self.calls.append((path, json))
+        return _StubResponse(self.memory)
+
+
+def _stub_rig(memory: dict[str, Any], chunk_ids: Sequence[str], service: _StubMemory) -> SimpleNamespace:
+    return SimpleNamespace(
+        client=_StubClient(memory),
+        state=_stub_state(service, _StubVectorStore(chunk_ids), _StubEmbedder()),
+    )
+
+
+def _wire_memory(
+    chunk_ids: Sequence[str],
+    *,
+    graph_entries: Sequence[str] = (),
+    coverage_payload: dict[str, Any] | None = None,
+    dropped_count: int = 0,
+) -> dict[str, Any]:
+    entries = [{"kind": "chunk", "id": chunk_id, "score": 0.7} for chunk_id in chunk_ids]
+    entries += [{"kind": "graph", "id": entry_id, "score": 0.7} for entry_id in graph_entries]
+    return {
+        "entries": entries,
+        "dropped_count": dropped_count,
+        "budget_tokens": 800,
+        "tokens_used": 100,
+        "coverage": coverage_payload
+        or {
+            "pool_size": 12,
+            "vector_hits": 20,
+            "graph_hits": 0,
+            "floor_dropped": 0,
+            "dedup_collapsed": 0,
+        },
+    }
+
+
+def _source_probe(source_chunk_id: str) -> Probe:
+    return Probe(
+        probe_id="p1",
+        family="paraphrase",
+        source_chunk_id=source_chunk_id,
+        query="q",
+        host_band="h",
+        recency_band="recent",
+        source_excerpt="excerpt",
+        content_token_hits=0,
+    )
+
+
+def test_funnel_measures_one_probe_on_a_stub_rig() -> None:
+    """The measurement path end to end: wire recall, the drain, three direct
+    ANN searches on the query's own embedding, and the ladder over both."""
+    rig = _stub_rig(_wire_memory(["c1", "c2"]), [f"c{index}" for index in range(1, 31)], _StubMemory())
+    log = coverage._SettleLog()
+    result = coverage._funnel(rig, _source_probe("c25"), HybridConfig(), log)
+
+    assert rig.client.calls == [("/memory/recall", {"profile_id": "default", "query": "q"})]
+    assert result.window == 20
+    assert [measure.depth for measure in result.depths] == [20, 40, 80]
+    assert [measure.present for measure in result.depths] == [False, True, True]
+    assert result.first_depth == "2k"
+    assert result.served_rank is None
+    assert result.fate == "POOL_MISS"
+    assert result.present_at_window is False
+    assert result.source_score == pytest.approx(0.7, abs=0.001)
+    assert result.settled is True
+    assert rig.state.memory.calls == [15.0]
+    assert log.record()["flushes"] == 1
+
+
+def test_funnel_counts_every_slot_kind_against_the_top_k_cap() -> None:
+    """Slots of every kind fill the assembler's top_k: a chunk-only count
+    below the cap is the hit rate's business, not the ladder's."""
+    rig = _stub_rig(
+        _wire_memory(["c1", "c2"], graph_entries=[f"g{index}" for index in range(1, 7)], dropped_count=2),
+        [f"c{index}" for index in range(1, 31)],
+        _StubMemory(),
+    )
+    result = coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+    assert result.served_count == 2
+    assert result.served_entries == 8
+    assert result.fate == "RANK_CAPPED"
+
+
+def test_funnel_refuses_a_probe_without_a_source_chunk() -> None:
+    rig = _stub_rig(_wire_memory([]), [], _StubMemory())
+    log = coverage._SettleLog()
+    with pytest.raises(RuntimeError, match="no source chunk"):
+        coverage._funnel(rig, _source_probe(None), HybridConfig(), log)
+    assert log.record()["flushes"] == 0
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["pool_size", "vector_hits", "graph_hits", "floor_dropped", "dedup_collapsed"],
+)
+def test_require_coverage_counters_refuses_a_payload_missing_any_term(missing: str) -> None:
+    payload = {
+        "pool_size": 12,
+        "vector_hits": 20,
+        "graph_hits": 0,
+        "floor_dropped": 0,
+        "dedup_collapsed": 0,
+    }
+    payload.pop(missing)
+    with pytest.raises(RuntimeError, match=rf"fate evidence \['{missing}'\]"):
+        _require_coverage_counters(payload)
 
 
 # ---------------------------------------------------------------- depth curve
@@ -418,6 +690,35 @@ def test_instrument_contract_fails_loudly_when_a_source_family_drifts(
         _instrument_contract(HybridConfig())
 
 
+def test_instrument_contract_fails_loudly_when_the_measured_window_drifts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(coverage, "_WINDOW", 21)
+    with pytest.raises(RuntimeError, match="ann window drifted"):
+        _instrument_contract(HybridConfig())
+
+
+def test_instrument_contract_fails_loudly_when_the_hybrid_window_drifts() -> None:
+    with pytest.raises(RuntimeError, match="ann window drifted"):
+        _instrument_contract(HybridConfig(vector_top_k=7))
+
+
+# ---------------------------------------------------------------- module surface
+
+
+def test_the_module_docstring_is_ascii() -> None:
+    assert coverage.__doc__ is not None
+    assert coverage.__doc__.isascii()
+
+
+def test_the_module_docstring_states_the_collapse_attribution_rule() -> None:
+    """The rule the ladder encodes is quoted on its surface, so a reader can
+    check the buckets against the wire evidence without reading the code."""
+    doc = coverage.__doc__ or ""
+    assert "dedup_collapsed > 0" in doc
+    assert "dropped_count == 0" in doc
+
+
 # ---------------------------------------------------------------- home guards
 
 
@@ -455,6 +756,74 @@ def test_staging_record_distinguishes_staged_cached_and_downloaded(tmp_path: Pat
     empty = _staging_record(tmp_path / "other", {"mode": "download", "source": None, "files": []})
     assert empty["disposition"] == "downloaded"
     assert empty["embedder"]["version"] is None
+
+
+def test_staging_records_the_artifact_names_with_the_identity(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    target = home / "models" / "bge-m3"
+    target.mkdir(parents=True)
+    (target / "model_quantized.onnx").write_bytes(b"weights")
+    record = _staging_record(home, {"mode": "download", "source": None, "files": []})
+    assert record["embedder"]["files"] == ["model_quantized.onnx"]
+    assert record["embedder"]["artifacts"] == 1
+
+
+def test_the_after_run_read_resolves_an_identity_the_download_path_had_not(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    staging = _staging_record(home, {"mode": "download", "source": None, "files": []})
+    assert staging["embedder"]["version"] is None
+
+    (home / "models" / "bge-m3").mkdir(parents=True)
+    (home / "models" / "bge-m3" / "model_quantized.onnx").write_bytes(b"downloaded")
+    after = coverage._staging_after_run(staging, home)
+    assert after["after_run"]["embedder"]["version"].startswith("bge-m3@")
+    assert after["after_run"]["embedder"]["files"] == ["model_quantized.onnx"]
+    assert after["after_run"]["changed"] is False
+    assert after["after_run"]["resolved"] is True
+
+
+def test_the_after_run_read_flags_a_cache_that_moved_during_the_run(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    target = home / "models" / "bge-m3"
+    target.mkdir(parents=True)
+    (target / "model_quantized.onnx").write_bytes(b"weights")
+    staging = _staging_record(home, {"mode": "download", "source": None, "files": []})
+
+    (target / "model_quantized.onnx").write_bytes(b"other weights")
+    after = coverage._staging_after_run(staging, home)
+    assert after["after_run"]["changed"] is True
+    assert after["after_run"]["resolved"] is True
+
+
+# ---------------------------------------------------------------- boot artifacts
+
+
+def test_the_cleaner_removes_the_default_tuple_and_only_custom_names(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    home.mkdir()
+    (home / "secrets").mkdir()
+    (home / "eval").mkdir()
+    for name in ("daemon.log", "daemon.err.log", "daemon.out.log", "daemon.coordination.lock"):
+        (home / name).write_bytes(b"boot")
+    (home / "meta.db").write_bytes(b"state")
+
+    removed = _clean_boot_artifacts(home)
+    assert removed == list(_BOOT_ARTIFACTS)
+    assert sorted(entry.name for entry in home.iterdir()) == ["meta.db"]
+
+    (home / "daemon.log").write_bytes(b"boot")
+    (home / "daemon.log.1").write_bytes(b"boot")
+    assert _clean_boot_artifacts(home, names=("daemon.log",)) == ["daemon.log"]
+    assert (home / "daemon.log.1").is_file()
+
+
+def test_the_cleaner_refuses_a_directory_bearing_a_boot_artifact_file_name(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    home.mkdir()
+    (home / "daemon.log").mkdir()
+    with pytest.raises(RuntimeError, match="a directory, not a boot artifact file"):
+        _clean_boot_artifacts(home)
+    assert (home / "daemon.log").is_dir()
 
 
 # ---------------------------------------------------------------- copy state
@@ -508,7 +877,23 @@ def _record(families: dict[str, dict[str, object]], probes: list[FunnelResult]) 
             "mode": "download",
             "disposition": "cached",
             "source": None,
-            "embedder": {"model": "bge-m3", "artifacts": 3, "version": "bge-m3@deadbeef00000000"},
+            "on_disk_files": 3,
+            "embedder": {
+                "model": "bge-m3",
+                "artifacts": 3,
+                "files": ["model_quantized.onnx", "tokenizer.json"],
+                "version": "bge-m3@deadbeef00000000",
+            },
+            "after_run": {
+                "embedder": {
+                    "model": "bge-m3",
+                    "artifacts": 3,
+                    "files": ["model_quantized.onnx", "tokenizer.json"],
+                    "version": "bge-m3@deadbeef00000000",
+                },
+                "changed": False,
+                "resolved": True,
+            },
         },
         "corpus": {
             "total_chunks": 10,
@@ -516,7 +901,13 @@ def _record(families: dict[str, dict[str, object]], probes: list[FunnelResult]) 
             "hosts": {"h": 10},
             "recency_bands": {"recent": 10},
         },
-        "plan": {"requested": 90, "quotas": {"paraphrase": 30}, "selected": 2, "run": len(probes)},
+        "plan": {
+            "requested": 90,
+            "quotas": {"paraphrase": 30},
+            "selected": 2,
+            "not_run": ["disjoint"],
+            "run": len(probes),
+        },
         "method": {
             "served_window": _TOP_K,
             "depth_multipliers": [1, 2, 4],
@@ -564,6 +955,34 @@ def test_the_summary_renders_the_whole_record() -> None:
     assert "digest=abc" in summary
     assert "dominant loss = DEDUP_COLLAPSED" in summary
     assert "| 2 | p2 | exact | 20 | DEDUP_COLLAPSED | exact-duplicate |" in summary
+
+
+def test_the_summary_labels_a_planned_family_that_never_ran() -> None:
+    probes = [
+        _probe(probe_id="p1", family="paraphrase", served_rank=1, wire_pool_size=12),
+        _probe(probe_id="p2", family="exact", served_rank=2, wire_pool_size=14),
+    ]
+    families = {
+        "paraphrase": _family_metrics("paraphrase", [probes[0]]),
+        "exact": _family_metrics("exact", [probes[1]]),
+    }
+    summary = coverage._render_markdown(_record(families, probes))
+    assert "planned, not run: ['disjoint']" in summary
+
+
+def test_the_summary_reports_the_embedder_the_run_wound_up_on() -> None:
+    probes = [
+        _probe(probe_id="p1", family="paraphrase", served_rank=1, wire_pool_size=12),
+        _probe(probe_id="p2", family="exact", served_rank=2, wire_pool_size=14),
+    ]
+    families = {
+        "paraphrase": _family_metrics("paraphrase", [probes[0]]),
+        "exact": _family_metrics("exact", [probes[1]]),
+    }
+    summary = coverage._render_markdown(_record(families, probes))
+    assert "embedder after run: version=bge-m3@deadbeef00000000" in summary
+    assert "changed=False" in summary
+    assert "resolved=True" in summary
 
 
 def test_a_render_failure_leaves_no_json_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
