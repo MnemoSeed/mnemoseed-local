@@ -24,7 +24,7 @@ import pytest
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.eval import recall_coverage as coverage
 from mnemoseed_local.eval.corpus_baseline import Probe
-from mnemoseed_local.eval.corpus_latency_profile import _BOOT_ARTIFACTS, _clean_boot_artifacts
+from mnemoseed_local.eval.corpus_latency_profile import _clean_boot_artifacts
 from mnemoseed_local.eval.recall_coverage import (
     _DISCLOSURES,
     _FATES,
@@ -970,13 +970,13 @@ def test_the_cleaner_removes_the_default_tuple_and_only_custom_names(tmp_path: P
     home.mkdir()
     (home / "secrets").mkdir()
     (home / "eval").mkdir()
-    for name in ("daemon.log", "daemon.err.log", "daemon.out.log", "daemon.coordination.lock"):
+    for name in ("daemon.log", "daemon.log.1", "daemon.coordination.lock"):
         (home / name).write_bytes(b"boot")
     (home / "meta.db").write_bytes(b"state")
 
     removed = _clean_boot_artifacts(home)
-    assert removed == list(_BOOT_ARTIFACTS)
-    assert sorted(entry.name for entry in home.iterdir()) == ["meta.db"]
+    assert removed == ["daemon.log", "daemon.log.1", "daemon.coordination.lock"]
+    assert sorted(entry.name for entry in home.iterdir()) == ["eval", "meta.db", "secrets"]
 
     (home / "daemon.log").write_bytes(b"boot")
     (home / "daemon.log.1").write_bytes(b"boot")

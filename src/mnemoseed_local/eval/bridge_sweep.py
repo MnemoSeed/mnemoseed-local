@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from mnemoseed_local import daemon_state
 from mnemoseed_local.eval.bridge_harness import stage_model_cache
 from mnemoseed_local.eval.recall_harness import (
     _LOOPBACK_HOST,
@@ -90,16 +91,28 @@ class QueryRecord:
     zero_sparse_signature: bool | None  # disjoint probes only
 
 
-def _require_manifest_root(home: Path) -> None:
-    """The sweep's freshness analog: the home must carry exactly the copied
-    store set (contamination evidence is refused, nothing is wiped)."""
+def _boot_tolerated_entries() -> frozenset[str]:
+    """Entries a daemon boot may add to a copied home; tolerated, not required."""
+    return frozenset(
+        {"config.toml", "endpoint.json", "secrets", "eval", *daemon_state.transient_boot_files()}
+    )
+
+
+def _require_manifest_entries(home: Path, *, label: str) -> None:
+    """Classify a copied home's entries against the expected and tolerated sets."""
     present = {entry.name for entry in home.iterdir()}
-    unexpected = present - _EXPECTED_HOME_ENTRIES - {"config.toml"}
+    unexpected = present - _EXPECTED_HOME_ENTRIES - _boot_tolerated_entries()
     missing = _EXPECTED_HOME_ENTRIES - present
     if unexpected or missing:
         raise RuntimeError(
-            f"sweep home {home} does not match the copy manifest: missing={missing} unexpected={unexpected}"
+            f"{label} home {home} does not match the copy manifest: missing={missing} unexpected={unexpected}"
         )
+
+
+def _require_manifest_root(home: Path) -> None:
+    """The sweep's freshness analog: the home must carry the copied store set;
+    foreign entries are refused; store contents are not inspected."""
+    _require_manifest_entries(home, label="sweep")
 
 
 def _config_toml(home: Path, base_url: str) -> str:

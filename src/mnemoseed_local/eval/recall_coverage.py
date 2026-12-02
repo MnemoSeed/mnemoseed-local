@@ -70,6 +70,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from mnemoseed_local import daemon_state
 from mnemoseed_local.eval.bridge_harness import _MODEL_ARTIFACTS
 from mnemoseed_local.eval.bridge_sweep import SweepRig, _config_toml
 from mnemoseed_local.eval.corpus_baseline import (
@@ -158,10 +159,6 @@ _COVERAGE_COUNTERS: frozenset[str] = frozenset(
     {"pool_size", "vector_hits", "graph_hits", "floor_dropped", "dedup_collapsed"}
 )
 _GATE_COUNTERS: frozenset[str] = frozenset({"dropped_count", "tokens_used", "budget_tokens"})
-
-#: The boot artifacts an earlier daemon run leaves in the copy: the durable log
-#: and its one-generation archive are the only files the daemon writes there.
-_BOOT_ARTIFACTS: tuple[str, ...] = ("daemon.log", "daemon.log.1")
 
 #: The home entries the writable-state fingerprint skips: the embedder cache is
 #: staged read-only, and config.toml is wiring this tool rewrites every run
@@ -915,7 +912,10 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
     breakdowns and the verdicts."""
     _require_directory(home)
     _require_copy_home(home)
-    pre_clean = _clean_boot_artifacts(home, names=_BOOT_ARTIFACTS)
+    # Only the two log files; the coordination lock is never removed here.
+    pre_clean = _clean_boot_artifacts(
+        home, names=(daemon_state.DAEMON_LOG_NAME, daemon_state.DAEMON_LOG_ARCHIVE_NAME)
+    )
     copy_state = _require_unwritten_copy(home)
     _require_manifest_root(home)
     config = HybridConfig()

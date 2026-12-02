@@ -17,8 +17,16 @@ from pathlib import Path
 from typing import BinaryIO
 
 _MARKER_NAME = "daemon.off"
-_COORDINATION_NAME = "daemon.coordination.lock"
 _COORDINATION_TIMEOUT_S = 30.0
+
+DAEMON_LOG_NAME = "daemon.log"
+DAEMON_LOG_ARCHIVE_NAME = "daemon.log.1"
+COORDINATION_NAME = "daemon.coordination.lock"
+
+
+def transient_boot_files() -> tuple[str, ...]:
+    """The transient files a daemon boot leaves in a copied home."""
+    return (DAEMON_LOG_NAME, DAEMON_LOG_ARCHIVE_NAME, COORDINATION_NAME)
 
 
 class CoordinationTimeout(TimeoutError):
@@ -50,7 +58,7 @@ def acquire_daemon_coordination(
     from mnemoseed_local.config import CONFIG_DIR
 
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    path = CONFIG_DIR / _COORDINATION_NAME
+    path = CONFIG_DIR / COORDINATION_NAME
     handle = path.open("a+b")
     if handle.seek(0, os.SEEK_END) == 0:
         handle.write(b"0")

@@ -42,11 +42,11 @@ from typing import Any, cast
 
 from mnemoseed_local.eval.bridge_harness import stage_model_cache
 from mnemoseed_local.eval.bridge_sweep import (
-    _EXPECTED_HOME_ENTRIES,
     SweepRig,
     _config_toml,
     _env_home,
     _latency_stats,
+    _require_manifest_entries,
     restore_env_home,
     set_env_home,
 )
@@ -411,15 +411,9 @@ def _corpus_totals(
 
 
 def _require_manifest_root(home: Path) -> None:
-    """Refuse a home that does not carry exactly the corpus-copy manifest (the
-    copy set plus an optional config.toml) and a staged embedder cache."""
-    present = {entry.name for entry in home.iterdir()}
-    unexpected = present - _EXPECTED_HOME_ENTRIES - {"config.toml"}
-    missing = _EXPECTED_HOME_ENTRIES - present
-    if unexpected or missing:
-        raise RuntimeError(
-            f"corpus home {home} does not match the copy manifest: missing={missing} unexpected={unexpected}"
-        )
+    """Refuse a home without the corpus-copy manifest or a staged cache;
+    boot-produced entries are tolerated."""
+    _require_manifest_entries(home, label="corpus")
     if not (home / "models" / "bge-m3").is_dir():
         raise RuntimeError(f"corpus home {home} carries no embedder cache under models/bge-m3")
 
