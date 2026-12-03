@@ -3,8 +3,10 @@
 [Back to the overview](../README.md) · [Website](https://mnemoseed.tech) ·
 [Report an issue](https://github.com/MnemoSeed/mnemoseed-local/issues)
 
-This guide covers the current single-user edition. Start with source installation,
-then connect a host and verify capture and recall with a real session.
+This guide covers the free, MIT-licensed MnemoSeed community edition. Start
+with source installation, then connect a host and verify capture and recall
+with a real session. For the broader MnemoSeed product and planned hosted
+service, see [mnemoseed.tech](https://mnemoseed.tech).
 
 - [Install from source](#install-from-source)
 - [Host setup](#host-setup)
@@ -85,6 +87,8 @@ or successful MCP handshake alone does not prove that prompts are captured or
 memory can be recalled.
 
 ### OpenCode
+
+The V2 plugin requires OpenCode 2.x; it does not run on OpenCode 1.x.
 
 ```sh
 mnemoseed-local host install --host opencode
@@ -353,8 +357,10 @@ reports what remains, and it never deletes your memory data unless you ask:
 
 ## Status
 
-MnemoSeed Local is CLI-first, single-machine, and single-user, with no accounts
-or cloud defaults. Its core loop is capture → dream → decay → retrieve.
+MnemoSeed Local gives one user on one machine session capture, context recall,
+retention, and optional dream consolidation. It includes the CLI and web
+console, and does not require a MnemoSeed account. Technical details below
+describe the community edition, not the planned hosted service.
 Importance scoring does not call an LLM, while embedding uses the local ONNX
 encoder. Chunks are stored verbatim and history is append-only. Reconciling a
 conflicting decision appends a new version whose `prev_version_id` points back
@@ -389,6 +395,17 @@ Current technical surfaces include:
 - A loopback daemon, MCP gateway, CLI, web console, durable `daemon.log`, and
   an in-process TCP-probe watchdog with a socket-alive veto against spurious kills.
 
+### Recent recall work
+
+- Recall can bridge some differences in wording using semantic signals, and
+  byte-identical chunks are collapsed before they spend the recall budget.
+- Recall's reinforcement writes move to a bounded background queue to reduce
+  the work done before returning a result.
+- Maintainer instruments measure where source-backed probes drop out of the
+  recall pipeline and record consumption evidence separately from whether a
+  memory was served. These instruments are for evaluation, not a guarantee of
+  recall quality on every task or proof that an agent used every served item.
+
 ### What it does NOT do yet
 
 - Dream emits structured `prefers` / `has_habit` / `decided` / `believes` facts,
@@ -400,9 +417,10 @@ Current technical surfaces include:
   needs Ollama setup, either manually or through the installer's explicit
   `--install-ollama` Homebrew consent. Coverage varies across host/platform combinations.
 - Windows logon startup, where registered, has no later crash supervision.
-- Multi-session mutual awareness is research. Multi-device sync and a hosted
-  cloud daemon belong to the broader [MnemoSeed direction](https://github.com/MnemoSeed),
-  not the delivered Local surface.
+- Multi-session mutual awareness is research. Install-time storage backend
+  selection and kernel fragment compaction have design documents, not
+  released features. The planned hosted MnemoSeed service and multi-device
+  sync are not part of this edition.
 - Stored memory has no confidentiality guarantee: no E2EE, no TEE, and no
   encryption at rest. Remote model use is an explicit configuration choice.
 
