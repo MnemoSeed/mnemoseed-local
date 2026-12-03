@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
 GUIDE_PATH = REPO_ROOT / "docs" / "guide.md"
@@ -152,9 +154,21 @@ def test_readme_tools_line_matches_the_gateway_tool_schemas() -> None:
         assert documented.get(tool["name"]) == expected, tool["name"]
 
 
-def test_zh_readme_spells_dream_once_correctly() -> None:
-    assert "dream --once" in ZH_README
-    assert "dream once" not in ZH_README
+def test_zh_readme_uses_the_manual_dream_subcommand() -> None:
+    assert "mnemoseed-local dream once" in ZH_README
+    assert "dream --once" not in ZH_README
+
+
+def test_documented_manual_dream_command_matches_cli_parser() -> None:
+    from mnemoseed_local.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["dream", "once"])
+    assert (args.command, args.dream_command) == ("dream", "once")
+
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args(["dream", "--once"])
+    assert error.value.code == 2
 
 
 def test_zh_mvp_does_not_claim_manual_only_dream() -> None:
@@ -188,8 +202,8 @@ def test_public_docs_use_the_source_install_route_and_correct_manual_dream_comma
         assert "uv tool install --with zstandard ." in document
         assert "init --mode capture-recall" in document
         assert "not yet published" in document and "PyPI" in document
-        assert "dream once" not in document
-    assert "dream --once" in GUIDE
+        assert "mnemoseed-local dream once" in document
+        assert "dream --once" not in document
     assert GUIDE.index("## Install from source") < GUIDE.index("## Package-index installers")
 
 
