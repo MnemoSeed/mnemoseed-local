@@ -480,11 +480,14 @@ def _source_values(row: Mapping[str, Any]) -> tuple[str, float, float, int, floa
     raw_baseline = row.get("last_reinforced")
     if raw_baseline is None:
         raise InvalidSourceScoreError(chunk_id, "last_reinforced is NULL")
+    baseline = float(raw_baseline)
+    if not math.isfinite(baseline):
+        raise InvalidSourceScoreError(chunk_id, f"last_reinforced {raw_baseline!r} is not finite")
     raw_hit_at = row.get("last_hit_at")
     return (
         chunk_id,
         quantize_decay(decay),
-        float(raw_baseline),
+        baseline,
         int(row.get("hit_count") or 0),
         None if raw_hit_at is None else float(raw_hit_at),
         int(row.get("reinforce_count") or 0),

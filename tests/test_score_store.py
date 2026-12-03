@@ -246,6 +246,17 @@ def test_missing_row_resolves_the_never_reinforced_default() -> None:
     assert resolved.reinforce_count == 0
 
 
+def test_missing_row_keeps_the_stamp_baseline_and_only_falls_back_when_null() -> None:
+    """The row's own baseline wins; ``ingested_at`` is only a NULL fallback."""
+    stamped = _stamp("kept", ingested_at=1_700_000_000.0, baseline=500.0)
+    assert resolve_missing_score(stamped, now=1_800_000_000.0).last_reinforced == pytest.approx(500.0)
+
+    unstamped = _stamp("fallback", ingested_at=1_700_000_000.0, baseline=None)
+    assert resolve_missing_score(unstamped, now=1_800_000_000.0).last_reinforced == pytest.approx(
+        1_700_000_000.0
+    )
+
+
 def test_missing_row_default_uses_the_consolidated_rate() -> None:
     """A consolidated chunk resolves its λ at three times the base rate."""
     now = 1_700_000_000.0 + 100 * _DAY
@@ -371,6 +382,18 @@ def test_seed_raises_on_a_null_baseline(tmp_path: Path) -> None:
     rows[0]["last_reinforced"] = None
     with pytest.raises(InvalidSourceScoreError):
         store.seed(_Source(rows))
+
+
+def test_seed_rejects_a_non_finite_baseline(tmp_path: Path) -> None:
+    """A NaN/inf baseline is corruption too, and fails with the same named error."""
+    store = _store(tmp_path)
+    for bad in (math.nan, math.inf, -math.inf):
+        rows = [_row("bad")]
+        rows[0]["last_reinforced"] = bad
+        with pytest.raises(InvalidSourceScoreError) as raised:
+            store.seed(_Source(rows))
+        assert raised.value.chunk_id == "bad"
+    assert store.count() == 0
 
 
 def test_seed_is_idempotent_on_the_copy(tmp_path: Path) -> None:

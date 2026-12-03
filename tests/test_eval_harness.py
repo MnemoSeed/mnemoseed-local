@@ -70,6 +70,15 @@ def test_stub_full_pass_writes_core_nodes(rig: EvalRig) -> None:
     assert len(run.turn_sessions) == len(session.turns) == len(run.chunks)
 
 
+def test_rig_captured_chunks_carry_their_score_row(rig: EvalRig) -> None:
+    """The rig's writing pipeline targets the score store, like the daemon's."""
+    run = rig.run_canary(canary_session(31, facts=2, noise=1))
+    assert run.chunks
+    ids = [chunk.chunk_id for chunk in run.chunks]
+    rows = rig.stores.scores.get_many(ids)
+    assert set(rows) == set(ids), "a captured chunk has no score row"
+
+
 def test_verify_mode_judges_and_audits(tmp_path: Path) -> None:
     rig = EvalRig(RigPaths(root=tmp_path / "rig"), _stub_cell(ensemble="verify"))
     try:

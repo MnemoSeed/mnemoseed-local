@@ -1263,7 +1263,6 @@ class MemoryService:
                 hit_emb.dense,
                 hit_emb.sparse,
             )
-            self._record_score(hit)
             vector.update_chunk_state([hit.chunk_id], needs_reconcile=True)
             self._audit(
                 profile_id,

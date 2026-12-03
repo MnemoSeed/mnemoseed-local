@@ -11,10 +11,11 @@ byte-for-byte alone.
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
 import pytest
 
@@ -32,6 +33,7 @@ from mnemoseed_local.storage.ports import (
     PageResult,
     SearchHit,
     StoredProfile,
+    VectorStore,
 )
 from mnemoseed_local.storage.registry import (
     EMBED_DRIVERS,
@@ -294,43 +296,85 @@ def _overlaid(reader: ScoreReader, stamp: ChunkStamp) -> ChunkStamp:
     return resolved
 
 
-def test_every_stamp_method_carries_the_score_store_value(tmp_path: Path) -> None:
-    """All six stamp-producing methods resolve through the score store."""
+def _mentions_stamp(annotation: Any) -> bool:
+    if annotation in (ChunkStamp, SearchHit):
+        return True
+    return any(_mentions_stamp(argument) for argument in get_args(annotation))
+
+
+def _stamp_bearing_members() -> set[str]:
+    """Every ``VectorStore`` member whose return value carries a stamp."""
+    found: set[str] = set()
+    for name, member in vars(VectorStore).items():
+        if not callable(member):
+            continue
+        try:
+            returned = get_type_hints(member).get("return")
+        except NameError, TypeError:
+            continue
+        if returned is not None and _mentions_stamp(returned):
+            found.add(name)
+    return found
+
+
+#: One fixture value per port parameter, so a member can be driven generically.
+_PORT_ARGS: dict[str, Any] = {
+    "chunk_id": "c1",
+    "dense": [0.0],
+    "sparse": None,
+    "filter": ChunkFilter(profile_id=_PROFILE),
+    "top_k": 10,
+    "page": Page(0, 10),
+    "vector": [0.0],
+    "threshold": 0.9,
+    "profile_id": _PROFILE,
+}
+
+
+def _call_member(reader: ScoreReader, name: str) -> Any:
+    parameters = inspect.signature(getattr(reader, name)).parameters
+    for parameter in parameters:
+        if parameter not in _PORT_ARGS:
+            pytest.fail(f"no fixture value for {name}({parameter}); extended the port?")
+    return getattr(reader, name)(**{parameter: _PORT_ARGS[parameter] for parameter in parameters})
+
+
+def _stamps_of(value: Any) -> list[ChunkStamp]:
+    if isinstance(value, ChunkStamp):
+        return [value]
+    if isinstance(value, SearchHit):
+        return [value.chunk]
+    if isinstance(value, PageResult):
+        return list(value.items)
+    if isinstance(value, tuple):
+        return _stamps_of(value[0]) if value else []
+    if isinstance(value, list):
+        return [stamp for item in value for stamp in _stamps_of(item)]
+    return []
+
+
+def test_every_stamp_bearing_port_member_is_overlaid(tmp_path: Path) -> None:
+    """The seam's coverage is derived from the protocol, not from a name list."""
     stamps = [_stamp("c1", decay_weight=1.0), _stamp("c2", decay_weight=1.0)]
-    reader, inner, store = _reader(tmp_path, stamps)
+    reader, _inner, store = _reader(tmp_path, stamps)
     store.apply(
         [
             ScoreUpdate(chunk_id="c1", decay_weight=0.42, last_reinforced=777.0),
             ScoreUpdate(chunk_id="c2", decay_weight=0.33, last_reinforced=888.0),
         ]
     )
-
-    singles = [stamp for stamp in [reader.get_chunk("c1")] if stamp is not None]
-    searches = [hit.chunk for hit in reader.search([0.0], None, ChunkFilter(profile_id=_PROFILE), 5)]
-    listed = reader.list_chunks(ChunkFilter(profile_id=_PROFILE), Page(0, 10)).items
-    snapshots = reader.snapshot_read(ChunkFilter(profile_id=_PROFILE))
-    duplicates = reader.near_duplicate([0.0], 0.9, _PROFILE)
-    ranked = [chunk for chunk, _ in reader.near_duplicate_ranked([0.0], 0.9, _PROFILE)]
-
     expected = {"c1": (0.42, 777.0), "c2": (0.33, 888.0)}
-    for sequence in (searches, listed, snapshots, duplicates, ranked):
-        assert len(sequence) == 2
-        for stamp in sequence:
+
+    members = _stamp_bearing_members()
+    assert len(members) >= 5
+
+    for name in sorted(members):
+        returned = _stamps_of(_call_member(reader, name))
+        assert returned, f"{name} returned no stamp to check"
+        for stamp in returned:
             decay, baseline = expected[stamp.chunk_id]
-            assert stamp.decay_weight == pytest.approx(decay)
-            assert stamp.last_reinforced == pytest.approx(baseline)
-    assert [stamp.chunk_id for stamp in singles] == ["c1"]
-    assert singles[0].decay_weight == pytest.approx(0.42)
-    assert singles[0].last_reinforced == pytest.approx(777.0)
-    # the inner store was never asked to resolve anything itself
-    assert set(inner.calls) == {
-        "get_chunk",
-        "search",
-        "list_chunks",
-        "snapshot_read",
-        "near_duplicate",
-        "near_duplicate_ranked",
-    }
+            assert stamp.decay_weight == pytest.approx(decay), f"{name} leaked a frozen weight"
+            assert stamp.last_reinforced == pytest.approx(baseline), f"{name} leaked a frozen baseline"
 
 
 def test_the_ingest_hot_path_probe_carries_the_score_store_value(tmp_path: Path) -> None:
@@ -420,6 +464,17 @@ def test_missing_row_scene_reinforced_then_cleared(tmp_path: Path) -> None:
     resolved = _overlaid(reader, stamp)
     assert resolved.decay_weight == pytest.approx(expected.decay_weight)
     assert resolved.last_reinforced == pytest.approx(stamp.ingested_at)
+
+
+def test_missing_row_scene_keeps_the_stored_baseline(tmp_path: Path) -> None:
+    """A row without a score entry still carries its own reinforcement baseline."""
+    stamp = _stamp("kept", ingested_at=_NOW - 50 * _DAY, baseline=_NOW - 5 * _DAY, confidence=0.9)
+    reader, _inner, _store = _reader(tmp_path, [stamp])
+
+    resolved = _overlaid(reader, stamp)
+
+    assert resolved.last_reinforced == pytest.approx(stamp.last_reinforced)
+    assert resolved.decay_weight == pytest.approx(resolve_missing_score(stamp, now=_NOW).decay_weight)
 
 
 def test_missing_row_scene_after_a_sweep(tmp_path: Path) -> None:

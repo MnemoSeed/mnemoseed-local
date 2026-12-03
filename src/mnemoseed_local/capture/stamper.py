@@ -16,6 +16,7 @@ soul/preference state (see tests/test_capture_neutrality.py).
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from collections.abc import Callable, Sequence
@@ -40,6 +41,8 @@ from mnemoseed_local.storage.ports import (
     WeightUpdate,
 )
 from mnemoseed_local.storage.score_store import ScoreStore, ScoreUpdate, score_updates_for
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- configuration
 
@@ -405,12 +408,15 @@ class StampWriter:
     def _apply_weights(self, updates: Sequence[WeightUpdate]) -> None:
         """Send reinforcement rebounds to the score store (the vector table is
         never rewritten for a score change)."""
-        if self._scores is not None:
-            self._scores.apply(
-                [ScoreUpdate.from_weight_update(update, at=self._clock()) for update in updates]
+        if self._scores is None:
+            logger.warning(
+                "no score store wired to the stamp writer: %d reinforcement write(s) fall back "
+                "to the vector table",
+                len(updates),
             )
+            self._store.update_weights(updates)
             return
-        self._store.update_weights(updates)
+        self._scores.apply([ScoreUpdate.from_weight_update(update, at=self._clock()) for update in updates])
 
     def _seed_new_scores(
         self, entries: Sequence[tuple[ChunkStamp, Sequence[float], SparseVector | None]]

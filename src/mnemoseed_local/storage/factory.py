@@ -156,6 +156,15 @@ def build_stores(config: Config, *, clock: Callable[[], float] | None = None) ->
     source: ScoreSource | None = (
         cast(ScoreSource, vector) if callable(getattr(vector, "read_score_page", None)) else None
     )
+    if source is None:
+        # Without the projection the store can never be seeded, so every chunk
+        # that predates this store keeps resolving the missing-row default. A
+        # driver swap must not reach that state quietly.
+        logger.warning(
+            "vector driver %r cannot project the score columns: the score store cannot be "
+            "seeded, and chunks without a score row keep resolving the missing-row default",
+            cast(Store, vector).info.name,
+        )
     return Stores(
         instances=resolved,
         report=report,

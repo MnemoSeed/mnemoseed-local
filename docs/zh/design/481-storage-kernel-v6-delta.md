@@ -33,6 +33,14 @@ S1 仍从**向量列**求值存储侧的下限（`ChunkFilter.min_decay` / pin �
 
 冻结分片只列了四个写入者；`remember` 同样创建 chunk 并写权重，必须走同一契约（S1 已按 R23 处理）。
 
+## R28（S1 实现 QA 后的契约补充）
+
+**缺行解析的 `last_reinforced`**：缺行时取**该行自身的 `last_reinforced`**；该字段为 `NULL` 时取 `ingested_at`。理由：v6 R23 已把默认解析限定为「S1 之前或评分行丢失的行」，而这些行的 `last_reinforced` 列是有值的（`lancedb_embedded.py:703-705` 只在 NULL 时才用 `ingested_at` 兜底）；一律取 `ingested_at` 会与这些行的真实基线不符。v2 §3.1.1 的原始措辞由本条取代。
+
+**源值校验**：`last_reinforced` 与 `decay_weight` 一样必须拒绝非有限值（拒绝时抛具名错误），AC-3 的「有限且在 [0,1]」只覆盖权重，基线的时间戳同样不得是 NaN/inf。
+
+**冻结哈希口径**：冻结记录里的 SHA-256 是**仓库 blob 的 LF 字节**；Windows 检出的 CRLF 版本不适用。
+
 ## 关项对照
 
 | 事项 | 处置 |
