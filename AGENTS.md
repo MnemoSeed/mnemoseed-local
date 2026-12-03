@@ -111,7 +111,7 @@ listing captured earlier in the session.
 ## Org pointer
 
 The umbrella multi-agent org protocol lives in the private HQ: `../org/PROTOCOL.md`
-(relative to this repo's parent layout). On session start read `../org/_state.md`
+(relative to this repo's parent layout). On session start read `../org/_state/repos/mnemoseed-local.md`
 for in-flight batches and blockers; refresh it when a batch lands. Plans and their
 estimates live in `../org/plans/`.
 
