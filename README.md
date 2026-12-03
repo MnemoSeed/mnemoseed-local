@@ -1,17 +1,35 @@
 # MnemoSeed Local
 
-**Local memory for your coding agents.**
+**Give your coding agents memory that carries across sessions.**
 
-MnemoSeed Local is a single-user memory layer that runs on your machine. It
-captures conversations, retrieves relevant context across sessions, and provides
-a local web console. Adapters are available for OpenCode, Claude Code, ZCode,
-and Codex CLI; Claude Desktop gets an MCP entry (no hook, so memory there is
-written by the assistant's own tool calls). The OpenCode plugin is a V2 plugin
-definition and requires OpenCode 2.x; V1-shape plugin functions do not run on
-2.x, and this plugin does not run on 1.x.
+MnemoSeed Local is the free, open-source community edition of
+[MnemoSeed](https://mnemoseed.tech), released under the [MIT license](LICENSE).
+It gives developers a way to try MnemoSeed's memory workflow today: capture
+what happened in a coding session, recall relevant context when work resumes,
+and inspect stored memory in the web console.
 
-[Website](https://mnemoseed.tech) · [Complete guide](docs/guide.md) ·
-[GitHub Sponsors](https://github.com/sponsors/MnemoSeed)
+### What you can use today
+
+- **Resume work with context.** Connected coding agents can capture sessions
+  and recall relevant decisions, preferences, and past work in later sessions.
+  You can also explicitly save or pin information and inspect where a recalled
+  item came from.
+- **Connect the tools you use.** Start with OpenCode, Claude Code, ZCode, or
+  Codex CLI. Claude Desktop can use memory tools through MCP without
+  automatic hook capture. See the [host table](#supported-hosts) for setup
+  and compatibility.
+- **Choose whether to consolidate memory.** Capture and recall do not need a
+  chat-model provider. The optional dream pass extracts structured facts
+  after you configure a model.
+
+This edition runs on one machine for one user, with no MnemoSeed account
+required. MnemoSeed's broader goal is to carry useful agent memory across
+sessions, tools, and environments. A separate hosted MnemoSeed service is
+planned; this repository does not include that service or multi-device sync.
+Follow [mnemoseed.tech](https://mnemoseed.tech) for the product direction.
+
+[Complete guide](docs/guide.md) · [中文文档](docs/zh/README.md) ·
+[Report an issue](https://github.com/MnemoSeed/mnemoseed-local/issues)
 
 ## Install
 
@@ -56,7 +74,7 @@ Ollama convenience; hardware requirements depend on the bound model.
 
 | Host | Setup |
 | --- | --- |
-| OpenCode | [Plugin setup](docs/guide.md#opencode) |
+| OpenCode 2.x | [Plugin setup](docs/guide.md#opencode); OpenCode 1.x is not supported |
 | Claude Code | [Hook setup](docs/guide.md#claude-code) |
 | ZCode | [Host setup](docs/guide.md#zcode) |
 | Codex CLI | [Host setup and trust review](docs/guide.md#codex-cli) |
@@ -82,7 +100,7 @@ safe to repeat and picks up after the last settled ordinal.
 Historical turns are stored **verbatim**: Codex records can contain plaintext
 secrets and injected host scaffolding, and import performs no redaction.
 Import does not add score-pool credit and therefore does not trigger dreams;
-run `mnemoseed-local dream --once` yourself if you want consolidation.
+run `mnemoseed-local dream once` yourself if you want consolidation.
 See the [import guide](docs/guide.md#import-historical-sessions).
 
 ## Documentation and support
@@ -99,11 +117,13 @@ See the [import guide](docs/guide.md#import-historical-sessions).
 Memory is stored in plaintext; there is no encryption-at-rest guarantee.
 Dreaming runs only after you bind a model: a locally detected Ollama or a
 remote provider endpoint can be configured, and a remote endpoint receives
-the data sent to it. Multi-device sync and a hosted
-cloud daemon are outside this edition. Experience learning remains unfinished
-and off; dream currently produces structured facts. Login autostart (Windows
-logon task, Linux systemd user unit, macOS launchd agent), when registered,
-does not recover the daemon after a crash.
+the data sent to it. Experience learning remains unfinished and off; dream
+currently produces structured facts, not lessons learned from mistakes. Login
+autostart, when registered, does not recover the daemon after a crash. See the
+[daemon lifecycle](docs/guide.md#daemon-lifecycle) for platform details.
+
+For recent work on recall quality and latency, and for the distinction between
+implemented behavior and design proposals, see the [current status](docs/guide.md#status).
 
 ## Sponsor MnemoSeed
 
