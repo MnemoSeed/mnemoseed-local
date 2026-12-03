@@ -16,7 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from mnemoseed_local.config import CONFIG_DIR, DEFAULT_INSTANCE, LAYER_TYPES, Config
+from mnemoseed_local.config import (
+    CONFIG_DIR,
+    DEFAULT_INSTANCE,
+    LAYER_TYPES,
+    RECALL_PATH_LEGACY,
+    Config,
+)
 from mnemoseed_local.retrieve.readview import ScoreReader
 from mnemoseed_local.storage.ports import (
     CapabilityStartupError,
@@ -144,6 +150,24 @@ def build_stores(config: Config, *, clock: Callable[[], float] | None = None) ->
 
     score_store = ScoreStore(score_db_path(config))
     vector = cast(VectorStore, resolved["vector"][DEFAULT_INSTANCE])
+    attach = getattr(vector, "attach_scores", None)
+    if attach is not None:
+        attach(score_store)
+    select = getattr(vector, "select_recall_path", None)
+    if select is None:
+        if config.recall.path != RECALL_PATH_LEGACY:
+            # A store that cannot serve the requested path must say so: silently
+            # ranking differently from the configuration is the failure mode the
+            # dual-path discipline exists to prevent.
+            logger.warning(
+                "recall path %r requested but vector driver %r cannot serve it; serving %r",
+                config.recall.path,
+                cast(Store, vector).info.name,
+                RECALL_PATH_LEGACY,
+            )
+    else:
+        select(config.recall.path)
+    logger.info("recall read path: %s", config.recall.path)
     resolved["vector"][DEFAULT_INSTANCE] = cast(
         Store,
         ScoreReader(

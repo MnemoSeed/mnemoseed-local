@@ -140,6 +140,101 @@ class ChunkFilter:
 
 
 @dataclass(frozen=True)
+class StaticAdmission:
+    """The admission half of a vector read: the columns the vector table carries.
+
+    Every field mirrors the same-named :class:`ChunkFilter` field, so the two
+    are a lossless pair for the admission surface: profile scope, ingestion and
+    turn windows, session, entity cues, an explicit id set and the two flags.
+    The score-derived bands are NOT here — they live in :class:`DynamicRank`.
+    """
+
+    profile_id: str
+    ingested_after: float | None = None
+    ingested_before: float | None = None
+    session_id: str | None = None
+    turn_start: int | None = None
+    turn_end: int | None = None
+    entities: tuple[str, ...] = ()
+    chunk_ids: tuple[str, ...] = ()
+    consolidated: bool | None = None
+    needs_reconcile: bool | None = None
+    entities_allow_missing: bool = False
+    rules_not_null: bool = False
+
+    @classmethod
+    def from_filter(cls, filter: ChunkFilter) -> StaticAdmission:
+        """The admission half of `filter` (its score bands are dropped)."""
+        return cls(
+            profile_id=filter.profile_id,
+            ingested_after=filter.ingested_after,
+            ingested_before=filter.ingested_before,
+            session_id=filter.session_id,
+            turn_start=filter.turn_start,
+            turn_end=filter.turn_end,
+            entities=filter.entities,
+            chunk_ids=filter.chunk_ids,
+            consolidated=filter.consolidated,
+            needs_reconcile=filter.needs_reconcile,
+            entities_allow_missing=filter.entities_allow_missing,
+            rules_not_null=filter.rules_not_null,
+        )
+
+    def to_filter(self) -> ChunkFilter:
+        """This admission as a filter carrying no score band."""
+        return ChunkFilter(
+            profile_id=self.profile_id,
+            ingested_after=self.ingested_after,
+            ingested_before=self.ingested_before,
+            session_id=self.session_id,
+            turn_start=self.turn_start,
+            turn_end=self.turn_end,
+            entities=self.entities,
+            chunk_ids=self.chunk_ids,
+            consolidated=self.consolidated,
+            needs_reconcile=self.needs_reconcile,
+            entities_allow_missing=self.entities_allow_missing,
+            rules_not_null=self.rules_not_null,
+        )
+
+
+@dataclass(frozen=True)
+class DynamicRank:
+    """The ranking half of a vector read: the decay bands a row must clear.
+
+    ``min_decay`` is the main candidate floor; ``pin_min_decay`` is the lower
+    bound of the two-band admission (design/09 §3.5) and only binds below the
+    main floor. Evaluation is per row against the CURRENT decay weight, so a
+    caller must resolve the weight before asking — the vector row's own column
+    is a frozen snapshot of it.
+    """
+
+    min_decay: float = 0.0
+    pin_min_decay: float | None = None
+
+    @classmethod
+    def from_filter(cls, filter: ChunkFilter) -> DynamicRank:
+        """The score-band half of `filter`."""
+        return cls(min_decay=filter.min_decay, pin_min_decay=filter.pin_min_decay)
+
+    @property
+    def two_band(self) -> bool:
+        """True when the pin band binds below the main floor."""
+        return self.pin_min_decay is not None and self.pin_min_decay < self.min_decay
+
+    def admits(self, decay_weight: float, *, explicit_pin: bool) -> bool:
+        """Whether a row at `decay_weight` clears the bands (mirrors the SQL)."""
+        if self.two_band:
+            pin_band = explicit_pin and decay_weight >= float(self.pin_min_decay or 0.0)
+            if self.min_decay > 0.0:
+                return decay_weight >= self.min_decay or pin_band
+            return pin_band
+        if self.min_decay > 0.0:
+            return decay_weight >= self.min_decay
+        return True
+
+
+@dataclass(frozen=True)
 class SearchHit:
     """One hybrid-search result (similarity feeds downstream scoring)."""
 

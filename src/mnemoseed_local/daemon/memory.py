@@ -2090,10 +2090,7 @@ class MemoryService:
             return [], self._non_focal_count(profile_id, session_id, query_folded, seen)
         floor = self._config.capture.auto_recall_focal_floor
         now = self._clock()
-        page = self._stores.vector.list_chunks(
-            ChunkFilter(profile_id=profile_id, entities=entities, min_decay=floor),
-            Page(0, _SCAN_PAGE_LIMIT),
-        )
+        survivors = self._survivor_page(ChunkFilter(profile_id=profile_id, entities=entities), floor)
         # expired-window tier, decay, recency-stamp, turn_start, kind, id,
         # text — the expired tier first (PRD-281), then greedily by decay desc
         # and newest-first (D4): stamp desc, then turn_start desc. The stamp is
@@ -2106,7 +2103,7 @@ class MemoryService:
         # sentinel (they have no turn window) so a chunk always precedes a
         # node on a full tie (chunks first).
         candidates: list[tuple[bool, float, float, int, str, str, str, str]] = []
-        for chunk in page.items:
+        for chunk in survivors:
             if chunk.provenance.session_id == session_id:
                 continue  # the requesting session never sees its own chunks
             if chunk.chunk_id in seen:
@@ -2181,6 +2178,38 @@ class MemoryService:
             break
         return items, self._non_focal_count(profile_id, session_id, query_folded, seen)
 
+    def _survivor_page(self, filter: ChunkFilter, floor: float) -> list[ChunkStamp]:
+        """The newest survivors of a filtered read, at CURRENT weights.
+
+        The decay floor is applied here rather than in the storage filter: the
+        vector row's decay column is a frozen snapshot that never moves with a
+        reinforcement, so filtering on it would both admit faded rows and hide
+        reinforced ones. ``_SCAN_PAGE_LIMIT`` bounds the SELECTION over
+        survivors, never the density order — the id set the page is taken from
+        is every survivor, so a page can never stop short of one.
+
+        A store with no score rows has no current weight to filter on: that
+        state (seeding not started) keeps serving the vector column's floor,
+        which is exactly what it served before.
+        """
+        if filter.chunk_ids:
+            raise ValueError("a survivor page never combines with an id restriction")
+        scores = self._stores.scores
+        if scores.count() == 0:
+            return list(
+                self._stores.vector.list_chunks(
+                    replace(filter, min_decay=floor), Page(0, _SCAN_PAGE_LIMIT)
+                ).items
+            )
+        survivors = scores.ids_at_least(floor)
+        if not survivors:
+            return []
+        return list(
+            self._stores.vector.list_chunks(
+                replace(filter, chunk_ids=tuple(survivors)), Page(0, _SCAN_PAGE_LIMIT)
+            ).items
+        )
+
     def _non_focal_count(
         self, profile_id: str, session_id: str, query_folded: set[str], seen: set[str]
     ) -> int:
@@ -2190,13 +2219,10 @@ class MemoryService:
         mid-session recall can never serve. Nodes are excluded (consolidated
         graph entries are a different population); the probe is a bounded,
         per-scan observation, never a selection."""
-        page = self._stores.vector.list_chunks(
-            ChunkFilter(profile_id=profile_id, min_decay=NON_FOCAL_FLOOR),
-            Page(0, _SCAN_PAGE_LIMIT),
-        )
+        page = self._survivor_page(ChunkFilter(profile_id=profile_id), NON_FOCAL_FLOOR)
         floor = self._config.capture.auto_recall_focal_floor
         count = 0
-        for chunk in page.items:
+        for chunk in page:
             if chunk.provenance.session_id == session_id:
                 continue
             if chunk.chunk_id in seen:

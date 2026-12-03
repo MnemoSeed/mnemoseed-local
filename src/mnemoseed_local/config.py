@@ -152,6 +152,13 @@ DEFAULT_CAPTURE_IDLE_FLUSH_SEC: float = 600.0
 DEFAULT_RECALL_RESCUE_FLOOR: float = 0.15
 DEFAULT_RECALL_RESCUE_CUE_MIN: float = 0.2
 
+#: Recall read paths: ``legacy`` ranks inside one vector scan with the score
+#: bands pushed into its WHERE clause; ``split`` admits on the vector table and
+#: ranks in process against the score store. Startup-scope, file-only.
+RECALL_PATH_LEGACY: str = "legacy"
+RECALL_PATH_SPLIT: str = "split"
+RECALL_PATHS: frozenset[str] = frozenset({RECALL_PATH_LEGACY, RECALL_PATH_SPLIT})
+
 #: The T3a enum sets, shared by the config loader and the configwrite registry
 #: (a drift between the two is a validation split — one source, both consumers).
 DREAM_HARDWARE_TIERS: frozenset[str] = frozenset({"standard", "lite", "advanced"})
@@ -352,10 +359,17 @@ class RecallConfig:
     bound is the hybrid retriever's main candidate floor); ``rescue_cue_min``
     is the cue-overlap minimum a below-main-floor flashbulb pin must clear to
     enter the pool. Both are calibration items owned by the eval harness.
+
+    ``path`` selects the recall read path: ``legacy`` ranks inside one vector
+    scan, ``split`` admits on the vector table and ranks in process against the
+    score store. It is a startup-scope, file-only key — the path is fixed for a
+    process lifetime, so it is deliberately absent from the configwrite
+    registry and no ``config set`` for it exists.
     """
 
     rescue_floor: float = DEFAULT_RECALL_RESCUE_FLOOR
     rescue_cue_min: float = DEFAULT_RECALL_RESCUE_CUE_MIN
+    path: str = "legacy"
 
 
 @dataclass(frozen=True)
@@ -877,6 +891,7 @@ def load_config(path: Path | None = None) -> Config:
 
     # [recall] table (design/09 §3.5): the MCP explicit-recall rescue band.
     # Both thresholds are unit-range numbers owned by the eval calibration.
+    # ``path`` is the startup-scope read-path switch (legacy | split).
     recall = RecallConfig()
     recall_raw = raw.get("recall")
     if recall_raw is not None:
@@ -887,7 +902,10 @@ def load_config(path: Path | None = None) -> Config:
         cue_raw = recall_table.get("rescue_cue_min", DEFAULT_RECALL_RESCUE_CUE_MIN)
         if not _is_positive_number(cue_raw) or float(cue_raw) > 1.0:
             raise ConfigError("recall.rescue_cue_min", "must be a number in (0, 1]")
-        recall = RecallConfig(rescue_floor=float(floor_raw), rescue_cue_min=float(cue_raw))
+        path_raw = recall_table.get("path", RECALL_PATH_LEGACY)
+        if not isinstance(path_raw, str) or path_raw not in RECALL_PATHS:
+            raise ConfigError("recall.path", f"must be one of {', '.join(sorted(RECALL_PATHS))}")
+        recall = RecallConfig(rescue_floor=float(floor_raw), rescue_cue_min=float(cue_raw), path=path_raw)
 
     # [visibility] table: the in-conversation signal mode. The enum set
     # is shared with the configwrite registry so load-time and write-time

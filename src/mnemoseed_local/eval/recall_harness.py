@@ -368,11 +368,9 @@ class RecallRig:
             if decay < 1.0
         ]
         if updates:
-            # The declared weight lands in both stores: this slice still
-            # evaluates the storage-side dynamic floor on the vector column
-            # while the read seam serves the score store, so a fixture that
-            # wants a corpus weight has to carry it on both surfaces.
-            self._state.stores.vector.update_weights([update for update, _baseline in updates])
+            # The declared weight is a score, so it lands in the score store
+            # only: the read path ranks on the current weight, and writing the
+            # vector column as well would keep a frozen copy alive.
             self._state.stores.scores.apply(
                 [ScoreUpdate.from_weight_update(update, at=baseline) for update, baseline in updates]
             )

@@ -48,10 +48,12 @@ __all__ = [
     "DEFAULT_SEED_PAGE_SIZE",
     "SCORE_SCHEMA_VERSION",
     "ChunkScore",
+    "ChunkScores",
     "InvalidSourceScoreError",
     "ScoreSource",
     "ScoreStore",
     "ScoreUpdate",
+    "default_decay",
     "quantize_decay",
     "resolve_missing_score",
     "score_updates_for",
@@ -69,8 +71,10 @@ SCORE_SCHEMA_VERSION = 1
 DEFAULT_SEED_PAGE_SIZE = 2000
 
 #: SQLite bind-variable budget for one id lookup. ``get_many`` splits larger
-#: reads into sequential batches rather than issuing one statement per row.
-_IN_BATCH = 500
+#: reads into sequential batches rather than issuing one statement per row; the
+#: budget sits under SQLite's own 32,766-variable ceiling, so a whole corpus
+#: arrives in a handful of statements instead of one per few hundred ids.
+_IN_BATCH = 10_000
 
 _SCHEMA = (
     """
@@ -138,6 +142,18 @@ class ScoreSource(Protocol):
     """The projection read seeding copies from (five score columns, no text)."""
 
     def read_score_page(self, offset: int, limit: int) -> Sequence[Mapping[str, Any]]: ...
+
+
+class ChunkScores(Protocol):
+    """The score surface a storage driver needs, and nothing more.
+
+    A read for the ranking join and a delete for the row-removal paths: the
+    driver never writes a score, so it never learns the write vocabulary.
+    """
+
+    def get_many(self, chunk_ids: Sequence[str]) -> Mapping[str, ChunkScore]: ...
+
+    def delete_scores(self, chunk_ids: Sequence[str]) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -211,6 +227,38 @@ def _baseline(stamp: ChunkStamp) -> float:
     return chunk_baseline(stamp)
 
 
+def default_decay(
+    confidence: float,
+    source: str,
+    *,
+    consolidated: bool,
+    ingested_at: float,
+    now: float,
+    lambda_per_type: Mapping[str, float] | None = None,
+) -> float:
+    """The decay weight of a chunk that carries no score row.
+
+    A missing row means the chunk was never reinforced and never swept, so the
+    weight is the decay curve evaluated from its own ingestion time.
+    """
+    # The decay package imports the storage factory at module scope.
+    from mnemoseed_local.decay.model import (
+        DEFAULT_LAMBDA_PER_TYPE,
+        SECONDS_PER_DAY,
+        chunk_lambda_type,
+        decay_weight,
+        lambda_for,
+    )
+
+    lam = lambda_for(
+        chunk_lambda_type(source),
+        lambda_per_type if lambda_per_type is not None else DEFAULT_LAMBDA_PER_TYPE,
+        consolidated=consolidated,
+    )
+    days = max(0.0, (now - ingested_at) / SECONDS_PER_DAY)
+    return decay_weight(confidence, lam, days)
+
+
 def resolve_missing_score(
     chunk: ChunkStamp,
     *,
@@ -223,24 +271,16 @@ def resolve_missing_score(
     weight is the decay curve evaluated from its own ingestion time and the
     baseline is that same timestamp.
     """
-    # The decay package imports the storage factory at module scope.
-    from mnemoseed_local.decay.model import (
-        DEFAULT_LAMBDA_PER_TYPE,
-        SECONDS_PER_DAY,
-        chunk_lambda_type,
-        decay_weight,
-        lambda_for,
-    )
-
-    lam = lambda_for(
-        chunk_lambda_type(chunk.provenance.source),
-        lambda_per_type if lambda_per_type is not None else DEFAULT_LAMBDA_PER_TYPE,
-        consolidated=chunk.consolidated,
-    )
-    days = max(0.0, (now - chunk.ingested_at) / SECONDS_PER_DAY)
     return ChunkScore(
         chunk_id=chunk.chunk_id,
-        decay_weight=decay_weight(chunk.provenance.confidence, lam, days),
+        decay_weight=default_decay(
+            chunk.provenance.confidence,
+            chunk.provenance.source,
+            consolidated=chunk.consolidated,
+            ingested_at=chunk.ingested_at,
+            now=now,
+            lambda_per_type=lambda_per_type,
+        ),
         last_reinforced=_baseline(chunk),
         hit_count=0,
         last_hit_at=None,
@@ -347,6 +387,21 @@ class ScoreStore:
     def count(self) -> int:
         row = self._conn().execute("SELECT COUNT(*) AS total FROM chunk_score").fetchone()
         return int(row["total"]) if row is not None else 0
+
+    def ids_at_least(self, floor: float) -> list[str]:
+        """Ids whose CURRENT weight clears `floor`.
+
+        A reader that needs a decay floor over a wide set gets its id set here
+        and pays one filtered scan, instead of walking the whole corpus page by
+        page: the score store is the authoritative weight, the vector column is
+        a frozen snapshot of it.
+        """
+        rows = (
+            self._conn()
+            .execute("SELECT chunk_id FROM chunk_score WHERE decay_weight >= ?", (float(floor),))
+            .fetchall()
+        )
+        return [str(row["chunk_id"]) for row in rows]
 
     # ---------------------------------------------------------------- meta
 

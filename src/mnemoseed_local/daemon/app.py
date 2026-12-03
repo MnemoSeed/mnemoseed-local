@@ -267,6 +267,7 @@ class HealthSnapshot:
     gate_ok: bool
     degradations: list[dict[str, str]]
     hard_missing: list[dict[str, str]]
+    recall_path: str = "legacy"
 
 
 def _capabilities_payload(snap: HealthSnapshot, readiness: DreamRouteReadiness | None) -> dict[str, Any]:
@@ -1230,6 +1231,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         gate_ok=stores.report.ok,
         degradations=[_issue_payload(i) for i in stores.report.degradations],
         hard_missing=[_issue_payload(i) for i in stores.report.hard_missing],
+        recall_path=config.recall.path,
     )
     write_endpoint(
         EndpointRecord(
@@ -1388,6 +1390,7 @@ def create_app(
                 "hard_missing": snap.hard_missing,
             },
             "dream_route": readiness.status() if readiness is not None else None,
+            "recall": {"path": snap.recall_path},
             "capabilities": _capabilities_payload(snap, readiness),
             "process_commit_mb": process_commit_mb(),
         }
