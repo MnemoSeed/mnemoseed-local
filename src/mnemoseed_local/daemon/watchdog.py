@@ -46,6 +46,8 @@ from dataclasses import dataclass
 from dataclasses import replace as _replace_result
 from typing import Literal, NoReturn
 
+from mnemoseed_local import daemon_state
+
 logger = logging.getLogger("mnemoseed_local.daemon")
 
 WATCHDOG_BOOT_GRACE_S = 300.0
@@ -459,8 +461,8 @@ class Watchdog:
         """Last words, forensic dump, then force-exit — the production fire path.
 
         The dump is a forensic artifact (F2 根治 D5): every thread's stack
-        lands in ``CONFIG_DIR/daemon.log`` (append; the file is bounded only by
-        the boot-time one-generation rotation in app.py, so a single
+        lands in the durable log in ``CONFIG_DIR`` (append; the file is bounded
+        only by the boot-time one-generation rotation in app.py, so a single
         daemon-lifetime dump is never dropped) so the hung teardown's players
         are on disk after the process is gone. CONFIG_DIR is
         resolved at call time — a relocated home is honored. The header and
@@ -489,7 +491,7 @@ class Watchdog:
                 from mnemoseed_local.config import CONFIG_DIR
 
                 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-                with open(CONFIG_DIR / "daemon.log", "a", encoding="utf-8") as dump:
+                with open(CONFIG_DIR / daemon_state.DAEMON_LOG_NAME, "a", encoding="utf-8") as dump:
                     dump.write(
                         f"\n--- watchdog forensic dump ({reason}) at "
                         f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())} on "

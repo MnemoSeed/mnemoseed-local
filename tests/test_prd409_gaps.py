@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
 import test_hook_ts_behavior as ts
 
 _PROBE = r"""
@@ -34,7 +35,7 @@ def test_windows_pid_zero_probe_distinguishes_live_from_dead() -> None:
     for a dead one. It cannot detect PID reuse, so the instance_id handshake
     remains the authority before any bearer is presented."""
     if shutil.which("node") is None:
-        return
+        pytest.skip("node toolchain unavailable on this machine")
     result = subprocess.run(["node", "-e", _PROBE], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout.strip().splitlines()[-1])

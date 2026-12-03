@@ -8,8 +8,8 @@ then decomposes the wire total into the measured stages and the residual that
 carries assembly, budget and transport.
 
 The probe population is the baseline's: the same seeded plan (seed 20261127,
-stratified sampling) trimmed to two probes per family. Boot artifacts of an
-earlier run are removed from the copy before the manifest check, the model
+stratified sampling) trimmed to two probes per family. Transient boot files of
+an earlier run are removed from the copy before the manifest check, the model
 cache is staged read-only from the installed runtime, and the daemon boots on a
 spare loopback port (never 7788, never the installed runtime).
 
@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from mnemoseed_local import daemon_state
 from mnemoseed_local.eval.bridge_sweep import SweepRig, _config_toml, _latency_stats
 from mnemoseed_local.eval.corpus_baseline import (
     _PROFILE_ID,
@@ -75,20 +76,6 @@ _DERIVED: tuple[str, ...] = ("ann_fused_minus_dense", "route_overhead")
 
 #: The additive stages of the decomposition (their means sum to the wire mean).
 _ADDITIVE_STAGES: tuple[str, ...] = ("cue_extract", "embed", "search_full")
-
-#: The boot artifacts an earlier daemon run leaves in the copy.
-_BOOT_ARTIFACTS: tuple[str, ...] = (
-    "secrets",
-    "daemon.log",
-    "daemon.err.log",
-    "daemon.out.log",
-    "eval",
-    "daemon.coordination.lock",
-)
-
-#: The boot artifacts that are directories: the only entries the cleaner may
-#: remove recursively.
-_BOOT_ARTIFACT_DIRS: frozenset[str] = frozenset({"secrets", "eval"})
 
 #: The execution provider the embed driver hands to its InferenceSession.
 _DRIVER_PROVIDERS: tuple[str, ...] = ("CPUExecutionProvider",)
@@ -140,16 +127,17 @@ class ProbeProfile:
 def _clean_boot_artifacts(
     home: Path,
     *,
-    names: Sequence[str] = _BOOT_ARTIFACTS,
-    directories: frozenset[str] = _BOOT_ARTIFACT_DIRS,
+    names: Sequence[str] | None = None,
+    directories: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Remove an earlier run's boot artifacts from the copy so the manifest
-    check sees the clean copy set. Only the named entries are touched, each
-    one a direct child of ``home`` (printed before it is removed). A directory
-    is removed only when it is declared a directory artifact, and never a
-    directory that merely bears a file artifact's name."""
+    """Remove the named boot artifacts from a copied home. Only the named
+    entries are touched, each one a direct child of ``home`` (printed before
+    it is removed). A directory is removed only when it is declared a directory
+    artifact, and never a directory that merely bears a file artifact's name."""
     if not home.is_dir():
         raise RuntimeError(f"corpus home {home} is not a directory")
+    if names is None:
+        names = daemon_state.transient_boot_files()
     root = home.resolve()
     removed: list[str] = []
     for name in names:

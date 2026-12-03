@@ -33,6 +33,7 @@ import auth_support
 import pytest
 from _ports import listening_loopback_socket
 
+from mnemoseed_local import daemon_state
 from mnemoseed_local.capture.pool import PoolEvent, PoolEventKind
 from mnemoseed_local.daemon.app import DreamWorker
 from mnemoseed_local.daemon.watchdog import _PROBE_TIMEOUT_S, Watchdog, default_probe
@@ -465,6 +466,27 @@ def test_watchdog_fire_dump_failure_never_blocks_exit(
     watchdog = Watchdog("127.0.0.1", 7788, exit_func=lambda code: exit_calls.append(code))
     watchdog._default_fire("boot-grace")
     assert exit_calls == [1], "a dump failure must never block the fire exit"
+
+
+def test_watchdog_forensic_dump_resolves_its_name_from_daemon_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fire path's forensic dump takes its file name from daemon_state at
+    call time: a patched name puts the dump there and leaves the literal
+    daemon.log absent."""
+    _detach_daemon_log_handler()
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(daemon_state, "DAEMON_LOG_NAME", "patched-daemon.log")
+    exit_calls: list[int] = []
+
+    watchdog = Watchdog("127.0.0.1", 7788, exit_func=lambda code: exit_calls.append(code))
+    watchdog._default_fire("boot-grace")
+
+    dumped = tmp_path / "patched-daemon.log"
+    assert exit_calls == [1]
+    assert dumped.is_file()
+    assert "watchdog forensic dump (boot-grace)" in dumped.read_text(encoding="utf-8")
+    assert not (tmp_path / "daemon.log").exists()
 
 
 def test_watchdog_fire_debug_log_failure_never_blocks_exit(
@@ -919,6 +941,61 @@ def test_daemon_log_handler_follows_patched_config_dir(
             assert base.startswith(str(tmp_path)), f"handler writes to {base!r}, not the tmp home"
     finally:
         _detach_daemon_log_handler()
+
+
+def test_daemon_log_handler_resolves_its_names_from_daemon_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The durable handler takes both its file name and its identity from
+    daemon_state at attach time: a patched name redirects the file, the attach
+    check keeps that name unique, and the release finds it again."""
+    from mnemoseed_local.daemon.app import (
+        _attach_daemon_log_handler,
+        _release_daemon_log_handler,
+    )
+
+    _detach_daemon_log_handler()
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(daemon_state, "DAEMON_LOG_NAME", "patched-daemon.log")
+    patched = tmp_path / "patched-daemon.log"
+    try:
+        _attach_daemon_log_handler()
+        _attach_daemon_log_handler()
+        logging.getLogger("mnemoseed_local").info("patched name probe")
+
+        assert patched.is_file()
+        assert patched.read_text(encoding="utf-8").count("patched name probe") == 1, (
+            "the record must land in the patched file exactly once"
+        )
+        assert not (tmp_path / "daemon.log").exists()
+
+        _release_daemon_log_handler()
+        logging.getLogger("mnemoseed_local").info("released name probe")
+        assert "released name probe" not in patched.read_text(encoding="utf-8")
+    finally:
+        _release_daemon_log_handler()
+        _detach_daemon_log_handler()
+
+
+def test_daemon_log_rotation_resolves_its_names_from_daemon_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Boot rotation renames the live file to the archive daemon_state declares,
+    so a patched pair moves the bytes to the patched archive name."""
+    from mnemoseed_local.daemon.app import _DAEMON_LOG_MAX_BYTES, _rotate_daemon_log_if_oversized
+
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(daemon_state, "DAEMON_LOG_NAME", "patched-daemon.log")
+    monkeypatch.setattr(daemon_state, "DAEMON_LOG_ARCHIVE_NAME", "patched-daemon.log.1")
+    live = tmp_path / "patched-daemon.log"
+    oversized = b"x" * (_DAEMON_LOG_MAX_BYTES + 1)
+    live.write_bytes(oversized)
+
+    _rotate_daemon_log_if_oversized()
+
+    assert not live.exists()
+    assert (tmp_path / "patched-daemon.log.1").read_bytes() == oversized
+    assert not (tmp_path / "daemon.log.1").exists()
 
 
 # ------------------------------------------- QA I-2: B6 stall red line

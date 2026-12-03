@@ -38,7 +38,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.staticfiles import StaticFiles
 
-from mnemoseed_local import __version__
+from mnemoseed_local import __version__, daemon_state
 from mnemoseed_local.capture import (
     ScoringPipeline,
     StrippingPipeline,
@@ -124,7 +124,6 @@ logger = logging.getLogger("mnemoseed_local.daemon")
 # is per boot cycle — each boot rotates at most one ~cap-sized generation, so disk
 # usage is bounded at the next boot.
 _DAEMON_LOG_MAX_BYTES = 20 * 1024 * 1024
-_DAEMON_LOG_ARCHIVE_NAME = "daemon.log.1"
 
 # The dream role the reflect boundary runs (A2 MVP), and the B1 ensemble
 # verify judging seat (design/01 decision 1): roles stay pipeline-internal
@@ -1054,11 +1053,11 @@ def _rotate_daemon_log_if_oversized() -> None:
     attach still proceeds against whatever file is present."""
     from mnemoseed_local.config import CONFIG_DIR
 
-    log_path = CONFIG_DIR / "daemon.log"
+    log_path = CONFIG_DIR / daemon_state.DAEMON_LOG_NAME
     try:
         if not log_path.exists() or log_path.stat().st_size <= _DAEMON_LOG_MAX_BYTES:
             return
-        log_path.replace(CONFIG_DIR / _DAEMON_LOG_ARCHIVE_NAME)
+        log_path.replace(CONFIG_DIR / daemon_state.DAEMON_LOG_ARCHIVE_NAME)
     except OSError as error:
         # A pre-existing .1 that cannot be replaced, or a held handle, leaves
         # the oversized log in place; the next boot retries. Never fatal.
@@ -1077,7 +1076,7 @@ def _attach_daemon_log_handler() -> None:
     the handler again (``_release_daemon_log_handler``)."""
     target = logging.getLogger("mnemoseed_local")
     for handler in target.handlers:
-        if getattr(handler, "name", None) == "daemon.log":
+        if getattr(handler, "name", None) == daemon_state.DAEMON_LOG_NAME:
             return
     # Resolve CONFIG_DIR at call time, not import time, so a test (or a
     # process that relocated its home) monkeypatching config.CONFIG_DIR is
@@ -1089,8 +1088,8 @@ def _attach_daemon_log_handler() -> None:
     # Bound the append-forever log before opening it (never rotate a file the
     # handler already holds open).
     _rotate_daemon_log_if_oversized()
-    handler = logging.FileHandler(CONFIG_DIR / "daemon.log", encoding="utf-8")
-    handler.name = "daemon.log"
+    handler = logging.FileHandler(CONFIG_DIR / daemon_state.DAEMON_LOG_NAME, encoding="utf-8")
+    handler.name = daemon_state.DAEMON_LOG_NAME
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
     target.addHandler(handler)
     target.setLevel(logging.INFO)
@@ -1103,7 +1102,7 @@ def _release_daemon_log_handler() -> None:
     boot per process — the shape pinned at the attach site."""
     target = logging.getLogger("mnemoseed_local")
     for handler in list(target.handlers):
-        if getattr(handler, "name", None) == "daemon.log":
+        if getattr(handler, "name", None) == daemon_state.DAEMON_LOG_NAME:
             target.removeHandler(handler)
             handler.close()
 
