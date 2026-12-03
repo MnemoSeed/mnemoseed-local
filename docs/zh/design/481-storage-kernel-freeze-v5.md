@@ -4,6 +4,8 @@
 
 ## 冻结字节
 
+下表是**仓库 blob 的 LF 字节**上的 SHA-256（Windows 检出会把它们转成 CRLF，那组哈希不适用）。
+
 | 工件 | SHA-256 |
 |---|---|
 | `docs/zh/design/481-storage-kernel-v2.md` | `5F9722FE3DA8157C5127FE36BA60C46969AEC0BE004D939323590738CEDCF947` |

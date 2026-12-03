@@ -606,7 +606,12 @@ class EvalRig:
         scoring = ScoringPipeline(
             scorer=TurnScorer(embedder=self._stores.embed),
         )
-        self._writing = WritingPipeline(store=self._stores.vector, inner=scoring, embedder=self._stores.embed)
+        self._writing = WritingPipeline(
+            store=self._stores.vector,
+            inner=scoring,
+            embedder=self._stores.embed,
+            scores=self._stores.score_store,
+        )
         self._segmenter = TurnSegmenter(self._writing)
         self._snapshotter = snapshotter
         self._trigger = trigger

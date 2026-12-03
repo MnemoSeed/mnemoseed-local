@@ -7,6 +7,7 @@ an injected fake VectorStore / ScorePool / clock — no live storage, no models.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 import pytest
@@ -159,6 +160,20 @@ def _scored(
 
 def _writer(store: _FakeVectorStore, clock: _Clock, pool: ScorePool | None = None) -> StampWriter:
     return StampWriter(store=store, embedder=SyntheticEmbedder(), clock=clock, pool=pool)
+
+
+def test_a_writer_without_a_score_store_warns_on_the_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The vector-table fallback is reachable only by omission, so it speaks up."""
+    store = _FakeVectorStore()
+    writer = _writer(store, _Clock())
+
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.capture.stamper"):
+        writer._apply_weights([WeightUpdate(chunk_id="c1", decay_weight=0.6, last_reinforced=5.0)])
+
+    assert "no score store wired" in caplog.text
+    assert store.weight_updates["c1"].decay_weight == pytest.approx(0.6)
 
 
 # ------------------------------------------------------------ stamp assembly

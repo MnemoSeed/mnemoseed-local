@@ -3,8 +3,8 @@
 The daemon-owned periodic task walks every profile's unreinforced graph nodes
 and verbatim chunks, computes the FR-4.1 curve from each item's
 ``last_reinforced`` baseline, and writes batch weight updates through the
-existing storage ports (``VectorStore.update_weights`` /
-``GraphStore.batch_update_weights``) — no new port method. Per-profile resume
+existing storage surfaces (``ScoreStore.apply`` for chunks,
+``GraphStore.batch_update_weights`` for nodes) — no new port method. Per-profile resume
 cursors persist in the meta config store, so a crash between the weight writes
 and the cursor update re-sweeps idempotently on the next boot (deterministic
 recomputation plus the min_apply_delta floor make the re-pass a write no-op).
@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from mnemoseed_local.config import Config
 from mnemoseed_local.decay.model import (
     SECONDS_PER_DAY,
+    chunk_baseline,
     chunk_lambda_type,
     decay_weight,
     lambda_for,
@@ -47,8 +48,8 @@ from mnemoseed_local.storage.ports import (
     GraphWeightUpdate,
     NodeFilter,
     Page,
-    WeightUpdate,
 )
+from mnemoseed_local.storage.score_store import ScoreUpdate
 from mnemoseed_local.util.daemon_executor import DaemonExecutor
 
 logger = logging.getLogger("mnemoseed_local.decay.sweeper")
@@ -210,7 +211,7 @@ class DecaySweeper:
         if node_updates:
             self._stores.graph.batch_update_weights(node_updates)
 
-        chunk_updates: list[WeightUpdate] = []
+        chunk_updates: list[ScoreUpdate] = []
         offset = 0
         while True:
             chunk_page = self._stores.vector.list_chunks(
@@ -225,14 +226,20 @@ class DecaySweeper:
                     continue
                 drop = chunk.decay_weight - target
                 if drop >= min_delta:
-                    chunk_updates.append(WeightUpdate(chunk_id=chunk.chunk_id, decay_weight=target))
+                    chunk_updates.append(
+                        ScoreUpdate(
+                            chunk_id=chunk.chunk_id,
+                            decay_weight=target,
+                            last_reinforced=chunk_baseline(chunk),
+                        )
+                    )
                     max_drop = max(max_drop, drop)
             if len(chunk_page.items) < _PAGE_LIMIT:
                 break
             offset += _PAGE_LIMIT
         chunks_updated = len(chunk_updates)
         if chunk_updates:
-            self._stores.vector.update_weights(chunk_updates)
+            self._stores.scores.apply(chunk_updates)
 
         self._stores.meta.audit_append(
             AuditEntry(
@@ -297,7 +304,7 @@ class DecaySweeper:
         chunk (post-dream merge marker, design/03 §4) resolves its λ at 3× the
         resolved rate — the evidence scene fades once the gist is in the graph.
         """
-        baseline = chunk.last_reinforced if chunk.last_reinforced is not None else chunk.ingested_at
+        baseline = chunk_baseline(chunk)
         if baseline >= cut:
             return None
         lam = lambda_for(chunk_lambda_type(chunk.provenance.source), lam_map, consolidated=chunk.consolidated)

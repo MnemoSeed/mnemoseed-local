@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 
 import pytest
+from score_support import seed_score
 
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.daemon.memory import CAPTURED_CHAT_SOURCE, MemoryService
@@ -108,27 +109,25 @@ def _seed_chunk(
     entities: tuple[str, ...] = (),
 ) -> str:
     sparse = _EMBEDDER.embed(text).sparse
-    stores.vector.upsert_chunk(
-        ChunkStamp(
-            chunk_id=chunk_id,
-            profile_id=_PROFILE,
-            text=text,
-            cognitive_tier=CognitiveTier.TIER_1,
-            model_id="test-model",
-            cues=Cues(entities=list(entities)),
-            provenance=Provenance(
-                asserted_by="user",
-                session_id=None,
-                source=source,
-                confidence=1.0,
-                history=[ProvenanceEvent(action="created", actor="user", at=1_700_000_000.0)],
-            ),
-            decay_weight=decay_weight,
-            ingested_at=1_700_000_000.0,
+    stamp = ChunkStamp(
+        chunk_id=chunk_id,
+        profile_id=_PROFILE,
+        text=text,
+        cognitive_tier=CognitiveTier.TIER_1,
+        model_id="test-model",
+        cues=Cues(entities=list(entities)),
+        provenance=Provenance(
+            asserted_by="user",
+            session_id=None,
+            source=source,
+            confidence=1.0,
+            history=[ProvenanceEvent(action="created", actor="user", at=1_700_000_000.0)],
         ),
-        dense,
-        sparse,
+        decay_weight=decay_weight,
+        ingested_at=1_700_000_000.0,
     )
+    stores.vector.upsert_chunk(stamp, dense, sparse)
+    seed_score(stores.scores, stamp)
     return chunk_id
 
 
@@ -204,6 +203,24 @@ class TestSupersedeInPlace:
 
         assert result == {"outcome": "needs_reconcile", "chunk_id": "conflict"}
         assert stores.vector.get_chunk("conflict").text == old
+
+    def test_conflict_on_a_row_without_score_state_creates_none(self, service) -> None:
+        """The conflict branch only adjudicates: it never stamps a score row.
+
+        The weight it would write is the read-side default of a row that has no
+        score state, and freezing that value would make the insert-only seed
+        skip the chunk forever.
+        """
+        svc, stores, _config = service
+        old = "AtlasDb prefers pnpm for package management"
+        new = "AtlasDb stopped using pnpm and switched to npm for package management"
+        _seed_chunk(stores, "conflict-unscored", old, dense=_dense(new))
+        stores.scores.delete_scores(["conflict-unscored"])
+
+        result = svc.remember(profile_id=_PROFILE, text=new)
+
+        assert result == {"outcome": "needs_reconcile", "chunk_id": "conflict-unscored"}
+        assert stores.scores.get_many(["conflict-unscored"]) == {}
 
     def test_a_capture_landing_on_a_conflicting_pin_only_flags_reconcile(self, service) -> None:
         """A captured transcription that contradicts the user's pin is not a

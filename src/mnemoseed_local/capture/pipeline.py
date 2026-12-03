@@ -33,6 +33,7 @@ from mnemoseed_local.capture.stripper import (
 from mnemoseed_local.schema.turn import Turn, TurnRole
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
 from mnemoseed_local.storage.ports import Embedder, PoolCreditOp, TurnRange, VectorStore
+from mnemoseed_local.storage.score_store import ScoreStore
 
 
 class CapturePipeline(Protocol):
@@ -423,6 +424,7 @@ class WritingPipeline:
         # ingest windows, audit) reads as epoch (D3)
         clock: Callable[[], float] = time.time,
         config: Any | None = None,
+        scores: ScoreStore | None = None,
     ) -> None:
         resolved_embedder = embedder if embedder is not None else cast(Embedder, SyntheticEmbedder())
         self._inner = (
@@ -436,6 +438,7 @@ class WritingPipeline:
                 embedder=resolved_embedder,
                 clock=clock,
                 pool=self._inner.pool,
+                scores=scores,
             )
         self._writer = writer
         self._stats = WritingStats()

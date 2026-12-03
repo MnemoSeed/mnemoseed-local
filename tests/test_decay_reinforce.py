@@ -19,6 +19,7 @@ import math
 from pathlib import Path
 
 import pytest
+from score_support import seed_score
 
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.decay import Reinforcer
@@ -110,6 +111,19 @@ def _seed_chunk(stores: object, stamp: ChunkStamp) -> None:
     embedder = SyntheticEmbedder(dimension=64)
     vector = embedder.embed(stamp.text)
     stores.vector.upsert_chunk(stamp, vector.dense, vector.sparse)
+    seed_score(stores.scores, stamp)
+
+
+def _score_row(stores: object, chunk_id: str) -> dict[str, object]:
+    """The chunk's score row: usage counters live in the score store."""
+    row = stores.scores.get_many([chunk_id]).get(chunk_id)
+    if row is None:
+        return {}
+    return {
+        "hit_count": row.hit_count,
+        "last_hit_at": row.last_hit_at,
+        "reinforce_count": row.reinforce_count,
+    }
 
 
 def _pref_node(
@@ -138,14 +152,6 @@ def _pref_node(
     )
 
 
-def _raw_chunk(stores: object, chunk_id: str) -> dict[str, object]:
-    """Raw lancedb row: usage counters are hidden on the ChunkStamp read path."""
-    from mnemoseed_local.storage.drivers.lancedb_embedded import _escape
-
-    rows = stores.vector._table.search().where(f"chunk_id = {_escape(chunk_id)}").limit(1).to_list()
-    return rows[0] if rows else {}
-
-
 def _reinforcer(stores: object) -> Reinforcer:
     return Reinforcer(stores, clock=lambda: _NOW)
 
@@ -170,7 +176,7 @@ def test_chunk_hit_refreshes_last_reinforced_and_rebounds(
     stored = stores.vector.get_chunk("c1")
     assert stored.last_reinforced == pytest.approx(_NOW)
     assert stored.decay_weight == pytest.approx(0.8)
-    raw = _raw_chunk(stores, "c1")
+    raw = _score_row(stores, "c1")
     assert raw["hit_count"] == 1
     assert raw.get("last_hit_at") is not None
 
@@ -209,7 +215,7 @@ def test_below_floor_chunk_hit_counts_but_never_rebounds(
     stored = stores.vector.get_chunk("c3")
     assert stored.decay_weight == pytest.approx(0.2)
     assert stored.last_reinforced == pytest.approx(_NOW - 10 * _DAY)
-    assert _raw_chunk(stores, "c3")["hit_count"] == 1
+    assert _score_row(stores, "c3")["hit_count"] == 1
 
 
 def test_rescued_below_floor_hit_gets_the_normal_rebound(

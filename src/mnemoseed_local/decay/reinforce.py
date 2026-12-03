@@ -5,10 +5,10 @@ weights and uses ``last_reinforced`` as its baseline), a retrieval usage event
 is an EVENT — it refreshes ``last_reinforced`` and applies a bounded rebound to
 ``decay_weight``, making the item decay-neutral for the next sweep interval.
 
-Chunk hits (vector) ride the existing batch weight-update port: one
-``WeightUpdate`` carries both the rebound and the refreshed baseline, and the
-usage counters (``hit_count`` / ``last_hit_at``) land through the same
-``update_chunk_state`` seam FR-3.7 already used. Node hits (graph) refresh the
+Chunk hits (vector) are one score-store batch write: a single ``ScoreUpdate``
+per hit carries the rebound, the refreshed baseline and the usage counters
+(``hit_count`` / ``last_hit_at``), and the whole recall lands in one
+transaction that never touches the vector table. Node hits (graph) refresh the
 full node through ``GraphStore.upsert_node``: the graph batch port
 (``GraphWeightUpdate``) carries no ``last_reinforced`` field, and refreshing
 the baseline is the only way the ordering contract holds for the graph side.
@@ -34,10 +34,11 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+from mnemoseed_local.decay.model import chunk_baseline
 from mnemoseed_local.schema.graph import GraphNode
 from mnemoseed_local.schema.stamp import ChunkStamp, ProvenanceEvent
 from mnemoseed_local.storage.factory import Stores
-from mnemoseed_local.storage.ports import WeightUpdate
+from mnemoseed_local.storage.score_store import ScoreUpdate
 
 __all__ = ["ReinforceConfig", "Reinforcer"]
 
@@ -124,28 +125,33 @@ class Reinforcer:
         rescued: frozenset[str],
         stamps: Mapping[str, ChunkStamp],
     ) -> None:
-        updates: list[WeightUpdate] = []
+        updates: list[ScoreUpdate] = []
         for chunk_id in chunk_ids:
             chunk = stamps.get(chunk_id)
             if chunk is None:
                 chunk = self._stores.vector.get_chunk(chunk_id)
             if chunk is None:
                 continue
-            if chunk.decay_weight >= self._config.min_decay or chunk_id in rescued:
-                updates.append(self._chunk_update(chunk, now))
+            updates.append(self._chunk_update(chunk, chunk_id in rescued, now))
+        # One score-store transaction for the whole recall: the rebound and the
+        # usage accounting of every hit land together or not at all.
         if updates:
-            self._stores.vector.update_weights(updates)
-        if chunk_ids:
-            # Usage accounting (FR-3.7) is independent of the rebound: every
-            # hit entry counts, below-floor ones included.
-            self._stores.vector.update_chunk_state(chunk_ids, hit_increment=1)
+            self._stores.scores.apply(updates)
 
-    def _chunk_update(self, chunk: ChunkStamp, now: float) -> WeightUpdate:
-        rebound = min(1.0, chunk.decay_weight + self._config.bonus)
-        return WeightUpdate(
+    def _chunk_update(self, chunk: ChunkStamp, rescued: bool, now: float) -> ScoreUpdate:
+        """The hit's score write: usage always counts, the rebound is gated."""
+        if chunk.decay_weight >= self._config.min_decay or rescued:
+            rebound = min(1.0, chunk.decay_weight + self._config.bonus)
+            baseline = now
+        else:
+            rebound = chunk.decay_weight
+            baseline = chunk_baseline(chunk)
+        return ScoreUpdate(
             chunk_id=chunk.chunk_id,
             decay_weight=rebound,
-            last_reinforced=now,
+            last_reinforced=baseline,
+            hit_increment=1,
+            last_hit_at=now,
         )
 
     def _record_node_hits(self, node_ids: Sequence[str], now: float) -> None:

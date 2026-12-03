@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import pytest
+from score_support import seed_score, seed_scores
 
 from mnemoseed_local.config import Config, DecayConfig, load_config
 from mnemoseed_local.decay.sweeper import DecaySweeper
@@ -146,6 +147,7 @@ def _seed_chunk(stores: object, stamp: ChunkStamp) -> None:
     embed = _embedder()
     vector = embed.embed(stamp.text)
     stores.vector.upsert_chunk(stamp, vector.dense, vector.sparse)
+    seed_score(stores.scores, stamp)
 
 
 def _seed_chunks_batch(stores: object, stamps: list[ChunkStamp]) -> None:
@@ -156,6 +158,7 @@ def _seed_chunks_batch(stores: object, stamps: list[ChunkStamp]) -> None:
         vector = embed.embed(stamp.text)
         entries.append((stamp, vector.dense, vector.sparse))
     stores.vector.upsert_chunks(entries)
+    seed_scores(stores.scores, stamps)
 
 
 def _audit_entries(stores: object, action: str) -> list[object]:
@@ -657,18 +660,19 @@ def test_update_weights_empty_and_all_none_are_noop(tmp_path: Path, monkeypatch:
     """Empty or all-None WeightUpdate batches must be a no-op (no commit, no version bump)."""
     config, stores = _stack(tmp_path, monkeypatch)
     _seed_profile(stores)
+    driver = stores.vector.inner
     now = 1_800_000_000.0
     _seed_chunk(stores, _chunk("c1", ingested_at=now - 60 * _DAY))
-    version_before = stores.vector._table.version  # type: ignore[attr-defined]
-    chunk_before = stores.vector.get_chunk("c1")
+    version_before = driver._table.version  # type: ignore[attr-defined]
+    chunk_before = driver.get_chunk("c1")
     assert chunk_before is not None
-    stores.vector.update_weights([])
-    stores.vector.update_weights([WeightUpdate(chunk_id="missing")])
-    stores.vector.update_weights(
+    driver.update_weights([])
+    driver.update_weights([WeightUpdate(chunk_id="missing")])
+    driver.update_weights(
         [WeightUpdate(chunk_id="c1", decay_weight=None, last_reinforced=None, reinforce_count=None)]
     )
-    assert stores.vector._table.version == version_before  # type: ignore[attr-defined]
-    chunk_after = stores.vector.get_chunk("c1")
+    assert driver._table.version == version_before  # type: ignore[attr-defined]
+    chunk_after = driver.get_chunk("c1")
     assert chunk_after is not None
     assert chunk_after.decay_weight == pytest.approx(chunk_before.decay_weight)
 
@@ -677,38 +681,40 @@ def test_update_weights_duplicate_chunk_id_last_wins(tmp_path: Path, monkeypatch
     """Duplicate chunk_ids in one batch resolve to the last entry (parity with sequential updates)."""
     config, stores = _stack(tmp_path, monkeypatch)
     _seed_profile(stores)
+    driver = stores.vector.inner
     now = 1_800_000_000.0
     _seed_chunk(stores, _chunk("dup", ingested_at=now))
-    stores.vector.update_weights(
+    driver.update_weights(
         [
             WeightUpdate(chunk_id="dup", decay_weight=0.2),
             WeightUpdate(chunk_id="dup", decay_weight=0.8),
         ]
     )
-    assert stores.vector.get_chunk("dup").decay_weight == pytest.approx(0.8)  # type: ignore[union-attr]
-    stores.vector.update_weights(
+    assert driver.get_chunk("dup").decay_weight == pytest.approx(0.8)  # type: ignore[union-attr]
+    driver.update_weights(
         [
             WeightUpdate(chunk_id="dup", decay_weight=0.9),
             WeightUpdate(chunk_id="dup", decay_weight=0.1),
         ]
     )
-    assert stores.vector.get_chunk("dup").decay_weight == pytest.approx(0.1)  # type: ignore[union-attr]
+    assert driver.get_chunk("dup").decay_weight == pytest.approx(0.1)  # type: ignore[union-attr]
 
 
 def test_update_weights_preserves_untouched_columns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A decay-only batch must not null last_reinforced or reinforce_count."""
     config, stores = _stack(tmp_path, monkeypatch)
     _seed_profile(stores)
+    driver = stores.vector.inner
     now = 1_800_000_000.0
     _seed_chunk(stores, _chunk("c1", ingested_at=now))
-    stores.vector.update_weights(
+    driver.update_weights(
         [WeightUpdate(chunk_id="c1", decay_weight=0.5, last_reinforced=12345.0, reinforce_count=7)]
     )
-    baseline = stores.vector.get_chunk("c1")
+    baseline = driver.get_chunk("c1")
     assert baseline is not None
     assert baseline.last_reinforced == pytest.approx(12345.0)
     assert (
-        stores.vector._table.search()
+        driver._table.search()
         .where("chunk_id = 'c1'")
         .limit(1)
         .to_list()[0][  # type: ignore[attr-defined]
@@ -716,12 +722,12 @@ def test_update_weights_preserves_untouched_columns(tmp_path: Path, monkeypatch:
         ]
         == 7
     )
-    stores.vector.update_weights([WeightUpdate(chunk_id="c1", decay_weight=0.1)])
-    after = stores.vector.get_chunk("c1")
+    driver.update_weights([WeightUpdate(chunk_id="c1", decay_weight=0.1)])
+    after = driver.get_chunk("c1")
     assert after is not None
     assert after.decay_weight == pytest.approx(0.1)
     assert after.last_reinforced == pytest.approx(12345.0)
-    row = stores.vector._table.search().where("chunk_id = 'c1'").limit(1).to_list()[0]  # type: ignore[attr-defined]
+    row = driver._table.search().where("chunk_id = 'c1'").limit(1).to_list()[0]  # type: ignore[attr-defined]
     assert row["reinforce_count"] == 7
 
 
@@ -729,29 +735,30 @@ def test_update_weights_mixed_signatures_split(tmp_path: Path, monkeypatch: pyte
     """Mixed-signature batches must split into uniform merge tables so no column is nulled."""
     config, stores = _stack(tmp_path, monkeypatch)
     _seed_profile(stores)
+    driver = stores.vector.inner
     now = 1_800_000_000.0
     _seed_chunks_batch(
         stores,
         [_chunk("c1", ingested_at=now), _chunk("c2", ingested_at=now), _chunk("c3", ingested_at=now)],
     )
-    stores.vector.update_weights(
+    driver.update_weights(
         [
             WeightUpdate(chunk_id="c1", decay_weight=0.11),
             WeightUpdate(chunk_id="c2", last_reinforced=9999.0),
             WeightUpdate(chunk_id="c3", decay_weight=0.22, last_reinforced=8888.0, reinforce_count=7),
         ]
     )
-    c1 = stores.vector.get_chunk("c1")
-    c2 = stores.vector.get_chunk("c2")
-    c3 = stores.vector.get_chunk("c3")
+    c1 = driver.get_chunk("c1")
+    c2 = driver.get_chunk("c2")
+    c3 = driver.get_chunk("c3")
     assert c1 is not None and c1.decay_weight == pytest.approx(0.11)
     assert c2 is not None and c2.last_reinforced == pytest.approx(9999.0)
     assert c2.decay_weight == pytest.approx(1.0)
     assert c3 is not None and c3.decay_weight == pytest.approx(0.22)
     assert c3.last_reinforced == pytest.approx(8888.0)
-    row3 = stores.vector._table.search().where("chunk_id = 'c3'").limit(1).to_list()[0]  # type: ignore[attr-defined]
+    row3 = driver._table.search().where("chunk_id = 'c3'").limit(1).to_list()[0]  # type: ignore[attr-defined]
     assert row3["reinforce_count"] == 7
-    row1 = stores.vector._table.search().where("chunk_id = 'c1'").limit(1).to_list()[0]  # type: ignore[attr-defined]
+    row1 = driver._table.search().where("chunk_id = 'c1'").limit(1).to_list()[0]  # type: ignore[attr-defined]
     assert row1["reinforce_count"] == 0
     assert c1.last_reinforced is not None
 

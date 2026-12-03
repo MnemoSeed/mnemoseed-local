@@ -66,6 +66,7 @@ from mnemoseed_local.config import Config, live_home_dir
 from mnemoseed_local.daemon.actor import resolve_actor
 from mnemoseed_local.daemon.observability import RECALL_FEEDBACK_KINDS, Observability, is_iso8601
 from mnemoseed_local.decay import Reinforcer
+from mnemoseed_local.decay.model import chunk_baseline
 from mnemoseed_local.dream import DreamTrigger, TriggerStatus
 from mnemoseed_local.hosts.common.fence import PROVENANCE_UNKNOWN, TIME_UNKNOWN
 from mnemoseed_local.hosts.common.project_binding import (
@@ -116,6 +117,7 @@ from mnemoseed_local.storage.ports import (
     RulesBudgetBlock,
     VectorStore,
 )
+from mnemoseed_local.storage.score_store import ScoreUpdate
 
 logger = logging.getLogger("mnemoseed_local.daemon.memory")
 
@@ -1245,6 +1247,7 @@ class MemoryService:
         band = vector.near_duplicate(embedded.dense, config.conflict_threshold, profile_id=profile_id)
         if not band:
             vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+            self._record_score(stamp, fresh=True)
             self._audit(
                 profile_id, "remember", {"chunk_id": stamp.chunk_id, "profile_id": profile_id}, actor=actor
             )
@@ -1280,6 +1283,7 @@ class MemoryService:
                 hit_emb.dense,
                 hit_emb.sparse,
             )
+            self._record_score(hit, decay_weight=rebound, last_reinforced=now)
             self._audit(
                 profile_id,
                 "remember",
@@ -1295,6 +1299,7 @@ class MemoryService:
             # captured write landing near a stored pin becomes a fresh chunk
             # rather than replacing the user's own wording.
             vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+            self._record_score(stamp, fresh=True)
             self._audit(
                 profile_id, "remember", {"chunk_id": stamp.chunk_id, "profile_id": profile_id}, actor=actor
             )
@@ -1325,6 +1330,7 @@ class MemoryService:
             }
         )
         vector.upsert_chunk(updated, embedded.dense, embedded.sparse)
+        self._record_score(updated)
         self._audit(
             profile_id,
             "remember",
@@ -1337,6 +1343,32 @@ class MemoryService:
             actor=actor,
         )
         return {"outcome": "superseded", "chunk_id": hit.chunk_id}
+
+    def _record_score(
+        self,
+        chunk: ChunkStamp,
+        *,
+        decay_weight: float | None = None,
+        last_reinforced: float | None = None,
+        fresh: bool = False,
+    ) -> None:
+        """Persist a written chunk's score state.
+
+        A chunk with no score row reads as its never-reinforced default (the
+        decay curve from its ingestion time), which drifts with the clock; the
+        write that created or refreshed the chunk records the weight it wrote
+        instead, so the row and the vector write agree. ``fresh`` marks a write
+        that creates the chunk, so it can never overwrite an existing row.
+        """
+        update = ScoreUpdate(
+            chunk_id=chunk.chunk_id,
+            decay_weight=chunk.decay_weight if decay_weight is None else decay_weight,
+            last_reinforced=(chunk_baseline(chunk) if last_reinforced is None else last_reinforced),
+        )
+        if fresh:
+            self._stores.scores.record_new([update])
+            return
+        self._stores.scores.apply([update])
 
     # ------------------------------------------------------------ audit
 

@@ -48,6 +48,7 @@ from mnemoseed_local.eval.rig_freshness import RigRootNotFresh as RigRootNotFres
 from mnemoseed_local.eval.rig_freshness import require_fresh_root
 from mnemoseed_local.schema.turn import HostId
 from mnemoseed_local.storage.ports import ChunkFilter, Page, WeightUpdate
+from mnemoseed_local.storage.score_store import ScoreUpdate
 
 if TYPE_CHECKING:
     from mnemoseed_local.eval.recall_materials import RecallMaterial
@@ -346,20 +347,35 @@ class RecallRig:
             self._ingest(session_id, text, ts + index)
             self._settle(session_id)
         label_to_id = self._label_chunk_ids(material)
+        baselines = self._chunk_baselines()
         # The materials declare per-turn decay weights; ingest stamps 1.0, so
         # only the deviations need a write BEFORE the cue scan runs (the
         # layering is what makes the focal-floor axis discriminative). Every
         # declared write lands — deduped twins included, both labels resolving
         # onto the one carrier chunk (later declaration wins).
         updates = [
-            WeightUpdate(chunk_id=label_to_id[label], decay_weight=decay)
-            for label, decay in zip(
-                (label for label, _ in material.stored_turns), material.turn_decays, strict=True
+            (
+                WeightUpdate(chunk_id=label_to_id[label], decay_weight=decay),
+                baselines.get(label_to_id[label], ts + index),
+            )
+            for index, (label, decay) in enumerate(
+                zip(
+                    (label for label, _ in material.stored_turns),
+                    material.turn_decays,
+                    strict=True,
+                )
             )
             if decay < 1.0
         ]
         if updates:
-            self._state.stores.vector.update_weights(updates)
+            # The declared weight lands in both stores: this slice still
+            # evaluates the storage-side dynamic floor on the vector column
+            # while the read seam serves the score store, so a fixture that
+            # wants a corpus weight has to carry it on both surfaces.
+            self._state.stores.vector.update_weights([update for update, _baseline in updates])
+            self._state.stores.scores.apply(
+                [ScoreUpdate.from_weight_update(update, at=baseline) for update, baseline in updates]
+            )
         bsid = f"{material.point_id}-b00"
         self._ingest(bsid, material.cue_turn, ts + len(material.stored_turns) + 1)
         pull = self._pull(bsid)
@@ -407,6 +423,16 @@ class RecallRig:
         """label -> carrier chunk id for the material's stored turns (read
         from the store; call after run_material has drained them)."""
         return self._label_chunk_ids(material)
+
+    def _chunk_baselines(self) -> dict[str, float]:
+        """chunk_id -> decay baseline, from the store's current rows."""
+        page = self._state.stores.vector.list_chunks(ChunkFilter(profile_id=self.profile_id), Page(0, 100))
+        return {
+            chunk.chunk_id: (
+                chunk.last_reinforced if chunk.last_reinforced is not None else chunk.ingested_at
+            )
+            for chunk in page.items
+        }
 
     def consumption_evidence(self) -> tuple[str, ...]:
         """Chunks the run actually reinforced — the consumption evidence read

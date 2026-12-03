@@ -4,7 +4,7 @@ Chunks written through the explicit-pin path spent their early life decaying at
 the ordinary verbatim-chunk rate; the flashbulb tier is much slower. This
 migration recomputes every live pin's effective weight from its
 ``last_reinforced`` baseline (``ingested_at`` fallback, the same rule the sweep
-uses) under the pin λ and writes it back through the existing batch weight port
+uses) under the pin λ and writes it back through the score store's batch write
 — no new storage surface, no schema change (the class derives from
 provenance.source at read time).
 
@@ -23,10 +23,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from mnemoseed_local.config import Config
-from mnemoseed_local.decay.model import SECONDS_PER_DAY, decay_weight, lambda_for
+from mnemoseed_local.decay.model import SECONDS_PER_DAY, chunk_baseline, decay_weight, lambda_for
 from mnemoseed_local.schema.stamp import EXPLICIT_PIN_SOURCE, ChunkStamp
 from mnemoseed_local.storage.factory import Stores
-from mnemoseed_local.storage.ports import AuditEntry, AuditFilter, ChunkFilter, Page, WeightUpdate
+from mnemoseed_local.storage.ports import AuditEntry, AuditFilter, ChunkFilter, Page
+from mnemoseed_local.storage.score_store import ScoreUpdate
 
 #: Private meta-store marker: once present, the migration already ran. The
 #: ``__``-prefixed name stays outside the configwrite registry (sweep-cursor
@@ -70,7 +71,7 @@ def rebuild_pin_weights(
     profiles = {profile.profile_id for profile in stores.meta.list_profiles()}
     profiles.update(stores.meta.pool_states())
     pins_scanned = 0
-    updates: list[WeightUpdate] = []
+    updates: list[ScoreUpdate] = []
     for profile_id in sorted(profiles):
         offset = 0
         while True:
@@ -86,12 +87,18 @@ def rebuild_pin_weights(
                 target = _rebuild_target(chunk.provenance.confidence, chunk, now, lam_map)
                 if abs(chunk.decay_weight - target) < min_delta:
                     continue
-                updates.append(WeightUpdate(chunk_id=chunk.chunk_id, decay_weight=target))
+                updates.append(
+                    ScoreUpdate(
+                        chunk_id=chunk.chunk_id,
+                        decay_weight=target,
+                        last_reinforced=chunk_baseline(chunk),
+                    )
+                )
             if len(page.items) < _PAGE_LIMIT:
                 break
             offset += _PAGE_LIMIT
     if updates:
-        stores.vector.update_weights(updates)
+        stores.scores.apply(updates)
 
     stats = PinRebuildStats(
         profiles_scanned=len(profiles),
@@ -124,7 +131,7 @@ def _summary_already_audited(stores: Stores) -> bool:
 
 def _rebuild_target(confidence: float, chunk: ChunkStamp, now: float, lam_map: dict[str, float]) -> float:
     """The flashbulb-curve value from the sweep's baseline rule."""
-    baseline = chunk.last_reinforced if chunk.last_reinforced is not None else chunk.ingested_at
+    baseline = chunk_baseline(chunk)
     lam = lambda_for("pin", lam_map)
     days = max(0.0, (now - baseline) / SECONDS_PER_DAY)
     return decay_weight(confidence, lam, days)

@@ -19,6 +19,7 @@ from typing import Any
 import auth_support
 import pytest
 from fastapi.testclient import TestClient
+from score_support import seed_score
 
 from mnemoseed_local.capture.pool import PoolEvent, PoolEventKind
 from mnemoseed_local.config import Config
@@ -638,6 +639,7 @@ def test_recall_chunk_entries_carry_asserted_by_and_needs_reconcile(
         )
         emb = stores.embed.embed(stamp.text)
         stores.vector.upsert_chunk(stamp, emb.dense, emb.sparse)
+        seed_score(stores.scores, stamp)
         stores.vector.update_chunk_state([stamp.chunk_id], needs_reconcile=True)
         capture = ChunkStamp(
             chunk_id="r-captured",
@@ -651,6 +653,7 @@ def test_recall_chunk_entries_carry_asserted_by_and_needs_reconcile(
         )
         cap_emb = stores.embed.embed(capture.text)
         stores.vector.upsert_chunk(capture, cap_emb.dense, cap_emb.sparse)
+        seed_score(stores.scores, capture)
         recall = client.post(
             "/memory/recall", json={"profile_id": PROFILE, "query": "LanceDb wiring", "top_k": 5}
         ).json()
