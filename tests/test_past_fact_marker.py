@@ -18,6 +18,7 @@ from pathlib import Path
 import auth_support
 import pytest
 from fastapi.testclient import TestClient
+from score_support import seed_score
 
 from mnemoseed_local.daemon.memory import MemoryService, _group_session_tails
 from mnemoseed_local.hosts.common import fence, recall, t2
@@ -218,6 +219,7 @@ def test_recall_http_entry_carries_the_marker(config_path: Path, no_similarity_f
         )
         embedded = store.embed.embed(stamp.text)
         store.vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+        seed_score(store.scores, stamp)
         response = client.post(
             "/memory/recall",
             json={"profile_id": PROFILE, "query": "DeployWindow", "top_k": 5},

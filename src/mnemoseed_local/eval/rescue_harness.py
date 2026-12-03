@@ -35,6 +35,7 @@ from mnemoseed_local.schema.stamp import (
     ProvenanceEvent,
 )
 from mnemoseed_local.storage.ports import ChunkFilter, Page, StoredProfile
+from mnemoseed_local.storage.score_store import score_updates_for
 
 
 def _config_toml(root: Path, rescue_floor: float, rescue_cue_min: float) -> str:
@@ -124,28 +125,26 @@ class RescueRig:
         )
         for chunk_id, text, decay, source in actors:
             embedding = embedder.embed(text)
-            vector.upsert_chunk(
-                ChunkStamp(
-                    chunk_id=chunk_id,
-                    profile_id=self.profile_id,
-                    text=text,
-                    cognitive_tier=CognitiveTier.TIER_1,
-                    model_id="eval",
-                    cues=Cues(entities=[material.entity]),
-                    provenance=Provenance(
-                        asserted_by="user" if source == EXPLICIT_PIN_SOURCE else "eval",
-                        session_id=None,
-                        source=source,
-                        confidence=1.0,
-                        asserted_at=1_700_000_000.0,
-                        history=[ProvenanceEvent(action="created", actor="eval", at=1_700_000_000.0)],
-                    ),
-                    decay_weight=decay,
-                    ingested_at=1_700_000_000.0,
+            stamp = ChunkStamp(
+                chunk_id=chunk_id,
+                profile_id=self.profile_id,
+                text=text,
+                cognitive_tier=CognitiveTier.TIER_1,
+                model_id="eval",
+                cues=Cues(entities=[material.entity]),
+                provenance=Provenance(
+                    asserted_by="user" if source == EXPLICIT_PIN_SOURCE else "eval",
+                    session_id=None,
+                    source=source,
+                    confidence=1.0,
+                    asserted_at=1_700_000_000.0,
+                    history=[ProvenanceEvent(action="created", actor="eval", at=1_700_000_000.0)],
                 ),
-                embedding.dense,
-                embedding.sparse,
+                decay_weight=decay,
+                ingested_at=1_700_000_000.0,
             )
+            vector.upsert_chunk(stamp, embedding.dense, embedding.sparse)
+            self._state.stores.scores.apply(score_updates_for([stamp]))
 
     def recall(self, query: str) -> dict[str, Any]:
         response = self.client.post(

@@ -30,10 +30,11 @@ import math
 from collections.abc import Mapping
 
 from mnemoseed_local.config import DEFAULT_LAMBDA_PER_TYPE, LAMBDA_TARGETS
-from mnemoseed_local.schema.stamp import is_explicit_pin
+from mnemoseed_local.schema.stamp import ChunkStamp, is_explicit_pin
 
 __all__ = [
     "CHUNK_LAMBDA_TYPE",
+    "chunk_baseline",
     "CONSOLIDATED_LAMBDA_MULTIPLIER",
     "DEFAULT_LAMBDA_PER_TYPE",
     "LAMBDA_TARGETS",
@@ -64,6 +65,11 @@ def chunk_lambda_type(source: str) -> str:
     an explicit user pin resolves through the slow ``pin`` tier, everything
     else through the ordinary ``chunk`` rate."""
     return PIN_LAMBDA_TYPE if is_explicit_pin(source) else CHUNK_LAMBDA_TYPE
+
+
+def chunk_baseline(chunk: ChunkStamp) -> float:
+    """A chunk's decay baseline: its reinforcement time, else its ingestion time."""
+    return chunk.last_reinforced if chunk.last_reinforced is not None else chunk.ingested_at
 
 
 def decay_weight(confidence: float, lam: float, days: float) -> float:

@@ -10,10 +10,14 @@ silent.
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 
-from mnemoseed_local.config import LAYER_TYPES, Config
+from mnemoseed_local.config import CONFIG_DIR, DEFAULT_INSTANCE, LAYER_TYPES, Config
+from mnemoseed_local.retrieve.readview import ScoreReader
 from mnemoseed_local.storage.ports import (
     CapabilityStartupError,
     Embedder,
@@ -26,8 +30,13 @@ from mnemoseed_local.storage.ports import (
     validate_capabilities,
 )
 from mnemoseed_local.storage.registry import DRIVER_REGISTRIES
+from mnemoseed_local.storage.score_store import ScoreSource, ScoreStore
 
 logger = logging.getLogger(__name__)
+
+#: The score database lives beside the vector layer's directory, so a relocated
+#: home (or an isolated test home) keeps the two stores together.
+SCORE_DB_NAME = "scores.db"
 
 
 @dataclass
@@ -36,6 +45,8 @@ class Stores:
 
     instances: dict[str, dict[str, Store]]
     report: ValidationReport
+    score_store: ScoreStore | None = None
+    score_source: ScoreSource | None = None
 
     def _primary(self, kind: str) -> Store:
         named = self.instances[kind]
@@ -47,6 +58,13 @@ class Stores:
     @property
     def vector(self) -> VectorStore:
         return cast(VectorStore, self._primary("vector"))
+
+    @property
+    def scores(self) -> ScoreStore:
+        """The current-state score store every decay/reinforcement write targets."""
+        if self.score_store is None:
+            raise StorageError("this storage stack was built without a score store")
+        return self.score_store
 
     @property
     def graph(self) -> GraphStore:
@@ -80,10 +98,28 @@ class Stores:
                 closer = getattr(store, "close", None)
                 if closer is not None:
                     await closer()
+        if self.score_store is not None:
+            self.score_store.close()
+
+    def start_score_seed(self) -> threading.Thread | None:
+        """Copy the vector table's score columns into the score store.
+
+        Runs as a bounded background task: the boot path never waits on it and
+        nothing is gated on it in this slice, but the store reports progress
+        (``seeded_rows``) and completion (``seed_state``).
+        """
+        if self.score_store is None or self.score_source is None:
+            return None
+        return self.score_store.start_seed(self.score_source)
 
 
-def build_stores(config: Config) -> Stores:
-    """Resolve every layer's named driver instances and run the capability gate."""
+def build_stores(config: Config, *, clock: Callable[[], float] | None = None) -> Stores:
+    """Resolve every layer's named driver instances and run the capability gate.
+
+    The vector layer's primary instance is wrapped in the read-side score
+    overlay, so every stamp read carries the score store's current values while
+    the driver itself stays unaware of it.
+    """
     resolved: dict[str, dict[str, Store]] = {}
     for kind in LAYER_TYPES:
         registry = DRIVER_REGISTRIES[kind]
@@ -106,4 +142,31 @@ def build_stores(config: Config) -> Stores:
     if report.hard_missing:
         raise CapabilityStartupError(report.hard_missing)
 
-    return Stores(instances=resolved, report=report)
+    score_store = ScoreStore(score_db_path(config))
+    vector = cast(VectorStore, resolved["vector"][DEFAULT_INSTANCE])
+    resolved["vector"][DEFAULT_INSTANCE] = cast(
+        Store,
+        ScoreReader(
+            vector,
+            score_store,
+            lambda_per_type=config.decay.lambda_per_type,
+            clock=clock,
+        ),
+    )
+    source: ScoreSource | None = (
+        cast(ScoreSource, vector) if callable(getattr(vector, "read_score_page", None)) else None
+    )
+    return Stores(
+        instances=resolved,
+        report=report,
+        score_store=score_store,
+        score_source=source,
+    )
+
+
+def score_db_path(config: Config) -> Path:
+    """The score database next to the vector layer's directory."""
+    spec = config.layer_instances("vector").get(DEFAULT_INSTANCE)
+    uri = spec.params.get("uri") if spec is not None else None
+    base = Path(str(uri)).parent if isinstance(uri, str) and uri else CONFIG_DIR
+    return base / SCORE_DB_NAME

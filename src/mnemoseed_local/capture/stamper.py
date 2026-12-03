@@ -39,6 +39,7 @@ from mnemoseed_local.storage.ports import (
     VectorStore,
     WeightUpdate,
 )
+from mnemoseed_local.storage.score_store import ScoreStore, ScoreUpdate, score_updates_for
 
 # ---------------------------------------------------------------- configuration
 
@@ -235,6 +236,7 @@ class StampWriter:
         pool: ScorePool | None = None,
         config: WriteConfig | None = None,
         checker: NearDuplicateChecker | None = None,
+        scores: ScoreStore | None = None,
     ) -> None:
         self._store = store
         self._embedder = embedder
@@ -242,6 +244,10 @@ class StampWriter:
         self._pool = pool
         self._config = config if config is not None else WriteConfig()
         self._checker = checker if checker is not None else NearDuplicateChecker()
+        # The score store is where a reinforcement's rebound lands. Without one
+        # (a writer constructed directly against a vector store) the write
+        # falls back to the port's weight update.
+        self._scores = scores
         self._pool_points_suppressed = 0.0
 
     @property
@@ -358,8 +364,9 @@ class StampWriter:
         ``write`` path)."""
         if pending.chunk is not None:
             self._store.upsert_chunk(pending.chunk, pending.dense or [], pending.sparse)
+            self._seed_new_scores([(pending.chunk, pending.dense or [], pending.sparse)])
         if pending.weight_update is not None:
-            self._store.update_weights([pending.weight_update])
+            self._apply_weights([pending.weight_update])
         if pending.reconcile_id is not None:
             self._store.update_chunk_state([pending.reconcile_id], needs_reconcile=True)
         if pending.outcome.kind is WriteOutcomeKind.NEEDS_RECONCILE:
@@ -386,13 +393,38 @@ class StampWriter:
                 reconcile_ids.append(pending.reconcile_id)
         if new_entries:
             self._store.upsert_chunks(new_entries)
+            self._seed_new_scores(new_entries)
         if weight_updates:
-            self._store.update_weights(weight_updates)
+            self._apply_weights(weight_updates)
         if reconcile_ids:
             self._store.update_chunk_state(reconcile_ids, needs_reconcile=True)
         for pending, (scored, ctx) in zip(pendings, items, strict=True):
             if pending.outcome.kind is WriteOutcomeKind.NEEDS_RECONCILE:
                 self._credit_prediction_error(ctx, scored.turn.turn_index, credit_pool=credit_pool)
+
+    def _apply_weights(self, updates: Sequence[WeightUpdate]) -> None:
+        """Send reinforcement rebounds to the score store (the vector table is
+        never rewritten for a score change)."""
+        if self._scores is not None:
+            self._scores.apply(
+                [ScoreUpdate.from_weight_update(update, at=self._clock()) for update in updates]
+            )
+            return
+        self._store.update_weights(updates)
+
+    def _seed_new_scores(
+        self, entries: Sequence[tuple[ChunkStamp, Sequence[float], SparseVector | None]]
+    ) -> None:
+        """Give a freshly captured chunk its own score row.
+
+        The lazy default would read the chunk back as its confidence ceiling at
+        read time; the capture path instead records the weight it stamped, so a
+        just-captured chunk keeps reading (and ranking) exactly as it was
+        written between ingest and the first sweep.
+        """
+        if self._scores is None:
+            return
+        self._scores.record_new(score_updates_for((chunk for chunk, _dense, _sparse in entries)))
 
     def _credit_prediction_error(self, ctx: WriteContext, turn_index: int, *, credit_pool: bool) -> None:
         """FR-1.8: prediction-error acceleration on a detected conflict."""

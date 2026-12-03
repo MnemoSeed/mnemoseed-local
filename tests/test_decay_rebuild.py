@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 
 import pytest
+from score_support import seed_score
 
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.decay.rebuild import (
@@ -112,6 +113,7 @@ def _chunk(
 def _seed(stores: object, stamp: ChunkStamp) -> None:
     vector = SyntheticEmbedder(dimension=64).embed(stamp.text)
     stores.vector.upsert_chunk(stamp, vector.dense, vector.sparse)
+    seed_score(stores.scores, stamp)
 
 
 # ---------------------------------------------------------------- behavior

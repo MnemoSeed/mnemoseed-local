@@ -1,0 +1,503 @@
+"""Current-state chunk score store (``scores.db``).
+
+The five mutable score columns of a chunk live here instead of on the vector
+row: ``decay_weight``, ``last_reinforced``, ``hit_count``, ``last_hit_at`` and
+``reinforce_count``. Only the current state is stored — there is no event
+ledger — so a whole recall's worth of hits is one small transaction rather than
+a vector-table rewrite that produces a new data file.
+
+Pragmas mirror the embedded SQLite drivers (WAL, ``busy_timeout`` 5000,
+``foreign_keys`` on, autocommit connections with explicit ``BEGIN IMMEDIATE``
+batches). ``wal_autocheckpoint`` is deliberately left at the SQLite default of
+1,000 pages: the persistent-growth figures for this store are default
+checkpointing, never a checkpoint-disabled baseline.
+
+``decay_weight`` is quantized to f32 on every write (``float(numpy.float32(v))``).
+The vector column it replaces is f32, so a value copied out of it stays
+bit-identical, and later writes land in the same numeric domain. The other
+columns are f64 timestamps and integer counters.
+
+Score rows are created lazily. A chunk without a row resolves to its
+never-reinforced default: ``decay_weight = decay(ingested_at)``,
+``last_reinforced = ingested_at``, ``hit_count = 0``, ``reinforce_count = 0``,
+``last_hit_at = NULL``. Seeding copies the five columns out of the vector table
+one page at a time (insert-only: a running reinforcement is never rolled back)
+and reports progress through ``score_meta``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy
+
+from mnemoseed_local.schema.stamp import ChunkStamp
+from mnemoseed_local.storage.drivers._threadlocal import ThreadLocalConnections
+from mnemoseed_local.storage.ports import WeightUpdate
+
+__all__ = [
+    "DEFAULT_SEED_PAGE_SIZE",
+    "SCORE_SCHEMA_VERSION",
+    "ChunkScore",
+    "InvalidSourceScoreError",
+    "ScoreSource",
+    "ScoreStore",
+    "ScoreUpdate",
+    "quantize_decay",
+    "resolve_missing_score",
+    "score_updates_for",
+]
+
+logger = logging.getLogger(__name__)
+
+#: Bumped when the current-state schema changes shape; written once into
+#: ``score_meta`` so a future migration can read the version it is upgrading.
+SCORE_SCHEMA_VERSION = 1
+
+#: Source rows copied per seeding transaction. One page is one commit: a whole
+#: corpus in a single transaction would hold the write lock past the drivers'
+#: 5 s ``busy_timeout`` and lose reinforcement hits.
+DEFAULT_SEED_PAGE_SIZE = 2000
+
+#: SQLite bind-variable budget for one id lookup. ``get_many`` splits larger
+#: reads into sequential batches rather than issuing one statement per row.
+_IN_BATCH = 500
+
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS chunk_score (
+      chunk_id        TEXT PRIMARY KEY,
+      decay_weight    REAL    NOT NULL,
+      last_reinforced REAL    NOT NULL,
+      hit_count       INTEGER NOT NULL,
+      last_hit_at     REAL,
+      reinforce_count INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS score_meta (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )
+    """,
+)
+
+#: Partial-field write: the incoming row supplies the new decay state (callers
+#: always hold the resolved current value), usage counters accumulate.
+_UPSERT = """
+INSERT INTO chunk_score (chunk_id, decay_weight, last_reinforced, hit_count, last_hit_at, reinforce_count)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(chunk_id) DO UPDATE SET
+  decay_weight = excluded.decay_weight,
+  last_reinforced = excluded.last_reinforced,
+  hit_count = chunk_score.hit_count + excluded.hit_count,
+  last_hit_at = COALESCE(excluded.last_hit_at, chunk_score.last_hit_at),
+  reinforce_count = chunk_score.reinforce_count + excluded.reinforce_count
+"""
+
+#: Seeding is insert-only: an existing row may already carry a reinforcement
+#: that happened while the copy was running, and overwriting it would silently
+#: roll that value back.
+_INSERT_ONLY = """
+INSERT INTO chunk_score (chunk_id, decay_weight, last_reinforced, hit_count, last_hit_at, reinforce_count)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(chunk_id) DO NOTHING
+"""
+
+_SCORE_COLUMNS = (
+    "chunk_id",
+    "decay_weight",
+    "last_reinforced",
+    "hit_count",
+    "last_hit_at",
+    "reinforce_count",
+)
+
+_SEED_RUNNING = "running"
+_SEED_COMPLETE = "complete"
+
+
+class InvalidSourceScoreError(ValueError):
+    """A source row cannot be a score row: non-finite or outside [0, 1]."""
+
+    def __init__(self, chunk_id: str, detail: str) -> None:
+        self.chunk_id = chunk_id
+        super().__init__(f"chunk {chunk_id!r} has an invalid source score: {detail}")
+
+
+class ScoreSource(Protocol):
+    """The projection read seeding copies from (five score columns, no text)."""
+
+    def read_score_page(self, offset: int, limit: int) -> Sequence[Mapping[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class ChunkScore:
+    """One chunk's current score state."""
+
+    chunk_id: str
+    decay_weight: float
+    last_reinforced: float
+    hit_count: int
+    last_hit_at: float | None
+    reinforce_count: int
+
+
+@dataclass(frozen=True)
+class ScoreUpdate:
+    """A score write: the new decay state plus optional usage-counter increments.
+
+    Callers hold the chunk's resolved score already, so a write always carries
+    the complete decay state — the store never has to invent a baseline for a
+    row it has not seen.
+    """
+
+    chunk_id: str
+    decay_weight: float
+    last_reinforced: float
+    hit_increment: int = 0
+    last_hit_at: float | None = None
+    reinforce_increment: int = 0
+
+    @classmethod
+    def from_weight_update(cls, update: WeightUpdate, *, at: float) -> ScoreUpdate:
+        """Adapt a vector-port weight update (decay write without counters)."""
+        baseline = update.last_reinforced if update.last_reinforced is not None else at
+        if update.decay_weight is None:
+            raise ValueError("a score write needs a decay_weight")
+        return cls(
+            chunk_id=update.chunk_id,
+            decay_weight=float(update.decay_weight),
+            last_reinforced=float(baseline),
+            reinforce_increment=int(update.reinforce_count or 0),
+        )
+
+
+def quantize_decay(value: float) -> float:
+    """Round a decay weight to the f32 domain every stored weight lives in."""
+    return float(numpy.float32(value))
+
+
+def score_updates_for(stamps: Iterable[ChunkStamp]) -> list[ScoreUpdate]:
+    """The score write that records what a chunk write carried.
+
+    A chunk written with an explicit weight (a capture, a pin, a fixture) also
+    needs its row: without one, a read would resolve the never-reinforced
+    default, which drifts with the clock instead of holding the written value.
+    """
+    return [
+        ScoreUpdate(
+            chunk_id=stamp.chunk_id,
+            decay_weight=stamp.decay_weight,
+            last_reinforced=_baseline(stamp),
+        )
+        for stamp in stamps
+    ]
+
+
+def _baseline(stamp: ChunkStamp) -> float:
+    # The decay package imports the storage factory at module scope.
+    from mnemoseed_local.decay.model import chunk_baseline
+
+    return chunk_baseline(stamp)
+
+
+def resolve_missing_score(
+    chunk: ChunkStamp,
+    *,
+    now: float,
+    lambda_per_type: Mapping[str, float] | None = None,
+) -> ChunkScore:
+    """The default state of a chunk that has no score row.
+
+    A missing row means the chunk was never reinforced and never swept, so the
+    weight is the decay curve evaluated from its own ingestion time and the
+    baseline is that same timestamp.
+    """
+    # The decay package imports the storage factory at module scope.
+    from mnemoseed_local.decay.model import (
+        DEFAULT_LAMBDA_PER_TYPE,
+        SECONDS_PER_DAY,
+        chunk_lambda_type,
+        decay_weight,
+        lambda_for,
+    )
+
+    lam = lambda_for(
+        chunk_lambda_type(chunk.provenance.source),
+        lambda_per_type if lambda_per_type is not None else DEFAULT_LAMBDA_PER_TYPE,
+        consolidated=chunk.consolidated,
+    )
+    days = max(0.0, (now - chunk.ingested_at) / SECONDS_PER_DAY)
+    return ChunkScore(
+        chunk_id=chunk.chunk_id,
+        decay_weight=decay_weight(chunk.provenance.confidence, lam, days),
+        last_reinforced=_baseline(chunk),
+        hit_count=0,
+        last_hit_at=None,
+        reinforce_count=0,
+    )
+
+
+@contextmanager
+def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Explicit BEGIN IMMEDIATE / COMMIT transaction, ROLLBACK on any error."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+class ScoreStore:
+    """Current state of every chunk's score, in its own SQLite file."""
+
+    def __init__(self, path: Path, *, clock: Callable[[], float] | None = None) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._clock = clock if clock is not None else time.time
+        self._conns = ThreadLocalConnections(self.path)
+        self._seed_lock = threading.Lock()
+        self._seed_thread: threading.Thread | None = None
+        self._ensure_schema()
+
+    # ------------------------------------------------------------- schema
+
+    def _conn(self) -> sqlite3.Connection:
+        return self._conns.get()
+
+    def _ensure_schema(self) -> None:
+        conn = self._conn()
+        for statement in _SCHEMA:
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO score_meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO NOTHING",
+            (str(SCORE_SCHEMA_VERSION),),
+        )
+
+    def schema_version(self) -> int:
+        raw = self._meta_value("schema_version")
+        return int(raw) if raw is not None else 0
+
+    # -------------------------------------------------------------- writes
+
+    def apply(self, updates: Sequence[ScoreUpdate]) -> None:
+        """Write a batch of score updates in one ``BEGIN IMMEDIATE`` transaction."""
+        self._write(_UPSERT, updates)
+
+    def record_new(self, updates: Sequence[ScoreUpdate]) -> None:
+        """Create rows for chunks that are new, never touching an existing one.
+
+        A write that creates a chunk must not be able to overwrite a row some
+        concurrent write already advanced, so its insert is conditional.
+        """
+        self._write(_INSERT_ONLY, updates)
+
+    def _write(self, statement: str, updates: Sequence[ScoreUpdate]) -> None:
+        rows = [_values(update) for update in updates]
+        if not rows:
+            return
+        conn = self._conn()
+        with _transaction(conn):
+            conn.executemany(statement, rows)
+
+    def delete_scores(self, chunk_ids: Sequence[str]) -> None:
+        """Drop the score rows of chunks that no longer exist as vector rows."""
+        ids = [str(chunk_id) for chunk_id in chunk_ids if chunk_id]
+        if not ids:
+            return
+        conn = self._conn()
+        with _transaction(conn):
+            for start in range(0, len(ids), _IN_BATCH):
+                batch = ids[start : start + _IN_BATCH]
+                clause = ", ".join("?" for _ in batch)
+                conn.execute(f"DELETE FROM chunk_score WHERE chunk_id IN ({clause})", batch)
+
+    # --------------------------------------------------------------- reads
+
+    def get_many(self, chunk_ids: Sequence[str]) -> dict[str, ChunkScore]:
+        """Score rows for the given ids; ids without a row are omitted."""
+        ids = list(dict.fromkeys(str(chunk_id) for chunk_id in chunk_ids if chunk_id))
+        if not ids:
+            return {}
+        conn = self._conn()
+        found: dict[str, ChunkScore] = {}
+        columns = ", ".join(_SCORE_COLUMNS)
+        for start in range(0, len(ids), _IN_BATCH):
+            batch = ids[start : start + _IN_BATCH]
+            clause = ", ".join("?" for _ in batch)
+            for row in conn.execute(
+                f"SELECT {columns} FROM chunk_score WHERE chunk_id IN ({clause})", batch
+            ).fetchall():
+                score = _row_to_score(row)
+                found[score.chunk_id] = score
+        return found
+
+    def count(self) -> int:
+        row = self._conn().execute("SELECT COUNT(*) AS total FROM chunk_score").fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    # ---------------------------------------------------------------- meta
+
+    def _meta_value(self, key: str) -> str | None:
+        row = self._conn().execute("SELECT value FROM score_meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def meta(self) -> dict[str, str]:
+        """Every ``score_meta`` entry (seeding progress and schema state)."""
+        rows = self._conn().execute("SELECT key, value FROM score_meta").fetchall()
+        return {str(row["key"]): str(row["value"]) for row in rows}
+
+    def _write_meta(self, conn: sqlite3.Connection, key: str, value: str) -> None:
+        conn.execute(
+            "INSERT INTO score_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    @property
+    def seed_state(self) -> str | None:
+        """``running`` / ``complete`` while seeding, ``None`` before it starts."""
+        return self._meta_value("seed_state")
+
+    @property
+    def seeded_rows(self) -> int:
+        """Source rows read so far — progress only, never the integrity gate."""
+        raw = self._meta_value("seeded_rows")
+        return int(raw) if raw is not None else 0
+
+    @property
+    def seeded_at(self) -> float | None:
+        """When the copy completed; ``None`` until ``seed_state`` is complete."""
+        raw = self._meta_value("seeded_at")
+        return float(raw) if raw is not None else None
+
+    # ------------------------------------------------------------- seeding
+
+    def seed(self, source: ScoreSource, *, page_size: int = DEFAULT_SEED_PAGE_SIZE) -> int:
+        """Copy the five score columns into the store, one commit per page.
+
+        Insert-only: a chunk that already carries a row keeps it, so a restart
+        mid-seed (or a reinforcement racing the copy) is never rolled back.
+        Returns the number of source rows read, which is what the integrity
+        accounting counts — skipped rows contribute no SQLite changes.
+        """
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        conn = self._conn()
+        with _transaction(conn):
+            self._write_meta(conn, "seed_state", _SEED_RUNNING)
+        read_rows = 0
+        offset = 0
+        while True:
+            page = list(source.read_score_page(offset=offset, limit=page_size))
+            if not page:
+                break
+            values = [_source_values(row) for row in page]
+            with _transaction(conn):
+                conn.executemany(_INSERT_ONLY, values)
+                read_rows += len(values)
+                self._write_meta(conn, "seeded_rows", str(read_rows))
+            if len(page) < page_size:
+                break
+            offset += len(page)
+        with _transaction(conn):
+            self._write_meta(conn, "seeded_rows", str(read_rows))
+            self._write_meta(conn, "seeded_at", repr(self._clock()))
+            self._write_meta(conn, "seed_state", _SEED_COMPLETE)
+        return read_rows
+
+    def start_seed(
+        self, source: ScoreSource, *, page_size: int = DEFAULT_SEED_PAGE_SIZE
+    ) -> threading.Thread | None:
+        """Run the copy on a background thread; ``None`` when already complete.
+
+        The caller never waits: the vector store keeps serving from the lazy
+        default resolution while the copy runs, and ``seed_state`` reports how
+        far it got.
+        """
+        with self._seed_lock:
+            if self.seed_state == _SEED_COMPLETE:
+                return None
+            running = self._seed_thread
+            if running is not None and running.is_alive():
+                return running
+            thread = threading.Thread(
+                target=self._seed_in_background,
+                args=(source, page_size),
+                name="score-seed",
+                daemon=True,
+            )
+            self._seed_thread = thread
+            thread.start()
+            return thread
+
+    def _seed_in_background(self, source: ScoreSource, page_size: int) -> None:
+        try:
+            self.seed(source, page_size=page_size)
+        except Exception:
+            # Leave the state at ``running``: the copy is insert-only, so the
+            # next boot resumes it instead of trusting a partial store.
+            logger.warning("score-store seeding stopped early; it resumes on the next start", exc_info=True)
+
+    def close(self) -> None:
+        """Close every connection the pool opened."""
+        self._conns.close_all()
+
+
+def _values(update: ScoreUpdate) -> tuple[str, float, float, int, float | None, int]:
+    """One update as stored values, with the decay weight quantized."""
+    return (
+        update.chunk_id,
+        quantize_decay(update.decay_weight),
+        float(update.last_reinforced),
+        int(update.hit_increment),
+        None if update.last_hit_at is None else float(update.last_hit_at),
+        int(update.reinforce_increment),
+    )
+
+
+def _source_values(row: Mapping[str, Any]) -> tuple[str, float, float, int, float | None, int]:
+    """One source row as insert values, refusing anything outside [0, 1]."""
+    chunk_id = str(row["chunk_id"])
+    raw_decay = row.get("decay_weight")
+    decay = float(raw_decay) if raw_decay is not None else math.nan
+    if not math.isfinite(decay):
+        raise InvalidSourceScoreError(chunk_id, f"decay_weight {raw_decay!r} is not finite")
+    if decay < 0.0 or decay > 1.0:
+        raise InvalidSourceScoreError(chunk_id, f"decay_weight {raw_decay!r} is outside [0, 1]")
+    raw_baseline = row.get("last_reinforced")
+    if raw_baseline is None:
+        raise InvalidSourceScoreError(chunk_id, "last_reinforced is NULL")
+    raw_hit_at = row.get("last_hit_at")
+    return (
+        chunk_id,
+        quantize_decay(decay),
+        float(raw_baseline),
+        int(row.get("hit_count") or 0),
+        None if raw_hit_at is None else float(raw_hit_at),
+        int(row.get("reinforce_count") or 0),
+    )
+
+
+def _row_to_score(row: sqlite3.Row) -> ChunkScore:
+    raw_hit_at = row["last_hit_at"]
+    return ChunkScore(
+        chunk_id=str(row["chunk_id"]),
+        decay_weight=float(row["decay_weight"]),
+        last_reinforced=float(row["last_reinforced"]),
+        hit_count=int(row["hit_count"]),
+        last_hit_at=float(raw_hit_at) if raw_hit_at is not None else None,
+        reinforce_count=int(row["reinforce_count"]),
+    )

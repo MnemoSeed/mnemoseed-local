@@ -1025,6 +1025,7 @@ def _build_capture(
             inner=scoring,
             embedder=stores.embed,
             config=config,
+            scores=stores.score_store,
             # the live config rides the closure, so a profiles.agent_bindings
             # write hot-applies to the next drained turn; the drain snapshots
             # bindings so one session is atomic
@@ -1127,6 +1128,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         urlparse(config.baseurl).port or 7788,
     )
     stores = build_stores(config)
+    # Score-state seeding runs off the boot path; the store reports progress
+    # through score_meta.
+    stores.start_score_seed()
     app.state.config = config
     app.state.stores = stores
     # Since-boot observability counters (B2.12): a fresh instance per boot so

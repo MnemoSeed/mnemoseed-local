@@ -473,6 +473,31 @@ class LanceDbEmbeddedStore:
             limit=page.limit,
         )
 
+    def read_score_page(self, offset: int, limit: int) -> list[dict[str, Any]]:
+        """Projection scan of the five score columns, one page at a time.
+
+        The score store seeds from this: a projection keeps text and vectors
+        out of the read, and the ordering makes offset paging deterministic.
+        """
+        rows = (
+            self._table.search()
+            .select(
+                [
+                    "chunk_id",
+                    "decay_weight",
+                    "last_reinforced",
+                    "hit_count",
+                    "last_hit_at",
+                    "reinforce_count",
+                ]
+            )
+            .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+            .limit(limit)
+            .offset(offset)
+            .to_list()
+        )
+        return [dict(row) for row in rows]
+
     def get_dense(self, chunk_ids: Sequence[str]) -> dict[str, list[float]]:
         """Batch dense projection backing Atlas PCA (CHUNKS-ONLY)."""
         ids = [str(cid) for cid in chunk_ids if cid]

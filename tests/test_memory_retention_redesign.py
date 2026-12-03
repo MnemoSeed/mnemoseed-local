@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 
 import pytest
+from score_support import seed_score
 
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.daemon.memory import CAPTURED_CHAT_SOURCE, MemoryService
@@ -108,27 +109,25 @@ def _seed_chunk(
     entities: tuple[str, ...] = (),
 ) -> str:
     sparse = _EMBEDDER.embed(text).sparse
-    stores.vector.upsert_chunk(
-        ChunkStamp(
-            chunk_id=chunk_id,
-            profile_id=_PROFILE,
-            text=text,
-            cognitive_tier=CognitiveTier.TIER_1,
-            model_id="test-model",
-            cues=Cues(entities=list(entities)),
-            provenance=Provenance(
-                asserted_by="user",
-                session_id=None,
-                source=source,
-                confidence=1.0,
-                history=[ProvenanceEvent(action="created", actor="user", at=1_700_000_000.0)],
-            ),
-            decay_weight=decay_weight,
-            ingested_at=1_700_000_000.0,
+    stamp = ChunkStamp(
+        chunk_id=chunk_id,
+        profile_id=_PROFILE,
+        text=text,
+        cognitive_tier=CognitiveTier.TIER_1,
+        model_id="test-model",
+        cues=Cues(entities=list(entities)),
+        provenance=Provenance(
+            asserted_by="user",
+            session_id=None,
+            source=source,
+            confidence=1.0,
+            history=[ProvenanceEvent(action="created", actor="user", at=1_700_000_000.0)],
         ),
-        dense,
-        sparse,
+        decay_weight=decay_weight,
+        ingested_at=1_700_000_000.0,
     )
+    stores.vector.upsert_chunk(stamp, dense, sparse)
+    seed_score(stores.scores, stamp)
     return chunk_id
 
 
