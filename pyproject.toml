@@ -75,7 +75,7 @@ show_error_codes = true
 
 # third-party libs without type stubs / py.typed markers
 [[tool.mypy.overrides]]
-module = ["pyarrow", "lancedb", "lancedb.query", "onnxruntime", "keyring"]
+module = ["pyarrow", "lancedb", "lancedb.query", "lancedb.table", "onnxruntime", "keyring"]
 ignore_missing_imports = true
 disable_error_code = ["import-untyped"]
 

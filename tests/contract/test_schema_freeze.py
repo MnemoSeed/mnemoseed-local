@@ -45,12 +45,19 @@ FROZEN_A1_FIELDS: tuple[str, ...] = (
     "cues",
     "provenance",
     "score",
-    "decay_weight",
-    "last_reinforced",
     "consolidated",
     "ingested_at",
     "peripheral_gaps",
     "needs_reconcile",
+)
+assert len(FROZEN_A1_FIELDS) == 18
+
+
+#: The five mutable score columns a chunk row no longer carries: their current
+#: state lives in the score store, and the vector table is rebuilt without them.
+SCORE_SPLIT_FIELDS: tuple[str, ...] = (
+    "decay_weight",
+    "last_reinforced",
     "hit_count",
     "last_hit_at",
     "reinforce_count",
@@ -75,6 +82,19 @@ def test_vector_schema_freeze_lance(tmp_path) -> None:
     # turn bounds are stored columns but nullable: plain chunks have no window
     for name in ("session_id", "turn_start", "turn_end"):
         assert schema.field(name).nullable
+
+
+def test_score_split_fields_left_the_vector_schema(tmp_path) -> None:
+    """A presence-only checklist cannot see a removal that never happened.
+
+    The five score columns are gone from the row shape; forgetting to remove one
+    would keep every presence assertion above green, so each name is asserted
+    absent here.
+    """
+    store = LanceDbEmbeddedStore(uri=str(tmp_path / "freeze.lance"), dimensions=_DIM)
+    names = [field.name for field in store._schema()]
+    for field in SCORE_SPLIT_FIELDS:
+        assert field not in names, f"{field!r} is still a vector column: scores live in the score store"
 
 
 def _field_type(schema: pa.Schema, name: str, kind: type) -> pa.StructType:

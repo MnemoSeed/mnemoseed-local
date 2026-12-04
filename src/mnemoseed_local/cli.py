@@ -68,6 +68,7 @@ from mnemoseed_local.rest_client import DaemonClient, DaemonRestError, DaemonUna
 
 if TYPE_CHECKING:
     from mnemoseed_local.daemon.observability import RefinementStatus
+    from mnemoseed_local.storage.migrate import MigrationPlan, MigrationReport
 
 #: The status the daemon answers a caller without a valid credential.
 _HTTP_UNAUTHORIZED = 401
@@ -625,6 +626,124 @@ def _capability_lines(caps: dict[str, Any]) -> list[str]:
     if not is_ready(dream) and dream.get("detail"):
         lines.append(f"dream unavailable: {dream['detail']}")
     return lines
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """Rebuild the vector table without its five score columns (daemon off).
+
+    Its own verb on purpose: the daemon's stop poll has a 15 s budget and a
+    multi-gigabyte table rewrite does not fit in it. Nothing waits on this.
+    """
+    from mnemoseed_local.config import DEFAULT_INSTANCE
+    from mnemoseed_local.rest_client import resolve_client
+    from mnemoseed_local.storage.factory import score_db_path
+    from mnemoseed_local.storage.migrate import (
+        SNAPSHOT_DIR_NAME,
+        MigrationError,
+        MigrationTargets,
+        plan_migration,
+        run_migration,
+    )
+    from mnemoseed_local.storage.ports import StorageError
+    from mnemoseed_local.storage.registry import DRIVER_REGISTRIES
+
+    try:
+        client = resolve_client(args)
+    except Exception:
+        # A client that cannot even be resolved cannot answer a probe: that is
+        # the daemon-not-running case, which is the precondition for this verb.
+        client = None
+    if client is not None and _daemon_reachable(_probe_client(client)):
+        print(
+            "error: the daemon is running; run 'mnemoseed-local off' first"
+            " (the migration rewrites the dataset and needs it offline)",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    spec = config.layer_instances("vector").get(DEFAULT_INSTANCE)
+    if spec is None:
+        print("error: the config declares no vector instance named 'main'", file=sys.stderr)
+        return 1
+    try:
+        vector = DRIVER_REGISTRIES["vector"].build(spec.driver, spec.params)
+    except StorageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    targets = MigrationTargets(
+        vector=vector,
+        score_db=score_db_path(config),
+        snapshot_dir=Path(vector.uri).parent / SNAPSHOT_DIR_NAME,
+    )
+    try:
+        plan = plan_migration(targets)
+    except MigrationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if plan.already_migrated:
+        print(
+            f"already migrated: {plan.vector_uri} has no score columns"
+            f" (vector schema {plan.vector_schema_version}, {plan.rows} rows)"
+        )
+        return 0
+    _print_migration_plan(plan, dry_run=args.dry_run)
+    if args.dry_run:
+        return 0
+    try:
+        report = run_migration(targets)
+    except MigrationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    _print_migration_report(report)
+    return 0
+
+
+def _print_migration_plan(plan: MigrationPlan, *, dry_run: bool) -> None:
+    print(
+        "migration plan (dry run; nothing was written)"
+        if dry_run
+        else "migration plan (the daemon is off; the snapshot is taken before any change)"
+    )
+    score_rows = "unknown" if plan.score_rows is None else f"{plan.score_rows:,}"
+    _print_migration_fields(
+        (
+            ("dataset:", f"{plan.vector_uri}  ({plan.rows:,} rows)"),
+            ("score store:", f"{plan.score_db}  ({score_rows} rows, seed {plan.seed_state or 'none'})"),
+            ("snapshot:", str(plan.snapshot_dir)),
+            ("drop columns:", ", ".join(plan.drop_columns)),
+            ("reclaim:", f"{plan.reclaim_bytes:,} B ({plan.rows:,} rows x 36 B)"),
+            (
+                "disk needed:",
+                f"snapshot {plan.snapshot_bytes:,} B + rewrite {plan.rewrite_bytes:,} B"
+                f" = {plan.peak_bytes:,} B worst case (about 3x the {plan.dataset_bytes:,} B dataset)",
+            ),
+        )
+    )
+
+
+def _print_migration_report(report: MigrationReport) -> None:
+    print(f"migrated: {report.vector_uri}")
+    _print_migration_fields(
+        (
+            ("rows:", f"{report.rows:,} (unchanged)"),
+            ("seeded now:", f"{report.seeded_now:,}"),
+            ("carried forward:", f"{report.carried_forward:,} (already advanced in the score store)"),
+            ("orphan scores:", f"{report.orphan_scores:,}"),
+            ("dropped:", ", ".join(report.drop_columns)),
+            ("reclaimed:", f"{report.reclaim_bytes:,} B"),
+            ("dataset id:", report.dataset_id),
+            ("snapshot:", f"{report.snapshot_dir} (the only way back)"),
+        )
+    )
+
+
+def _print_migration_fields(fields: tuple[tuple[str, str], ...]) -> None:
+    for label, value in fields:
+        print(f"  {label:<17}{value}")
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -2581,6 +2700,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="run the self-check checklist")
     p_doctor.add_argument("--baseurl", default=None)
 
+    p_migrate = sub.add_parser(
+        "migrate",
+        help="rebuild the vector table without its score columns (daemon off; irreversible"
+        " except for the snapshot)",
+    )
+    p_migrate.add_argument("--dry-run", action="store_true", help="report the work without writing")
+    p_migrate.add_argument("--baseurl", default=None)
+
     p_recall = sub.add_parser("recall", help='recall memories: mnemoseed-local recall "<query>"')
     p_recall.add_argument("query")
     p_recall.add_argument("--top-k", type=int, default=None)
@@ -2790,6 +2917,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.command == "doctor":
         return cmd_doctor(args)
+    if args.command == "migrate":
+        return cmd_migrate(args)
     if args.command == "recall":
         return cmd_recall(args)
     if args.command == "remember":

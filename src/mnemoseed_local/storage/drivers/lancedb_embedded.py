@@ -3,7 +3,9 @@
 Implements the full VectorStore surface (prd-08 appendix B.1) on a lazy
 pyarrow/LanceDB table named "chunks". The schema carries every appendix A.1
 field: verbatim text, dense and structured sparse vectors, session/turn bounds,
-the cues/provenance/score structs, and the usage counters.
+and the cues/provenance/score structs. A chunk's mutable decay state and usage
+counters are not on the row: they live in the score store, and a dataset still
+carries their columns as a frozen copy only until the migration rebuilds it.
 
 Search is hybrid: a dense ANN prefilter (cosine) followed by a sparse
 dot-product re-rank so the stored sparse vectors actually participate in
@@ -30,6 +32,7 @@ import numpy
 import pyarrow as pa
 from lancedb import connect
 from lancedb.query import ColumnOrdering
+from lancedb.table import LanceTable
 
 import mnemoseed_local.config as config_module
 from mnemoseed_local.config import RECALL_PATH_LEGACY, RECALL_PATH_SPLIT, RECALL_PATHS
@@ -57,6 +60,7 @@ from mnemoseed_local.storage.ports import (
 )
 from mnemoseed_local.storage.registry import VECTOR_DRIVERS, register
 from mnemoseed_local.storage.score_store import (
+    SCORE_FIELDS,
     SCORE_SEED_COMPLETE,
     ChunkScore,
     ChunkScores,
@@ -68,6 +72,14 @@ from mnemoseed_local.storage.vector_face import (
     VectorFace,
     face_row_from_columns,
     rebuild_interval_s,
+)
+from mnemoseed_local.storage.version_gate import (
+    STORAGE_MARKER_NAME,
+    VECTOR_SCHEMA_LEGACY,
+    VECTOR_SCHEMA_SCORE_SPLIT,
+    StorageVersionError,
+    marker_path,
+    read_marker,
 )
 from mnemoseed_local.util.process_memory import process_commit_mb
 
@@ -107,6 +119,11 @@ _FACE_WARN_INTERVAL_S = 60.0
 #: that cannot build must not pay a full rebuild attempt on every single read.
 _FACE_RETRY_BASE_S = 1.0
 _FACE_RETRY_CAP_S = 60.0
+
+#: The stamp value for a row whose table has no score columns. Such a row is
+#: always served through the read-side score overlay, which replaces both score
+#: fields with the store's current state, so this is never a served value.
+_ABSENT_DECAY = 1.0
 
 
 def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
@@ -151,6 +168,10 @@ def _escape(value: object) -> str:
 @register(VECTOR_DRIVERS)
 class LanceDbEmbeddedStore:
     """Vector store over a local LanceDB directory."""
+
+    #: The chunks table handle. Reopened when the dataset's shape or commit
+    #: changes, so it is never held across a rebuild.
+    _table: LanceTable
 
     info = DriverInfo(
         name="lancedb_embedded",
@@ -198,9 +219,100 @@ class LanceDbEmbeddedStore:
         self._face_retry_at = 0.0
         self._face_retry_delay_s = _FACE_RETRY_BASE_S
         self._ensure_table()
+        self._vector_schema_version = self._reconcile_vector_schema()
 
     def capabilities(self) -> frozenset[Capability]:
         return self.info.capabilities
+
+    # -------------------------------------------------------- dataset shape
+
+    @property
+    def uri(self) -> str:
+        """The dataset directory this store serves."""
+        return self._uri
+
+    @property
+    def row_count(self) -> int:
+        """Rows in the chunks table."""
+        return int(self._table.count_rows())
+
+    @property
+    def vector_schema_version(self) -> int:
+        """Which shape this dataset has: legacy rows or score-split rows."""
+        return self._vector_schema_version
+
+    @property
+    def score_columns_present(self) -> tuple[str, ...]:
+        """The score columns the table still carries (empty when rebuilt)."""
+        names = set(self._table.schema.names)
+        return tuple(field for field in SCORE_FIELDS if field in names)
+
+    def drop_score_columns(self) -> None:
+        """Rebuild the table without the five score columns, in one commit.
+
+        The values it removes are already in the score store — the migration
+        seeds and verifies them first — so this is the point of no return: the
+        old row shape is gone and only the pre-migration snapshot can bring it
+        back.
+        """
+        with self._write_lock:
+            present = self.score_columns_present
+            if present:
+                self._table.drop_columns(list(present))
+            self._table = self._db.open_table(self.table_name)
+            rebuilt = list(self._table.schema.names)
+            target = [field.name for field in self._schema()]
+            if rebuilt != target:
+                raise StorageVersionError(
+                    f"the rebuild left {sorted(set(rebuilt) ^ set(target))} different from the A.1 row"
+                    f" shape: {rebuilt} != {target}"
+                )
+            self._face = None
+            self._face_checked_at = 0.0
+            self._vector_schema_version = VECTOR_SCHEMA_SCORE_SPLIT
+            self._note_face_version()
+
+    def _reconcile_vector_schema(self) -> int:
+        """Compare the dataset's recorded shape with the columns it has.
+
+        Neither direction of disagreement is survivable: a rebuilt table without
+        its record cannot be told from a fresh one, and a record promising a
+        rebuilt table while the columns survive means the rebuild stopped
+        halfway. Both refuse by name rather than serving or writing a mismatched
+        dataset.
+        """
+        marker = read_marker(self._uri)
+        present = self.score_columns_present
+        if marker is None:
+            if len(present) == len(SCORE_FIELDS):
+                return VECTOR_SCHEMA_LEGACY
+            raise StorageVersionError(
+                f"{self._uri} carries {list(present)} of the score columns and no"
+                f" {STORAGE_MARKER_NAME}: the dataset is half-migrated. Restore the"
+                " pre-migration snapshot"
+            )
+        if marker.vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
+            if present:
+                raise StorageVersionError(
+                    f"{marker_path(self._uri)} records vector schema"
+                    f" {marker.vector_schema_version} but the table still carries {list(present)}:"
+                    " the dataset is half-migrated. Restore the pre-migration snapshot"
+                )
+            return marker.vector_schema_version
+        if len(present) != len(SCORE_FIELDS):
+            raise StorageVersionError(
+                f"{marker_path(self._uri)} records vector schema"
+                f" {marker.vector_schema_version} but the table carries only {list(present)}"
+            )
+        return VECTOR_SCHEMA_LEGACY
+
+    def _require_score_columns(self, what: str) -> None:
+        """Refuse a read or write the dataset's shape can no longer express."""
+        if self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
+            raise StorageVersionError(
+                f"{what} lives in the score store: this dataset was rebuilt without its score"
+                " columns, so the vector table cannot carry it"
+            )
 
     # ------------------------------------------------------------- writes
 
@@ -363,6 +475,7 @@ class LanceDbEmbeddedStore:
         ]
         if not wanted:
             return
+        self._require_score_columns("a decay weight")
         groups: dict[tuple[bool, bool, bool], dict[str, WeightUpdate]] = {}
         for update in wanted:
             signature = (
@@ -412,6 +525,8 @@ class LanceDbEmbeddedStore:
             return
         if hit_increment is None and needs_reconcile is None:
             return
+        if hit_increment is not None and hit_increment != 0:
+            self._require_score_columns("a hit count")
         clause = ", ".join(_escape(cid) for cid in ids)
         where = f"chunk_id IN ({clause})"
         updates_sql: dict[str, str] = {}
@@ -584,8 +699,12 @@ class LanceDbEmbeddedStore:
         """Projection scan of the five score columns, one page at a time.
 
         The score store seeds from this: a projection keeps text and vectors
-        out of the read, and the ordering makes offset paging deterministic.
+        out of the read, and the ordering makes offset paging deterministic. A
+        rebuilt dataset has no columns left to project, and nothing else holds
+        the values, so it refuses rather than returning an empty page that would
+        read as "nothing to seed".
         """
+        self._require_score_columns("the seed's source rows")
         rows = (
             self._table.search()
             .select(
@@ -663,6 +782,11 @@ class LanceDbEmbeddedStore:
             raise ValueError(f"unknown recall path {path!r}")
         if path == RECALL_PATH_SPLIT:
             self._require_complete_scores()
+        else:
+            # The direct scan pushes the decay floor into the store's WHERE
+            # clause; a rebuilt dataset has no such column, so serving it would
+            # admit rows the floor exists to exclude.
+            self._require_score_columns("the direct scan's decay floor")
         self._recall_path = path
         if path != RECALL_PATH_SPLIT:
             self._face = None
@@ -1020,6 +1144,13 @@ class LanceDbEmbeddedStore:
     # ------------------------------------------------------------ schema
 
     def _schema(self) -> pa.Schema:
+        """The A.1 row shape this release targets: no score columns on the row.
+
+        A dataset reaches this shape by the migration that rebuilds it. A
+        dataset created before that migration runs keeps the five score columns
+        as a frozen copy (``_storage_schema``); both shapes are readable, and
+        only the migration removes the second one.
+        """
         sparse = pa.struct(
             [
                 pa.field("indices", pa.list_(pa.int64())),
@@ -1081,15 +1212,10 @@ class LanceDbEmbeddedStore:
                 pa.field("cues", cues),
                 pa.field("provenance", provenance),
                 pa.field("score", score),
-                pa.field("decay_weight", pa.float32()),
-                pa.field("last_reinforced", pa.float64()),
                 pa.field("consolidated", pa.bool_()),
                 pa.field("ingested_at", pa.float64()),
                 pa.field("peripheral_gaps", pa.bool_()),
                 pa.field("needs_reconcile", pa.bool_()),
-                pa.field("hit_count", pa.int64()),
-                pa.field("last_hit_at", pa.float64()),
-                pa.field("reinforce_count", pa.int64()),
                 # denormalized filter index (internal, prd-08 A.4)
                 pa.field("entities_filter", pa.string()),
                 # B2.7 Scheme 2-lite: verbatim standing-constraint JSON
@@ -1103,6 +1229,30 @@ class LanceDbEmbeddedStore:
                 pa.field("session_parent_id", pa.string()),
             ]
         )
+
+    #: The five score columns a dataset carries until the migration rebuilds it,
+    #: each inserted after the field it historically followed.
+    _LEGACY_SCORE_LAYOUT: tuple[tuple[str, pa.DataType, str], ...] = (
+        ("decay_weight", pa.float32(), "score"),
+        ("last_reinforced", pa.float64(), "decay_weight"),
+        ("hit_count", pa.int64(), "needs_reconcile"),
+        ("last_hit_at", pa.float64(), "hit_count"),
+        ("reinforce_count", pa.int64(), "last_hit_at"),
+    )
+
+    def _storage_schema(self) -> pa.Schema:
+        """The row shape a dataset is created with.
+
+        It is the A.1 row plus the five score columns: a dataset keeps them as a
+        frozen copy until the migration rebuilds it, and the release that
+        removes them for good is the one that also stops creating datasets this
+        way.
+        """
+        fields = list(self._schema())
+        for name, column_type, anchor in self._LEGACY_SCORE_LAYOUT:
+            position = next(index for index, field in enumerate(fields) if field.name == anchor)
+            fields.insert(position + 1, pa.field(name, column_type))
+        return pa.schema(fields)
 
     def _existing_tables(self) -> list[str]:
         """Table names in this database.
@@ -1134,7 +1284,7 @@ class LanceDbEmbeddedStore:
                 if name not in self._table.schema.names:
                     self._add_nullable_column(name, column_type)
         else:
-            self._table = self._db.create_table(self.table_name, schema=self._schema())
+            self._table = self._db.create_table(self.table_name, schema=self._storage_schema())
 
     def _add_nullable_column(self, name: str, column_type: pa.DataType) -> None:
         """Add one NULL-born column (existing rows stay NULL until rewritten)."""
@@ -1156,7 +1306,7 @@ class LanceDbEmbeddedStore:
         cues = chunk.cues
         emotion = cues.emotion
         provenance = chunk.provenance
-        return {
+        row: dict[str, Any] = {
             "chunk_id": chunk.chunk_id,
             "profile_id": chunk.profile_id,
             "text": chunk.text,
@@ -1199,6 +1349,8 @@ class LanceDbEmbeddedStore:
                 "causal": 0.0,
                 "total": float(chunk.score),
             },
+            # The five score columns are a frozen copy on a dataset that has not
+            # been migrated yet; writing them keeps that shape complete.
             "decay_weight": float(chunk.decay_weight),
             "last_reinforced": float(
                 chunk.last_reinforced if chunk.last_reinforced is not None else chunk.ingested_at
@@ -1218,6 +1370,12 @@ class LanceDbEmbeddedStore:
             "origin_agent": chunk.origin_agent,
             "session_parent_id": chunk.session_parent_id,
         }
+        if self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
+            # A rebuilt dataset has no score columns; a payload that named them
+            # would be rejected, and their values live in the score store.
+            for field in SCORE_FIELDS:
+                row.pop(field, None)
+        return row
 
     def _to_stamp(self, row: dict[str, Any]) -> ChunkStamp:
         cues_row = row["cues"] or {}
@@ -1259,8 +1417,10 @@ class LanceDbEmbeddedStore:
                     for event in (prov_row.get("history") or [])
                 ],
             ),
-            decay_weight=float(row["decay_weight"]),
-            last_reinforced=float(row["last_reinforced"]) if row.get("last_reinforced") is not None else None,
+            decay_weight=float(row["decay_weight"]) if "decay_weight" in row else _ABSENT_DECAY,
+            last_reinforced=(
+                float(row["last_reinforced"]) if row.get("last_reinforced") is not None else None
+            ),
             score=float(score_row.get("total", 0.0)),
             consolidated=bool(row["consolidated"]),
             needs_reconcile=bool(row.get("needs_reconcile", False)),
@@ -1324,6 +1484,7 @@ class LanceDbEmbeddedStore:
             # prefilter — sub-floor rows must be explicit pins. The flag covers
             # new rows; the provenance-source disjunct keeps pre-flag legacy
             # rows authoritative (NULL flag never changes class membership).
+            self._require_score_columns("a decay band")
             pin_band = (
                 f"((explicit_pin = true OR provenance['source'] = {_escape(EXPLICIT_PIN_SOURCE)}) "
                 f"AND decay_weight >= {_escape(filter.pin_min_decay)})"
@@ -1333,6 +1494,7 @@ class LanceDbEmbeddedStore:
             else:
                 parts.append(pin_band)
         elif filter.min_decay > 0.0:
+            self._require_score_columns("a decay band")
             parts.append(f"decay_weight >= {_escape(filter.min_decay)}")
         if filter.ingested_after is not None:
             parts.append(f"ingested_at >= {_escape(filter.ingested_after)}")
