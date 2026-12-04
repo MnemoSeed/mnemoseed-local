@@ -139,20 +139,25 @@ def test_the_non_focal_count_honours_the_floor_at_current_weights(
     assert service._non_focal_count(_PROFILE, _SESSION, set(), set()) == 1
 
 
-def test_a_store_without_score_rows_keeps_serving_the_storage_floor(
+def test_a_store_without_score_rows_resolves_the_missing_row_default(
     service: MemoryService, stores: Stores
 ) -> None:
-    """A home whose seeding never started has no current weight to filter on.
+    """An unscored row weighs its decay-curve default, never the frozen column.
 
-    That state keeps the vector column's floor, which is exactly what it served
-    before: an empty survivor set would silently empty mid-session recall.
+    The vector column used to be the fallback; it is a snapshot nobody updates,
+    so a row written with a high column value and an ancient ingestion time must
+    still read as faded.
     """
-    stamp = _stamp("only", decay=0.9, ingested_at=1.0)
-    stores.vector.upsert_chunk(stamp, [1.0] + [0.0] * 7, None)
-    stores.scores._conn().execute("DELETE FROM chunk_score")
+    import time
 
+    fresh = _stamp("fresh", decay=0.1, ingested_at=time.time())
+    ancient = _stamp("ancient", decay=0.9, ingested_at=1.0)
+    for stamp in (fresh, ancient):
+        stores.vector.upsert_chunk(stamp, [1.0] + [0.0] * 7, None)
+    stores.scores._conn().execute("DELETE FROM chunk_score")  # noqa: SLF001 - fixture surgery
     assert stores.scores.count() == 0
-    assert _focal_ids(service) == ["only"]
+
+    assert _focal_ids(service) == ["fresh"]
 
 
 def test_the_non_focal_floor_sits_below_the_focal_floor() -> None:

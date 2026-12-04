@@ -159,6 +159,13 @@ NON_FOCAL_FLOOR = 0.4
 _MIN_SLICE_CHARS = 200
 _SCAN_PAGE_LIMIT = 50
 
+# B2.1 T2 survivor reads: the floor is applied in process at current weights, so
+# the readers read ONE window of the newest rows of their filtered set and keep
+# the survivors among them. The window is the bound that keeps a per-prompt scan
+# off the id set: an id predicate over every surviving id (≈10.4k at the focal
+# floor) cost tens of seconds per read on a fragmented table.
+_SCAN_WINDOW_ROWS = 512
+
 # Bounded per-session window scan: the exact first/latest over a session's
 # rows. A scan that returns the limit may have missed older rows, so the
 # consumer reports window_truncated (never a page-visible approximation).
@@ -2184,31 +2191,24 @@ class MemoryService:
         The decay floor is applied here rather than in the storage filter: the
         vector row's decay column is a frozen snapshot that never moves with a
         reinforcement, so filtering on it would both admit faded rows and hide
-        reinforced ones. ``_SCAN_PAGE_LIMIT`` bounds the SELECTION over
-        survivors, never the density order — the id set the page is taken from
-        is every survivor, so a page can never stop short of one.
+        reinforced ones.
 
-        A store with no score rows has no current weight to filter on: that
-        state (seeding not started) keeps serving the vector column's floor,
-        which is exactly what it served before.
+        The read is ONE page of the newest ``_SCAN_WINDOW_ROWS`` rows of
+        ``filter``, with the floor applied to their current weights in process
+        and the selection capped at ``_SCAN_PAGE_LIMIT`` survivors. The window is
+        the disclosed bound: rows older than it are not considered, so this is
+        "the newest survivors among the newest window", not "the newest
+        survivors of the whole set". Building a vector predicate out of the
+        surviving id set instead is what made one read cost tens of seconds on a
+        fragmented table (≈10.4k ids at the focal floor, one ``IN`` per id).
         """
         if filter.chunk_ids:
             raise ValueError("a survivor page never combines with an id restriction")
-        scores = self._stores.scores
-        if scores.count() == 0:
-            return list(
-                self._stores.vector.list_chunks(
-                    replace(filter, min_decay=floor), Page(0, _SCAN_PAGE_LIMIT)
-                ).items
-            )
-        survivors = scores.ids_at_least(floor)
-        if not survivors:
-            return []
-        return list(
-            self._stores.vector.list_chunks(
-                replace(filter, chunk_ids=tuple(survivors)), Page(0, _SCAN_PAGE_LIMIT)
-            ).items
+        page = self._stores.vector.list_chunks(
+            replace(filter, min_decay=0.0, pin_min_decay=None), Page(0, _SCAN_WINDOW_ROWS)
         )
+        survivors = [chunk for chunk in page.items if chunk.decay_weight >= floor]
+        return survivors[:_SCAN_PAGE_LIMIT]
 
     def _non_focal_count(
         self, profile_id: str, session_id: str, query_folded: set[str], seen: set[str]

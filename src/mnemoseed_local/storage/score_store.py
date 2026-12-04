@@ -47,9 +47,11 @@ from mnemoseed_local.storage.ports import WeightUpdate
 __all__ = [
     "DEFAULT_SEED_PAGE_SIZE",
     "SCORE_SCHEMA_VERSION",
+    "SCORE_SEED_COMPLETE",
     "ChunkScore",
     "ChunkScores",
     "InvalidSourceScoreError",
+    "ScoreSeedIncompleteError",
     "ScoreSource",
     "ScoreStore",
     "ScoreUpdate",
@@ -129,6 +131,9 @@ _SCORE_COLUMNS = (
 _SEED_RUNNING = "running"
 _SEED_COMPLETE = "complete"
 
+#: The ``score_meta.seed_state`` value that means every source row was read.
+SCORE_SEED_COMPLETE = _SEED_COMPLETE
+
 
 class InvalidSourceScoreError(ValueError):
     """A source row cannot be a score row: non-finite or outside [0, 1]."""
@@ -136,6 +141,15 @@ class InvalidSourceScoreError(ValueError):
     def __init__(self, chunk_id: str, detail: str) -> None:
         self.chunk_id = chunk_id
         super().__init__(f"chunk {chunk_id!r} has an invalid source score: {detail}")
+
+
+class ScoreSeedIncompleteError(RuntimeError):
+    """The score store has not finished copying the vector table's scores.
+
+    A reader that ranks on the score store cannot tell a chunk that was never
+    reinforced from one whose row has not been copied yet, so a partially seeded
+    store is a data-integrity state and never a silent degradation.
+    """
 
 
 class ScoreSource(Protocol):
@@ -154,6 +168,9 @@ class ChunkScores(Protocol):
     def get_many(self, chunk_ids: Sequence[str]) -> Mapping[str, ChunkScore]: ...
 
     def delete_scores(self, chunk_ids: Sequence[str]) -> None: ...
+
+    @property
+    def seed_state(self) -> str | None: ...
 
 
 @dataclass(frozen=True)
@@ -387,21 +404,6 @@ class ScoreStore:
     def count(self) -> int:
         row = self._conn().execute("SELECT COUNT(*) AS total FROM chunk_score").fetchone()
         return int(row["total"]) if row is not None else 0
-
-    def ids_at_least(self, floor: float) -> list[str]:
-        """Ids whose CURRENT weight clears `floor`.
-
-        A reader that needs a decay floor over a wide set gets its id set here
-        and pays one filtered scan, instead of walking the whole corpus page by
-        page: the score store is the authoritative weight, the vector column is
-        a frozen snapshot of it.
-        """
-        rows = (
-            self._conn()
-            .execute("SELECT chunk_id FROM chunk_score WHERE decay_weight >= ?", (float(floor),))
-            .fetchall()
-        )
-        return [str(row["chunk_id"]) for row in rows]
 
     # ---------------------------------------------------------------- meta
 

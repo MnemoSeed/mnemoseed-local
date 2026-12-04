@@ -77,6 +77,16 @@ class Stores:
         return cast(GraphStore, self._primary("graph"))
 
     @property
+    def recall_path(self) -> str:
+        """The read path the vector store actually serves.
+
+        Never the configured one: a selection that could not engage (a face that
+        will not build) serves the direct scan and must be reported as such.
+        """
+        served = getattr(self.instances["vector"].get(DEFAULT_INSTANCE), "recall_path", None)
+        return served if isinstance(served, str) else RECALL_PATH_LEGACY
+
+    @property
     def meta(self) -> MetaStore:
         return cast(MetaStore, self._primary("meta"))
 
@@ -167,7 +177,16 @@ def build_stores(config: Config, *, clock: Callable[[], float] | None = None) ->
             )
     else:
         select(config.recall.path)
-    logger.info("recall read path: %s", config.recall.path)
+        # The log states what is served, not what was asked for: a split
+        # selection whose face could not be built serves the direct scan.
+        served = getattr(vector, "recall_path", config.recall.path)
+        if served != config.recall.path:
+            logger.warning(
+                "recall path %r configured, %r served (the requested path could not engage)",
+                config.recall.path,
+                served,
+            )
+    logger.info("recall read path: %s", getattr(vector, "recall_path", config.recall.path))
     resolved["vector"][DEFAULT_INSTANCE] = cast(
         Store,
         ScoreReader(

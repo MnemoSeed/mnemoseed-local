@@ -15,6 +15,7 @@ index, so a tombstone is unreachable.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 import numpy
@@ -104,6 +105,9 @@ class VectorFace:
         self._used = 0
         self._live = 0
         self._rebuilds = 0
+        # Mutations replace or resize the containers a read snapshots; the lock
+        # makes "grab a consistent set of four references" atomic.
+        self._lock = threading.RLock()
 
     def __len__(self) -> int:
         """Live rows (tombstones excluded)."""
@@ -121,6 +125,10 @@ class VectorFace:
 
     def set_consolidated(self, chunk_ids: list[str]) -> None:
         """Follow a consolidation flag written on the vector row."""
+        with self._lock:
+            self._set_consolidated(chunk_ids)
+
+    def _set_consolidated(self, chunk_ids: list[str]) -> None:
         for chunk_id in chunk_ids:
             slot = self._index.get(chunk_id)
             if slot is None:
@@ -145,6 +153,10 @@ class VectorFace:
 
     def load(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
         """Replace the whole face with `entries` (startup build / rebuild)."""
+        with self._lock:
+            self._load(entries)
+
+    def _load(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
         capacity = len(entries) + max(1, int(len(entries) * _BUILD_HEADROOM))
         vectors = numpy.zeros((capacity, self._dimensions), dtype=numpy.float32)
         slots: list[FaceRow | None] = [None] * capacity
@@ -165,6 +177,10 @@ class VectorFace:
 
     def add(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
         """Record rows the vector store just wrote (append or replace in place)."""
+        with self._lock:
+            self._add(entries)
+
+    def _add(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
         for row, vector in entries:
             slot = self._index.get(row.chunk_id)
             if slot is not None:
@@ -184,6 +200,10 @@ class VectorFace:
 
     def discard(self, chunk_ids: list[str]) -> None:
         """Drop rows the vector store no longer carries."""
+        with self._lock:
+            self._discard(chunk_ids)
+
+    def _discard(self, chunk_ids: list[str]) -> None:
         removed = 0
         for chunk_id in chunk_ids:
             slot = self._index.pop(chunk_id, None)
@@ -234,7 +254,11 @@ class VectorFace:
         admission scan produced.
         """
         query = numpy.asarray(query, dtype=numpy.float32)
-        index = self._index
+        with self._lock:
+            index = self._index
+            vectors = self._vectors
+            norms = self._norms
+            face_slots = self._slots
         slots = numpy.fromiter(
             (index[chunk_id] for chunk_id in chunk_ids if chunk_id in index),
             dtype=numpy.int64,
@@ -243,11 +267,10 @@ class VectorFace:
         if slots.size == 0:
             return []
         query_norm = float(numpy.linalg.norm(query)) or 1.0
-        denominator = self._norms[slots] * query_norm
+        denominator = norms[slots] * query_norm
         denominator[denominator == 0.0] = 1.0
-        similarities = (self._vectors[slots] @ query / denominator).astype(numpy.float64)
+        similarities = (vectors[slots] @ query / denominator).astype(numpy.float64)
         order = numpy.argsort(-similarities, kind="stable")
-        face_slots = self._slots
         hits: list[tuple[FaceRow, float]] = []
         for position in order.tolist():
             row = face_slots[int(slots[position])]

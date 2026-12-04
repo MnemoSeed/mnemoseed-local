@@ -14,9 +14,27 @@ import pytest
 
 from mnemoseed_local.config import load_config
 from mnemoseed_local.daemon.memory import MemoryService
+from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.factory import build_stores
+from mnemoseed_local.storage.ports import ChunkFilter
 
 _PROFILE = "alice"
+
+
+def _stamp(chunk_id: str) -> ChunkStamp:
+    return ChunkStamp(
+        chunk_id=chunk_id,
+        profile_id=_PROFILE,
+        text=f"body of {chunk_id}",
+        cognitive_tier=CognitiveTier.TIER_1,
+        model_id="test",
+        cues=Cues(entities=["AtlasDb"]),
+        provenance=Provenance(
+            asserted_by="capture", session_id="s1", source="capture.session", confidence=1.0
+        ),
+        decay_weight=1.0,
+        ingested_at=1.0,
+    )
 
 
 def _config(tmp_path: Path, *, path: str) -> Path:
@@ -89,6 +107,10 @@ def test_both_paths_serve_the_same_recall(tmp_path: Path, monkeypatch: pytest.Mo
         for query in queries
     ]
 
+    # The split path refuses a store whose seed flag is unfinished; the boot
+    # seeding marks it, so this fixture does what a boot does.
+    assert stores.score_source is not None
+    stores.scores.seed(stores.score_source)
     stores.vector.inner.select_recall_path("split")  # type: ignore[attr-defined]
     split = [
         [entry["id"] for entry in service.recall(profile_id=_PROFILE, query=query)["memory"]["entries"]]
@@ -121,3 +143,68 @@ def test_the_status_surface_reports_the_read_path(tmp_path: Path, monkeypatch: p
         health = client.get("/healthz")
         assert health.status_code == 200, health.text
         assert health.json()["recall"] == {"path": "split"}
+
+
+def test_a_split_whose_face_cannot_build_reports_the_served_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status must never claim split while the direct scan is serving."""
+    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+
+    def never_builds(self: object) -> object:
+        raise RuntimeError("simulated face build failure")
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", never_builds)
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    config = load_config(_config(tmp_path, path="split"))
+    stores = build_stores(config)
+
+    assert config.recall.path == "split"
+    assert stores.recall_path == "legacy"
+    assert stores.vector.inner.recall_path == "legacy"  # type: ignore[attr-defined]
+
+
+def test_a_failed_face_build_is_retried_on_the_read_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A downgrade lasts until the next read, never for the process's lifetime."""
+    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+
+    clock = [1000.0]
+    failures = [1]
+
+    real_build = LanceDbEmbeddedStore._build_face
+
+    def flaky(self):  # type: ignore[no-untyped-def]
+        if failures[0] > 0:
+            failures[0] -= 1
+            raise RuntimeError("simulated transient build failure")
+        return real_build(self)
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", flaky)
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    config = load_config(_config(tmp_path, path="split"))
+    stores = build_stores(config)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    driver._clock = lambda: clock[0]  # type: ignore[method-assign]
+    driver.upsert_chunk(
+        __import__("mnemoseed_local.schema.stamp", fromlist=["ChunkStamp"]).ChunkStamp(
+            chunk_id="c00",
+            profile_id=_PROFILE,
+            text="a body",
+            cognitive_tier=1,
+            model_id="m",
+            profile_id_alias=None,
+        )
+        if False
+        else _stamp("c00"),
+        [1.0] + [0.0] * 7,
+        None,
+    )
+    assert stores.recall_path == "legacy"
+
+    clock[0] += 5.0
+    hits = driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
+
+    assert [hit.chunk.chunk_id for hit in hits] == ["c00"]
+    assert stores.recall_path == "split"

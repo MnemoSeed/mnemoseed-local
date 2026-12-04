@@ -24,6 +24,7 @@ from pathlib import Path
 import auth_support
 import pytest
 from fastapi.testclient import TestClient
+from score_support import seed_score
 
 from mnemoseed_local.schema.graph import GraphNode, NodeType
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
@@ -228,6 +229,7 @@ def test_recall_pending_items_carry_pin_source_for_injection(recall_config_path:
         )
         embedded = store.embed.embed(stamp.text)
         store.vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+        seed_score(store.scores, stamp)
         client.post("/session/end", json={"session_id": "sess-a", "profile_id": PROFILE})
         _ingest(client, "sess-b", 2.0, "LanceDb 现在处于什么阶段")
         items = _pull(client, "sess-b")["items"]
@@ -403,6 +405,7 @@ def test_recall_pending_same_stamp_tie_breaks_by_turn_start(recall_config_path: 
             )
             embedded = stores.embed.embed(text)
             stores.vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+            seed_score(stores.scores, stamp)
         _ingest(client, "sess-b", 2.0, "LanceDb 相关")
         items = _pull(client, "sess-b")["items"]
         assert [item["id"] for item in items] == ["tie-newer", "tie-older"], items
@@ -740,6 +743,7 @@ def _store_pending_pair(client, *, expired_chunk_id: str, fresh_chunk_id: str) -
         )
         embedded = stores.embed.embed(text)
         stores.vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+        seed_score(stores.scores, stamp)
 
 
 def test_recall_pending_expired_window_ranks_after_fresh_candidates(

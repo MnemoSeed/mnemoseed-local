@@ -1231,7 +1231,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         gate_ok=stores.report.ok,
         degradations=[_issue_payload(i) for i in stores.report.degradations],
         hard_missing=[_issue_payload(i) for i in stores.report.hard_missing],
-        recall_path=config.recall.path,
+        recall_path=stores.recall_path,
     )
     write_endpoint(
         EndpointRecord(
@@ -1375,6 +1375,7 @@ def create_app(
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         snap: HealthSnapshot = app.state.health
+        stores: Stores = app.state.stores
         elapsed_ms = (time.perf_counter() - snap.started_at) * 1000.0
         readiness = getattr(app.state, "dream_readiness", None)
         return {
@@ -1390,7 +1391,9 @@ def create_app(
                 "hard_missing": snap.hard_missing,
             },
             "dream_route": readiness.status() if readiness is not None else None,
-            "recall": {"path": snap.recall_path},
+            # Served, not configured: a split selection whose face could not be
+            # built serves the direct scan, and the surface says so.
+            "recall": {"path": stores.recall_path},
             "capabilities": _capabilities_payload(snap, readiness),
             "process_commit_mb": process_commit_mb(),
         }

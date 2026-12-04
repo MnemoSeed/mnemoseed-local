@@ -11,16 +11,19 @@ is a stale face silently dropping newly captured rows.
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
+import numpy
 import pytest
 from score_support import seed_scores
 
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import ChunkFilter
-from mnemoseed_local.storage.score_store import ScoreStore
+from mnemoseed_local.storage.score_store import ScoreSeedIncompleteError, ScoreStore
+from mnemoseed_local.storage.vector_face import FaceRow
 
 _DIM = 16
 _PROFILE = "alice"
@@ -63,6 +66,36 @@ def _stack(tmp_path: Path, clock: _Clock | None = None) -> tuple[LanceDbEmbedded
     return store, scores
 
 
+def _focal_score(store: LanceDbEmbeddedStore, chunk_id: str) -> float:
+    """The face's own similarity for one id against the query axis."""
+    assert store.face is not None
+    for row, similarity in store.face.rank([chunk_id], [1.0] + [0.0] * (_DIM - 1)):
+        if row.chunk_id == chunk_id:
+            return similarity
+    raise AssertionError(f"{chunk_id} is not in the face")
+
+
+def _face_row(chunk_id: str) -> FaceRow:
+    return FaceRow(
+        chunk_id=chunk_id,
+        explicit_pin=False,
+        source="capture.session",
+        confidence=1.0,
+        ingested_at=1.0,
+        consolidated=False,
+    )
+
+
+def _engage_split(store: LanceDbEmbeddedStore, scores: ScoreStore) -> None:
+    """Engage the split path on a store whose scores are finished.
+
+    The split path refuses a store whose score seed is unfinished, so a fixture
+    that seeds rows one by one must also mark the copy complete.
+    """
+    scores.seed(store)
+    store.select_recall_path("split")
+
+
 def _write(store: LanceDbEmbeddedStore, scores: ScoreStore, chunk_id: str, cosine: float) -> None:
     stamp = _stamp(chunk_id)
     store.upsert_chunk(stamp, _vector(cosine), None)
@@ -82,7 +115,7 @@ def test_the_face_is_built_from_the_store_at_startup(tmp_path: Path) -> None:
     for index in range(12):
         _write(store, scores, f"c{index:02d}", 0.9 - index * 0.01)
 
-    store.select_recall_path("split")
+    _engage_split(store, scores)
 
     assert store.face is not None
     assert len(store.face) == 12
@@ -106,7 +139,7 @@ def test_the_legacy_path_carries_no_face(tmp_path: Path) -> None:
 def test_a_new_row_lands_in_the_face_without_a_rebuild(tmp_path: Path) -> None:
     store, scores = _stack(tmp_path)
     _write(store, scores, "c00", 0.2)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
 
     _write(store, scores, "fresh", 0.99)
 
@@ -118,7 +151,7 @@ def test_a_new_row_lands_in_the_face_without_a_rebuild(tmp_path: Path) -> None:
 def test_a_bulk_write_lands_in_the_face_without_a_rebuild(tmp_path: Path) -> None:
     store, scores = _stack(tmp_path)
     _write(store, scores, "c00", 0.2)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
 
     batch = [_stamp("b1"), _stamp("b2")]
     store.upsert_chunks([(stamp, _vector(0.9), None) for stamp in batch])
@@ -133,7 +166,7 @@ def test_a_deleted_row_leaves_the_face_without_a_rebuild(tmp_path: Path) -> None
     store, scores = _stack(tmp_path)
     _write(store, scores, "gone", 0.99)
     _write(store, scores, "kept", 0.5)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
 
     store.delete_chunk("gone")
 
@@ -148,7 +181,7 @@ def test_a_purged_range_leaves_the_face_without_a_rebuild(tmp_path: Path) -> Non
     store.upsert_chunk(stamp, _vector(0.99), None)
     seed_scores(scores, [stamp])
     _write(store, scores, "kept", 0.5)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
 
     removed = store.purge_range("s1", 1, 9)
 
@@ -160,7 +193,7 @@ def test_a_purged_range_leaves_the_face_without_a_rebuild(tmp_path: Path) -> Non
 def test_a_consolidation_flag_reaches_the_face(tmp_path: Path) -> None:
     store, scores = _stack(tmp_path)
     _write(store, scores, "c00", 0.9)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
 
     store.mark_consolidated(["c00"])
 
@@ -182,7 +215,7 @@ def test_an_out_of_band_write_rebuilds_the_face_on_the_next_read(tmp_path: Path)
     clock = _Clock()
     store, scores = _stack(tmp_path, clock)
     _write(store, scores, "c00", 0.2)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
     assert _search(store) == ["c00"]
 
     other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
@@ -205,7 +238,7 @@ def test_the_count_check_is_throttled_to_once_a_second(tmp_path: Path) -> None:
     clock = _Clock()
     store, scores = _stack(tmp_path, clock)
     _write(store, scores, "c00", 0.2)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
     assert _search(store) == ["c00"]  # the count check runs here, opening the window
 
     other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
@@ -226,19 +259,15 @@ def test_the_count_check_is_throttled_to_once_a_second(tmp_path: Path) -> None:
 # ------------------------------------------------------------- fail-open
 
 
-def test_a_store_without_a_score_link_serves_the_direct_scan(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_store_without_a_score_link_refuses_the_split_path(tmp_path: Path) -> None:
     """Ranking without the current weights would rank on the frozen column."""
     store = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
     store.upsert_chunk(_stamp("c00"), [1.0] + [0.0] * (_DIM - 1), None)
-    store.select_recall_path("split")
 
-    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.drivers.lancedb_embedded"):
-        hits = _search(store)
+    with pytest.raises(ScoreSeedIncompleteError, match="score store"):
+        store.select_recall_path("split")
 
-    assert hits == ["c00"]
-    assert any("score store" in record.message for record in caplog.records)
+    assert store.recall_path == "legacy"
 
 
 def test_a_failed_build_serves_the_direct_scan_with_a_warning(
@@ -252,7 +281,7 @@ def test_a_failed_build_serves_the_direct_scan_with_a_warning(
 
     store._build_face = explode  # type: ignore[method-assign]
     with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.drivers.lancedb_embedded"):
-        store.select_recall_path("split")
+        _engage_split(store, scores)
         hits = _search(store)
 
     assert store.face is None
@@ -266,7 +295,7 @@ def test_a_failed_rebuild_after_a_mismatch_still_serves_rows(
     clock = _Clock()
     store, scores = _stack(tmp_path, clock)
     _write(store, scores, "c00", 0.9)
-    store.select_recall_path("split")
+    _engage_split(store, scores)
 
     other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
     other.upsert_chunk(_stamp("late"), [0.5] * _DIM, None)
@@ -281,3 +310,107 @@ def test_a_failed_rebuild_after_a_mismatch_still_serves_rows(
 
     assert hits, "a rebuild failure must never make recall return an empty set"
     assert any("rebuilt" in record.message or "direct scan" in record.message for record in caplog.records)
+
+
+def test_an_in_place_rewrite_rebuilds_the_face(tmp_path: Path) -> None:
+    """The count tripwire alone cannot see a re-upsert: the version must too.
+
+    A writer that replaces an existing row's vector leaves the row count equal,
+    so a face that only compared counts would serve the old vector forever.
+    """
+    clock = _Clock()
+    store, scores = _stack(tmp_path, clock)
+    _write(store, scores, "c00", 0.2)
+    _engage_split(store, scores)
+    assert _search(store) == ["c00"]
+    assert _focal_score(store, "c00") < 0.5
+
+    other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    other.upsert_chunk(_stamp("c00"), [1.0] + [0.0] * (_DIM - 1), None)
+
+    clock.now += 5.0
+    _search(store)
+
+    assert _focal_score(store, "c00") > 0.99
+    assert store.face_rebuilds == 2
+
+
+def test_the_face_reports_its_rows_in_a_stable_order(tmp_path: Path) -> None:
+    """The build pages by id order, so a page boundary cannot swap rows."""
+    store, scores = _stack(tmp_path)
+    for index in range(30):
+        _write(store, scores, f"c{index:02d}", 0.5)
+    _engage_split(store, scores)
+
+    ids = [
+        row.chunk_id
+        for row, _ in store.face.rank(  # type: ignore[union-attr]
+            [f"c{index:02d}" for index in reversed(range(30))], [1.0] + [0.0] * (_DIM - 1)
+        )
+    ]
+    assert ids == [f"c{index:02d}" for index in reversed(range(30))]
+
+
+def test_the_face_serves_under_concurrent_writes(tmp_path: Path) -> None:
+    """A read snapshots the containers a mutation replaces; nothing tears."""
+    store, scores = _stack(tmp_path)
+    for index in range(20):
+        _write(store, scores, f"c{index:02d}", 0.5)
+    _engage_split(store, scores)
+    query = [1.0] + [0.0] * (_DIM - 1)
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        try:
+            for _ in range(50):
+                store.face.rank([f"c{index:02d}" for index in range(20)], query)  # type: ignore[union-attr]
+        except BaseException as exc:  # noqa: BLE001 - recorded, then asserted
+            errors.append(exc)
+
+    def writer() -> None:
+        try:
+            for index in range(20, 60):
+                store.face.add(  # type: ignore[union-attr]
+                    [(_face_row(f"c{index:02d}"), numpy.asarray([0.5] * _DIM, dtype=numpy.float32))]
+                )
+                store.face.discard([f"c{index:02d}"])  # type: ignore[union-attr]
+        except BaseException as exc:  # noqa: BLE001 - recorded, then asserted
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader) for _ in range(3)]
+    writers = [threading.Thread(target=writer) for _ in range(2)]
+    for thread in [*readers, *writers]:
+        thread.start()
+    for thread in [*readers, *writers]:
+        thread.join()
+
+    assert errors == []
+
+
+def test_a_read_snapshots_the_containers_under_the_lock(tmp_path: Path) -> None:
+    """The pairing that matters: a read must not walk containers mid-swap.
+
+    ``add``/``_grow``/``_compact`` replace the index, matrix, norms and slot
+    list; a read that grabbed them one by one could pair an old matrix with a
+    new index. The snapshot is taken under the face lock, and this pins that.
+    """
+    store, scores = _stack(tmp_path)
+    _write(store, scores, "c00", 0.9)
+    _engage_split(store, scores)
+    assert store.face is not None
+    entered: list[int] = []
+    real_lock = store.face._lock  # noqa: SLF001
+
+    class _SpyLock:
+        def __enter__(self) -> None:
+            entered.append(1)
+            real_lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            real_lock.__exit__(None, None, None)
+
+    store.face._lock = _SpyLock()  # type: ignore[assignment]  # noqa: SLF001
+
+    store.face.rank(["c00"], [1.0] + [0.0] * (_DIM - 1))
+
+    assert entered, "rank did not snapshot the face containers under its lock"

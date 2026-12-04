@@ -20,7 +20,7 @@ from score_support import seed_scores
 
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-from mnemoseed_local.storage.ports import ChunkFilter, SparseVector
+from mnemoseed_local.storage.ports import ChunkFilter, SparseVector, StaticAdmission
 from mnemoseed_local.storage.score_store import ScoreStore, ScoreUpdate
 
 _DIM = 16
@@ -74,6 +74,9 @@ class _Stack:
 
     def select(self, path: str) -> None:
         self.store.attach_scores(self.scores)
+        if path == "split":
+            # The split path refuses a store whose score seed is unfinished.
+            self.scores.seed(self.store)
         self.store.select_recall_path(path)
 
     def search(
@@ -230,12 +233,17 @@ class _RecordingScores:
     def delete_scores(self, chunk_ids: Any) -> None:
         self.inner.delete_scores(list(chunk_ids))
 
+    @property
+    def seed_state(self) -> str | None:
+        return self.inner.seed_state
+
 
 def test_the_score_join_is_one_batched_read_not_one_per_row(stack: _Stack) -> None:
     for index in range(40):
         stack.write(f"c{index:02d}", 0.9 - index * 0.01)
     recorder = _RecordingScores(stack.scores)
     stack.store.attach_scores(recorder)
+    stack.scores.seed(stack.store)
     stack.store.select_recall_path("split")
 
     stack.search(top_k=5)
@@ -263,3 +271,49 @@ def test_the_score_join_reads_the_current_weight_not_the_vector_column(stack: _S
     hits = stack.search(min_decay=0.4, top_k=5)
 
     assert _ids(hits) == ["stale"]
+
+
+def test_the_candidate_window_is_wider_than_the_served_top_k(stack: _Stack) -> None:
+    """A row that dense-ranks outside top_k can still be served through fusion.
+
+    ``candidate_k = max(top_k*4, top_k+50)`` is what allows the sparse leg to
+    lift a row the dense order alone would have cut. Collapsing the window to
+    ``top_k`` in either path drops it, so this pins the constant on both.
+    """
+    query_sparse = SparseVector(indices=(7,), values=(1.0,))
+    for index in range(60):
+        stamp = _stamp(f"dense{index:02d}")
+        stack.store.upsert_chunk(stamp, _vector(0.9 - index * 0.01), SparseVector((9,), (1.0,)))
+        seed_scores(stack.scores, [stamp])
+    # Dense rank 41 of 61: inside the 55-row candidate window, outside top_k,
+    # and its perfect sparse match makes it the best fused row.
+    stamp = _stamp("lifted")
+    stack.store.upsert_chunk(stamp, _vector(0.5), query_sparse)
+    seed_scores(stack.scores, [stamp])
+
+    stack.select("legacy")
+    legacy = stack.search(top_k=5, sparse=query_sparse)
+    stack.select("split")
+    split = stack.search(top_k=5, sparse=query_sparse)
+
+    assert "lifted" in _ids(split)
+    assert _ids(split) == _ids(legacy)
+
+
+def test_the_admission_scan_pages_in_a_deterministic_order(stack: _Stack, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A page boundary has no "next page" without an order.
+
+    Rows are inserted newest-id-last-ish (descending), and the page size is
+    forced small, so an unordered scan pages by insertion order: the ids come
+    back unsorted and a boundary could then skip or repeat a row.
+    """
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+
+    for index in reversed(range(30)):
+        stack.write(f"c{index:02d}", 0.5)
+    monkeypatch.setattr(driver_module, "_SCAN_PAGE", 7)
+
+    ids = stack.store._admitted_ids(StaticAdmission(profile_id=_PROFILE))  # noqa: SLF001
+
+    assert len(ids) == 30
+    assert ids == sorted(ids)
