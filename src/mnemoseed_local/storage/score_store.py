@@ -46,6 +46,7 @@ from mnemoseed_local.storage.ports import WeightUpdate
 
 __all__ = [
     "DEFAULT_SEED_PAGE_SIZE",
+    "SCORE_FIELDS",
     "SCORE_SCHEMA_VERSION",
     "SCORE_SEED_COMPLETE",
     "ChunkScore",
@@ -119,14 +120,17 @@ VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(chunk_id) DO NOTHING
 """
 
-_SCORE_COLUMNS = (
-    "chunk_id",
+#: The five mutable score columns a chunk row used to carry. Their current state
+#: lives here; the vector table is rebuilt without them.
+SCORE_FIELDS: tuple[str, ...] = (
     "decay_weight",
     "last_reinforced",
     "hit_count",
     "last_hit_at",
     "reinforce_count",
 )
+
+_SCORE_COLUMNS = ("chunk_id", *SCORE_FIELDS)
 
 _SEED_RUNNING = "running"
 _SEED_COMPLETE = "complete"
@@ -406,6 +410,15 @@ class ScoreStore:
     def count(self) -> int:
         row = self._conn().execute("SELECT COUNT(*) AS total FROM chunk_score").fetchone()
         return int(row["total"]) if row is not None else 0
+
+    def chunk_ids(self) -> set[str]:
+        """Every id the store carries a row for.
+
+        The migration reads this before seeding: a row that already exists was
+        advanced by a reinforcement or a sweep, so the copy must never write
+        over it, and the report has to name how many it carried forward.
+        """
+        return {str(row["chunk_id"]) for row in self._conn().execute("SELECT chunk_id FROM chunk_score")}
 
     # ---------------------------------------------------------------- meta
 

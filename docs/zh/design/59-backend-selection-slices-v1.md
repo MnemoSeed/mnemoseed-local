@@ -101,7 +101,7 @@
 - **W2.5** `tests/contract/conftest.py` 加 autouse 断言：本 session 的 `stack.backend` 等于请求的 `MNEMOSEED_TEST_BACKEND`。
 - **W2.6** `tests/test_backend_matrix.py`：B-2 的矩阵入口（`-k` 分档，避免每条 bar 起两个栈）。
 - 验收：`MNEMOSEED_TEST_BACKEND=embedded` 与 `=reference` 两条命令各自全绿；**B-7b** 的用例名断言通过。
-- **禁止**：不改任何断言的**行为语义**（只改取数路径，**除** W2.3 明列的搬迁）；不改 `test_schema_freeze.py` 的 A.1 23 列清单。
+- **禁止**：不改任何断言的**行为语义**（只改取数路径，**除** W2.3 明列的搬迁）；不改 `test_schema_freeze.py` 的 A.1 23 列清单。**（A.1 清单已由 #481 S3 改为 18 列 + 否定断言，见 `481-storage-kernel-v5-delta.md:24` 与 `481-storage-kernel-v8-delta.md`；本行保留为当时的约束记录。）**
 
 ### B3 · in-repo 参考驱动（**强制，I-7**）
 

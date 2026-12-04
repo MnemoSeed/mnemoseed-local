@@ -173,7 +173,7 @@ def test_list_chunks_rules_not_null_on_pre_b27_table(tmp_path: Path) -> None:
     uri = tmp_path / "old.lance"
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe.lance", dimensions=DIMENSION)
-    old_schema = probe._schema().remove(probe._schema().get_field_index("rules_json"))
+    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("rules_json"))
     db.create_table("chunks", schema=old_schema)
     # reopen via the driver -> should migrate
     store = LanceDbEmbeddedStore(uri=uri, dimensions=DIMENSION)
@@ -194,7 +194,7 @@ def test_origin_agent_column_migrates_and_legacy_rows_stay_null(tmp_path: Path) 
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe.lance", dimensions=DIMENSION)
     embedder = SyntheticEmbedder(dimension=DIMENSION)
-    old_schema = probe._schema().remove(probe._schema().get_field_index("origin_agent"))
+    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("origin_agent"))
     db.create_table("chunks", schema=old_schema)
     legacy = make_stamp("legacy-1", "pre-attribution turn")
     emb = embedder.embed(legacy.text)
