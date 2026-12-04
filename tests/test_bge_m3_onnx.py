@@ -1,16 +1,19 @@
 """BgeM3OnnxEmbedder smoke test (prd-08 FR-8.3 / FR-8.7).
 
-Real local inference is exercised only when the model is already present in the
-model cache; otherwise the test skips. It never triggers a download — CI and
-model-less machines must stay offline and fast. The model download itself was
-proven working under the local environment (see the M0 delivery report).
+Real local inference is exercised only when a model cache is present; otherwise
+the test skips. It never triggers a download — CI and model-less machines must
+stay offline and fast. The cache a test reads is its own temp directory (or one
+named by ``MNEMOSEED_TEST_BGE_M3_DIR``), never the installed runtime's: a test
+must not depend on, or write into, the home the process happens to resolve.
 """
 
 import math
+import os
 import re
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
@@ -22,6 +25,11 @@ from mnemoseed_local.storage.registry import EMBED_DRIVERS, register
 
 _MODEL_DIMENSION = 1024
 
+#: Opt-in model cache for the real-inference tests. Unset means the tests own
+#: their (absent) cache directory, so no run reads or writes the one the
+#: installed runtime bootstrapped.
+_MODEL_CACHE_ENV = "MNEMOSEED_TEST_BGE_M3_DIR"
+
 
 @pytest.fixture(autouse=True)
 def _ensure_registered():
@@ -30,8 +38,10 @@ def _ensure_registered():
     yield
 
 
-def _make_embedder() -> BgeM3OnnxEmbedder:
-    return BgeM3OnnxEmbedder()
+def _make_embedder(tmp_path: Path) -> BgeM3OnnxEmbedder:
+    """An embedder whose cache is the test's own, or an explicitly named one."""
+    override = os.environ.get(_MODEL_CACHE_ENV)
+    return BgeM3OnnxEmbedder(model_dir=override or (tmp_path / "models"))
 
 
 def test_registered_in_shared_registry():
@@ -55,8 +65,8 @@ def _cosine(left, right):
     return dot / (math.sqrt(sum(a * a for a in left)) * math.sqrt(sum(b * b for b in right)))
 
 
-def test_real_embedding_smoke():
-    embedder = _make_embedder()
+def test_real_embedding_smoke(tmp_path: Path):
+    embedder = _make_embedder(tmp_path)
     if not embedder.model_path.exists():
         pytest.skip("bge-m3 model absent locally (skipping real-inference smoke test)")
     related_a = "The horse galloped across the meadow at dawn."
@@ -87,8 +97,8 @@ def test_real_embedding_smoke():
     assert shared_sparse, "related sentences share sparse indices"
 
 
-def test_embed_batch_matches_single_embeds():
-    embedder = _make_embedder()
+def test_embed_batch_matches_single_embeds(tmp_path: Path):
+    embedder = _make_embedder(tmp_path)
     if not embedder.model_path.exists():
         pytest.skip("bge-m3 model absent locally (skipping batch consistency test)")
     texts = ["first sentence for batch", "second sentence for batch"]
@@ -138,11 +148,11 @@ _FILLER = (
 ) * 30
 
 
-def test_long_input_truncates_at_the_default_cap_and_needle_ranks_first():
+def test_long_input_truncates_at_the_default_cap_and_needle_ranks_first(tmp_path: Path):
     """A >cap-token text still embeds at the default cap (head kept, tail not
     embedded) and the needle fact still ranks #1 for its own query against
     short distractors and a rival long pin."""
-    embedder = _make_embedder()
+    embedder = _make_embedder(tmp_path)
     if not embedder.model_path.exists():
         pytest.skip("bge-m3 model absent locally (skipping real-inference truncation test)")
     embedder._load()

@@ -551,12 +551,24 @@ class LanceDbEmbeddedStore:
         return ids
 
     def list_chunks(self, filter: ChunkFilter, page: Page) -> PageResult[ChunkStamp]:
+        """One page of the filtered set, newest first.
+
+        ``ingested_at`` descending, then ``chunk_id`` ascending: a page boundary
+        must fall in one fixed place, so rows sharing a timestamp cannot page in
+        an engine-defined order where the same read returns a different page
+        for the same offset.
+        """
         where = self._filter_sql(filter)
         total = self._table.count_rows(filter=where)
         rows = (
             self._table.search()
             .where(where)
-            .order_by([ColumnOrdering(column_name="ingested_at", ascending=False)])
+            .order_by(
+                [
+                    ColumnOrdering(column_name="ingested_at", ascending=False),
+                    ColumnOrdering(column_name="chunk_id", ascending=True),
+                ]
+            )
             .limit(page.limit)
             .offset(page.offset)
             .to_list()

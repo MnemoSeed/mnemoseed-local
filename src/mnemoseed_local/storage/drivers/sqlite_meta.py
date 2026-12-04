@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from mnemoseed_local.config import CONFIG_DIR
+import mnemoseed_local.config as config_module
 from mnemoseed_local.storage.drivers._migrations import apply_migrations
 from mnemoseed_local.storage.drivers._threadlocal import ThreadLocalConnections
 from mnemoseed_local.storage.drivers._time import epoch_from_iso, iso8601_utc
@@ -102,7 +102,10 @@ class SqliteMetaDriver:
 
     def __init__(self, path: str | os.PathLike[str] | None = None, **kwargs: Any) -> None:
         self.params: dict[str, Any] = kwargs
-        self._path = Path(os.path.expanduser(str(path))) if path is not None else CONFIG_DIR / "meta.db"
+        # Read live, never a copy bound at import: the config home is process
+        # state a caller may pin (tests, an isolated runtime).
+        default_path = config_module.CONFIG_DIR / "meta.db"
+        self._path = Path(os.path.expanduser(str(path))) if path is not None else default_path
         extra = kwargs.get("path")
         if extra is not None and path is None:
             self._path = Path(os.path.expanduser(str(extra)))
