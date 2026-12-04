@@ -171,6 +171,19 @@ def test_documented_manual_dream_command_matches_cli_parser() -> None:
     assert error.value.code == 2
 
 
+def test_documented_migration_commands_match_the_cli_parser() -> None:
+    from mnemoseed_local.cli import build_parser
+
+    parser = build_parser()
+    for argv in (["migrate"], ["migrate", "--dry-run"], ["migrate", "--replace-snapshot"]):
+        assert parser.parse_args(argv).command == "migrate"
+
+    assert "mnemoseed-local migrate --dry-run" in README
+    assert "mnemoseed-local migrate`" in README
+    assert "--replace-snapshot" in README
+    assert "migration-snapshot" in README
+
+
 def test_zh_mvp_does_not_claim_manual_only_dream() -> None:
     assert "dream --once（手动）" not in ZH_MVP
 

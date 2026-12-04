@@ -633,9 +633,39 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
     Its own verb on purpose: the daemon's stop poll has a 15 s budget and a
     multi-gigabyte table rewrite does not fit in it. Nothing waits on this.
+
+    The gate is the service's own off state, not a liveness probe: `off` writes
+    the disabled marker and `up`/`on` refuse to start while it is set, so a
+    daemon cannot come up underneath a rewrite. The coordination lock is held
+    for the whole run so an `on` cannot start one either.
     """
+    from mnemoseed_local.daemon_state import (
+        CoordinationTimeout,
+        acquire_daemon_coordination,
+        is_disabled,
+    )
+
+    try:
+        lock = acquire_daemon_coordination()
+    except CoordinationTimeout as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        if not is_disabled():
+            print(
+                "error: the memory service is on; run 'mnemoseed-local off' first"
+                " (the migration rebuilds the dataset and needs the daemon stopped)",
+                file=sys.stderr,
+            )
+            return 1
+        return _migrate_offline(args)
+    finally:
+        lock.release()
+
+
+def _migrate_offline(args: argparse.Namespace) -> int:
+    """The migration itself, with the service off and the transition locked."""
     from mnemoseed_local.config import DEFAULT_INSTANCE
-    from mnemoseed_local.rest_client import resolve_client
     from mnemoseed_local.storage.factory import score_db_path
     from mnemoseed_local.storage.migrate import (
         SNAPSHOT_DIR_NAME,
@@ -647,19 +677,6 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     from mnemoseed_local.storage.ports import StorageError
     from mnemoseed_local.storage.registry import DRIVER_REGISTRIES
 
-    try:
-        client = resolve_client(args)
-    except Exception:
-        # A client that cannot even be resolved cannot answer a probe: that is
-        # the daemon-not-running case, which is the precondition for this verb.
-        client = None
-    if client is not None and _daemon_reachable(_probe_client(client)):
-        print(
-            "error: the daemon is running; run 'mnemoseed-local off' first"
-            " (the migration rewrites the dataset and needs it offline)",
-            file=sys.stderr,
-        )
-        return 1
     try:
         config = load_config()
     except ConfigError as exc:
@@ -694,7 +711,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     if args.dry_run:
         return 0
     try:
-        report = run_migration(targets)
+        report = run_migration(targets, replace_snapshot=args.replace_snapshot)
     except MigrationError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -706,14 +723,23 @@ def _print_migration_plan(plan: MigrationPlan, *, dry_run: bool) -> None:
     print(
         "migration plan (dry run; nothing was written)"
         if dry_run
-        else "migration plan (the daemon is off; the snapshot is taken before any change)"
+        else "migration plan (the service is off; the snapshot is taken before any change)"
     )
     score_rows = "unknown" if plan.score_rows is None else f"{plan.score_rows:,}"
+    snapshot_state = (
+        "absent: this run takes one"
+        if not plan.snapshot_present
+        else (
+            f"present, {plan.snapshot_rows:,} rows: replaced only with --replace-snapshot"
+            if plan.snapshot_rows is not None
+            else "present, row count unreadable: replaced only with --replace-snapshot"
+        )
+    )
     _print_migration_fields(
         (
             ("dataset:", f"{plan.vector_uri}  ({plan.rows:,} rows)"),
             ("score store:", f"{plan.score_db}  ({score_rows} rows, seed {plan.seed_state or 'none'})"),
-            ("snapshot:", str(plan.snapshot_dir)),
+            ("snapshot:", f"{plan.snapshot_dir}  ({snapshot_state})"),
             ("drop columns:", ", ".join(plan.drop_columns)),
             ("reclaim:", f"{plan.reclaim_bytes:,} B ({plan.rows:,} rows x 36 B)"),
             (
@@ -726,6 +752,8 @@ def _print_migration_plan(plan: MigrationPlan, *, dry_run: bool) -> None:
 
 
 def _print_migration_report(report: MigrationReport) -> None:
+    from mnemoseed_local.storage.migrate import restore_instruction
+
     print(f"migrated: {report.vector_uri}")
     _print_migration_fields(
         (
@@ -736,7 +764,8 @@ def _print_migration_report(report: MigrationReport) -> None:
             ("dropped:", ", ".join(report.drop_columns)),
             ("reclaimed:", f"{report.reclaim_bytes:,} B"),
             ("dataset id:", report.dataset_id),
-            ("snapshot:", f"{report.snapshot_dir} (the only way back)"),
+            ("snapshot:", str(report.snapshot_dir)),
+            ("roll back:", restore_instruction(report.vector_uri, report.snapshot_dir)),
         )
     )
 
@@ -2706,7 +2735,12 @@ def build_parser() -> argparse.ArgumentParser:
         " except for the snapshot)",
     )
     p_migrate.add_argument("--dry-run", action="store_true", help="report the work without writing")
-    p_migrate.add_argument("--baseurl", default=None)
+    p_migrate.add_argument(
+        "--replace-snapshot",
+        action="store_true",
+        help="replace an existing pre-migration snapshot (it is the only way back, so this is"
+        " never implicit)",
+    )
 
     p_recall = sub.add_parser("recall", help='recall memories: mnemoseed-local recall "<query>"')
     p_recall.add_argument("query")

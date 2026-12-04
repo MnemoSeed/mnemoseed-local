@@ -12,26 +12,28 @@ multi-gigabyte table rewrite.
 
 Order, and why:
 
-1. **snapshot** — copy the dataset directory and the score store beside it. A
-   failure anywhere below restores these bytes; nothing else can roll a rebuilt
-   table back.
+1. **snapshot** — copy the dataset directory and the score store beside it, into
+   a staging directory, counted before it replaces anything. A snapshot is the
+   only rollback, so an existing one is refused unless the operator asks for a
+   replacement; a failure anywhere below restores these bytes.
 2. **seed** — copy the five columns into the score store, insert-only, one page
    per commit. A row that already has a score was advanced by a reinforcement or
    a sweep while the vector row stood frozen; overwriting it would silently roll
    that value back.
-3. **verify** — every vector row must resolve a score row, and every row this
-   run seeded must match its source f32 bit for bit. Rows that already had a
-   score are carried forward and counted, never compared: they are the newer
-   value by construction.
+3. **verify** — the projection must have read every row the dataset holds, every
+   one of those rows must resolve a score row, and every row this run seeded must
+   match its source f32 bit for bit. Rows that already had a score are carried
+   forward and counted, never compared: they are the newer value by construction.
 4. **rebuild** — one Lance transaction drops the five columns.
 5. **stamp** — the dataset gets a fresh storage identity: the same bytes in a
    new shape are not the same dataset.
-6. **verify_post** — the shape and the row count are what the plan promised.
+6. **verify_post** — the shape and the row count are what the snapshot copied.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import sqlite3
 import struct
@@ -62,6 +64,7 @@ __all__ = [
     "MigrationVector",
     "ScoreCoverageError",
     "plan_migration",
+    "restore_instruction",
     "run_migration",
 ]
 
@@ -131,6 +134,8 @@ class MigrationVector(Protocol):
 
     def read_score_page(self, offset: int, limit: int) -> Sequence[Mapping[str, Any]]: ...
 
+    def count_dataset(self, dataset_uri: str) -> int: ...
+
     def drop_score_columns(self) -> None: ...
 
 
@@ -160,6 +165,8 @@ class MigrationPlan:
     reclaim_bytes: int
     snapshot_bytes: int
     rewrite_bytes: int
+    snapshot_present: bool = False
+    snapshot_rows: int | None = None
 
     @property
     def peak_bytes(self) -> int:
@@ -200,6 +207,27 @@ def _tree_bytes(root: Path) -> int:
     return sum(file.stat().st_size for file in root.rglob("*") if file.is_file())
 
 
+def restore_instruction(vector_uri: Path, snapshot_dir: Path) -> str:
+    """The hand-restore step, spelled out: the snapshot back over the dataset.
+
+    A report that calls the snapshot "the only way back" has to say what taking
+    it back means, or the operator is left holding a directory.
+    """
+    copied = snapshot_dir / vector_uri.name
+    return f"to roll back, stop the daemon, delete {vector_uri} and copy {copied} back into its place"
+
+
+def _count_snapshot_rows(targets: MigrationTargets, snapshot_dir: Path) -> int | None:
+    """Rows in a snapshot's own copy of the dataset; ``None`` when unreadable."""
+    dataset = snapshot_dir / Path(targets.vector.uri).name
+    if not dataset.is_dir():
+        return None
+    try:
+        return int(targets.vector.count_dataset(str(dataset)))
+    except Exception:
+        return None
+
+
 def _score_state(score_db: Path) -> tuple[int | None, str | None]:
     """The score store's row count and seed flag, read without writing.
 
@@ -215,7 +243,7 @@ def _score_state(score_db: Path) -> tuple[int | None, str | None]:
         return None, None
     try:
         conn = sqlite3.connect(f"{score_db.absolute().as_uri()}?immutable=1", uri=True)
-    except sqlite3.Error, ValueError:
+    except sqlite3.Error:
         return None, None
     try:
         rows = int(conn.execute("SELECT COUNT(*) FROM chunk_score").fetchone()[0])
@@ -228,10 +256,29 @@ def _score_state(score_db: Path) -> tuple[int | None, str | None]:
 
 
 def plan_migration(targets: MigrationTargets) -> MigrationPlan:
-    """Report rows, target paths and estimated bytes; touch nothing."""
+    """Report rows, target paths and estimated bytes; touch nothing.
+
+    Refuses the states a rebuild must never touch: a dataset with no rows (there
+    is nothing to migrate), and a dataset whose row count no longer matches the
+    snapshot taken before it (the copy, not the shrunken dataset, is the truth).
+    """
     uri = Path(targets.vector.uri)
     present = tuple(targets.vector.score_columns_present)
     rows = int(targets.vector.row_count)
+    if rows == 0:
+        raise MigrationError(
+            f"{uri} holds no rows: there is nothing to migrate, and rebuilding an empty dataset"
+            " would replace the snapshot that holds its content"
+        )
+    snapshot_dir = Path(targets.snapshot_dir)
+    snapshot_present = snapshot_dir.is_dir()
+    snapshot_rows = _count_snapshot_rows(targets, snapshot_dir) if snapshot_present else None
+    if snapshot_present and snapshot_rows is not None and snapshot_rows != rows:
+        raise MigrationError(
+            f"{uri} holds {rows:,} rows but the pre-migration snapshot {snapshot_dir} holds"
+            f" {snapshot_rows:,}: the dataset no longer matches the copy taken before it."
+            f" {restore_instruction(uri, snapshot_dir).capitalize()}"
+        )
     score_rows, seed_state = _score_state(targets.score_db)
     dataset_bytes = _tree_bytes(uri) if uri.exists() else 0
     score_bytes = (_tree_bytes(targets.score_db) if targets.score_db.is_file() else 0) + sum(
@@ -245,7 +292,7 @@ def plan_migration(targets: MigrationTargets) -> MigrationPlan:
     return MigrationPlan(
         vector_uri=uri,
         score_db=Path(targets.score_db),
-        snapshot_dir=Path(targets.snapshot_dir),
+        snapshot_dir=snapshot_dir,
         rows=rows,
         score_rows=score_rows,
         seed_state=seed_state,
@@ -256,6 +303,8 @@ def plan_migration(targets: MigrationTargets) -> MigrationPlan:
         reclaim_bytes=rows * SCORE_COLUMN_BYTES,
         snapshot_bytes=dataset_bytes + score_bytes,
         rewrite_bytes=dataset_bytes,
+        snapshot_present=snapshot_present,
+        snapshot_rows=snapshot_rows,
     )
 
 
@@ -279,8 +328,14 @@ def _score_files(score_db: Path) -> tuple[Path, ...]:
     )
 
 
-def _take_snapshot(targets: MigrationTargets, plan: MigrationPlan) -> None:
-    """Copy the dataset and the score store to the snapshot directory."""
+def _take_snapshot(targets: MigrationTargets, plan: MigrationPlan) -> int:
+    """Copy the dataset and the score store aside, verified before it replaces.
+
+    The copy lands in a staging directory and is only swapped in once its row
+    count matches the plan: an existing snapshot is the only rollback there is,
+    so nothing may destroy it before the replacement has been counted. Returns
+    the copied row count, which is what the post-rebuild check compares against.
+    """
     uri = plan.vector_uri
     snapshot = plan.snapshot_dir
     if snapshot.parent != uri.parent:
@@ -288,15 +343,35 @@ def _take_snapshot(targets: MigrationTargets, plan: MigrationPlan) -> None:
             f"the snapshot directory {snapshot} must sit beside the dataset {uri}:"
             " a snapshot on another volume is not a copy of it"
         )
-    logger.warning("snapshotting %s and %s to %s", uri, plan.score_db, snapshot)
-    snapshot.mkdir(parents=True, exist_ok=True)
-    _copy_tree(uri, snapshot / uri.name)
+    staging = snapshot.with_name(snapshot.name + ".staging")
+    if staging.exists():
+        shutil.rmtree(staging)
+    logger.warning("snapshotting %s and %s to %s", uri, plan.score_db, staging)
+    staging.mkdir(parents=True)
+    _copy_tree(uri, staging / uri.name)
     for source in _score_files(plan.score_db):
-        target = snapshot / source.name
+        target = staging / source.name
         if target.exists():
             target.unlink()
         if source.is_file():
             shutil.copy2(source, target)
+    copied = _count_snapshot_rows(targets, staging)
+    if copied != plan.rows:
+        shutil.rmtree(staging)
+        raise MigrationError(
+            f"the snapshot copy at {staging} could not be verified as {plan.rows:,} rows"
+            f" ({'unreadable' if copied is None else f'{copied:,} rows'}): nothing was replaced"
+            " and the existing snapshot is untouched"
+        )
+    previous = snapshot.with_name(snapshot.name + ".previous")
+    if snapshot.exists():
+        if previous.exists():
+            shutil.rmtree(previous)
+        os.replace(snapshot, previous)
+    os.replace(staging, snapshot)
+    if previous.exists():
+        shutil.rmtree(previous)
+    return copied
 
 
 def _restore(targets: MigrationTargets, plan: MigrationPlan) -> bool:
@@ -348,15 +423,18 @@ def _audit_coverage(
 ) -> _Coverage:
     """Prove the score store covers the dataset, bit for bit where it may.
 
+    Two things are proven, and both matter: the projection read *every* row the
+    dataset holds (a short read would silently drop the rest's decay state), and
+    every one of those rows resolves a score row whose decay matches its source.
     A row the store already carried is the newer value — a reinforcement or a
     sweep advanced it while the vector columns stood frozen — so it is carried
-    forward and counted. A row this run seeded must match its source exactly:
-    ``decay_weight`` compares as f32 bits, the baseline and the counters as
-    plain values.
+    forward and counted; a row this run seeded must match exactly, ``decay_weight``
+    as f32 bits and the baseline and counters as plain values.
     """
     vector_ids: set[str] = set()
     seeded = 0
     carried = 0
+    missing: list[str] = []
     offset = 0
     while True:
         page = list(targets.vector.read_score_page(offset=offset, limit=page_size))
@@ -365,19 +443,15 @@ def _audit_coverage(
         ids = [str(row["chunk_id"]) for row in page]
         vector_ids.update(ids)
         stored = scores.get_many(ids)
-        missing = [chunk_id for chunk_id in ids if chunk_id not in stored]
-        if missing:
-            raise ScoreCoverageError(
-                f"{len(missing)} vector row(s) have no score row after seeding"
-                f" (for example {missing[0]!r}): dropping the score columns would destroy"
-                " their decay state"
-            )
         for row in page:
             chunk_id = str(row["chunk_id"])
+            score = stored.get(chunk_id)
+            if score is None:
+                missing.append(chunk_id)
+                continue
             if chunk_id in before:
                 carried += 1
                 continue
-            score = stored[chunk_id]
             source_decay = row.get("decay_weight")
             source_baseline = row.get("last_reinforced")
             if not isinstance(source_decay, (int, float)) or not isinstance(source_baseline, (int, float)):
@@ -399,18 +473,35 @@ def _audit_coverage(
         if len(page) < page_size:
             break
         offset += len(page)
+    rows = int(targets.vector.row_count)
+    if missing:
+        raise ScoreCoverageError(
+            f"{len(missing)} vector row(s) have no score row after seeding"
+            f" (for example {missing[0]!r}): dropping the score columns would destroy"
+            " their decay state"
+        )
+    if len(vector_ids) != rows:
+        raise ScoreCoverageError(
+            f"the source projection returned {len(vector_ids):,} of {rows:,} vector rows:"
+            " a short copy would drop every row it did not reach"
+        )
     orphans = len(scores.chunk_ids() - vector_ids)
     return _Coverage(seeded_now=seeded, carried_forward=carried, orphan_scores=orphans)
 
 
-def _verify_post(targets: MigrationTargets, plan: MigrationPlan) -> None:
-    """The rebuilt dataset has the promised shape, rows and identity."""
+def _verify_post(targets: MigrationTargets, plan: MigrationPlan, expected_rows: int) -> None:
+    """The rebuilt dataset has the promised shape, rows and identity.
+
+    `expected_rows` is what the snapshot copied, not what the live store says
+    now: comparing against the live count would accept a dataset that shrank
+    before the run as its own truth.
+    """
     present = tuple(targets.vector.score_columns_present)
     if present:
         raise MigrationError(f"the rebuild left {list(present)} on the vector table")
     rows = int(targets.vector.row_count)
-    if rows != plan.rows:
-        raise MigrationError(f"the rebuild changed the row count from {plan.rows} to {rows}")
+    if rows != expected_rows:
+        raise MigrationError(f"the rebuild changed the row count from {expected_rows:,} to {rows:,}")
     marker = read_marker(plan.vector_uri)
     if marker is None or marker.vector_schema_version != VECTOR_SCHEMA_SCORE_SPLIT:
         raise MigrationError(f"the rebuilt dataset at {plan.vector_uri} carries no score-split marker")
@@ -422,18 +513,34 @@ def run_migration(
     inject: Callable[[str], None] | None = None,
     page_size: int = DEFAULT_SEED_PAGE_SIZE,
     clock: Callable[[], float] | None = None,
+    replace_snapshot: bool = False,
 ) -> MigrationReport:
-    """Snapshot, seed, verify, rebuild, stamp; restore on any failure."""
+    """Snapshot, seed, verify, rebuild, stamp; restore on any failure.
+
+    An existing snapshot is refused unless `replace_snapshot` is set: it is the
+    only rollback there is, and a second run must not overwrite it by accident.
+    """
     plan = plan_migration(targets)
     if plan.already_migrated:
         raise MigrationError(
             f"{plan.vector_uri} is already migrated (vector schema"
             f" {plan.vector_schema_version}) and has nothing left to drop"
         )
+    if plan.snapshot_present and not replace_snapshot:
+        counted = (
+            "with an unreadable row count"
+            if plan.snapshot_rows is None
+            else f"holding {plan.snapshot_rows:,} rows"
+        )
+        raise MigrationError(
+            f"a pre-migration snapshot already exists at {plan.snapshot_dir} ({counted}):"
+            f" {restore_instruction(plan.vector_uri, plan.snapshot_dir)}; pass --replace-snapshot"
+            " to take a new one instead (the existing snapshot is then discarded)"
+        )
     stage = "snapshot"
     scores: ScoreStore | None = None
     try:
-        _take_snapshot(targets, plan)
+        snapshot_rows = _take_snapshot(targets, plan)
         _fire(inject, "snapshot")
 
         stage = "seed"
@@ -459,7 +566,7 @@ def run_migration(
         _fire(inject, "stamp")
 
         stage = "verify_post"
-        _verify_post(targets, plan)
+        _verify_post(targets, plan, snapshot_rows)
         _fire(inject, "verify_post")
     except BaseException as exc:
         if scores is not None:

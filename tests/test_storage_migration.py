@@ -24,8 +24,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shutil
 import sqlite3
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +41,8 @@ from mnemoseed_local.storage.migrate import (
     MigrationError,
     MigrationFailedError,
     MigrationTargets,
+    ScoreCoverageError,
+    _audit_coverage,
     plan_migration,
     run_migration,
 )
@@ -53,7 +57,7 @@ from mnemoseed_local.storage.version_gate import (
 _DIM = 8
 _PROFILE = "alice"
 _ROWS = 3
-_DECAY = 0.4
+_DECAY = 0.4123456789
 _LEGACY_SCORE_COLUMNS = (
     "decay_weight",
     "last_reinforced",
@@ -160,6 +164,16 @@ def _f32_bits(value: float) -> bytes:
     return struct.pack("<f", value)
 
 
+def _fail_at(stage: str) -> Callable[[str], None]:
+    """An injector that fails the migration the moment `stage` completes."""
+
+    def inject(name: str) -> None:
+        if name == stage:
+            raise RuntimeError(f"injected failure after {name}")
+
+    return inject
+
+
 def _filter() -> ChunkFilter:
     return ChunkFilter(profile_id=_PROFILE, min_decay=0.0)
 
@@ -238,6 +252,11 @@ def test_the_run_never_overwrites_an_advanced_score_row(work: Path) -> None:
     try:
         scores.seed(home.open())
         scores.apply([ScoreUpdate(chunk_id="c0", decay_weight=0.55, last_reinforced=9.0)])
+        # The state a seed that has not finished leaves behind: the copy runs
+        # again and must not roll the advanced row back.
+        scores._conn().execute(  # noqa: SLF001 - fixture surgery
+            "UPDATE score_meta SET value = 'running' WHERE key = 'seed_state'"
+        )
     finally:
         scores.close()
 
@@ -306,22 +325,86 @@ def test_a_second_run_reports_the_dataset_as_already_migrated(work: Path) -> Non
         run_migration(home.targets())
 
 
-def test_a_row_without_a_score_row_refuses_the_migration(work: Path) -> None:
-    """Coverage is a gate, not a formality: the columns are the only copy."""
+def test_a_short_source_projection_refuses_the_migration(work: Path) -> None:
+    """Coverage is a gate, not a formality: the columns are the only copy.
+
+    The projection stops after the first row, so the seed and the audit both see
+    one row while the dataset holds three. Accepting that would drop two rows'
+    decay state, so the audit refuses by name at the verify stage.
+    """
     home = _legacy_home(work)
     targets = home.targets()
-    source = targets.vector
+    source_page = targets.vector.read_score_page
 
     def truncated(offset: int, limit: int) -> list[dict[str, object]]:
-        return list(source.read_score_page(offset, 1)) if offset == 0 else []
+        return list(source_page(offset, 1)) if offset == 0 else []
 
     targets.vector.read_score_page = truncated  # type: ignore[method-assign]
 
     with pytest.raises(MigrationFailedError) as failed:
         run_migration(targets)
 
-    assert "score" in str(failed.value).lower()
+    assert failed.value.stage == "verify"
+    assert isinstance(failed.value.cause, ScoreCoverageError)
+    assert "of 3 vector rows" in str(failed.value.cause)
     assert failed.value.restored is True
+
+
+def test_the_audit_refuses_a_row_with_no_score_row(work: Path) -> None:
+    """A store that lost a row after seeding is not covered, whatever it counts."""
+    home = _legacy_home(work)
+    targets = home.targets()
+    scores = ScoreStore(home.score_db)
+    try:
+        before = scores.chunk_ids()
+        scores.seed(targets.vector)
+        scores._conn().execute("DELETE FROM chunk_score WHERE chunk_id = 'c2'")  # noqa: SLF001
+
+        with pytest.raises(ScoreCoverageError) as refused:
+            _audit_coverage(targets, scores, before, page_size=2)
+
+        assert "no score row" in str(refused.value)
+        assert "'c2'" in str(refused.value)
+    finally:
+        scores.close()
+
+
+def test_the_audit_pins_the_value_it_read_back(work: Path) -> None:
+    """The audit's own oracle: a store value that differs from its source refuses."""
+    home = _legacy_home(work)
+    targets = home.targets()
+    scores = ScoreStore(home.score_db)
+    try:
+        before = scores.chunk_ids()
+        scores.seed(targets.vector)
+        assert scores.count() == _ROWS
+        scores.apply([ScoreUpdate(chunk_id="c1", decay_weight=0.5, last_reinforced=2.0)])
+
+        with pytest.raises(ScoreCoverageError) as refused:
+            _audit_coverage(targets, scores, before, page_size=2)
+
+        assert "does not match its source" in str(refused.value)
+        assert "'c1'" in str(refused.value)
+    finally:
+        scores.close()
+
+
+def test_a_seed_that_rounds_the_value_is_refused(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC-3's oracle: a rounded copy is not the same value, and the audit says so."""
+    from mnemoseed_local.storage import score_store
+
+    monkeypatch.setattr(score_store, "quantize_decay", lambda value: round(float(value), 3))
+    home = _legacy_home(work)
+    before = _state_digest(home)
+
+    with pytest.raises(MigrationFailedError) as failed:
+        run_migration(home.targets())
+
+    assert failed.value.stage == "verify"
+    assert isinstance(failed.value.cause, ScoreCoverageError)
+    assert "bit for bit" in str(failed.value.cause)
+    assert failed.value.restored is True
+    assert _state_digest(home) == before
 
 
 # -------------------------------------------------------- failure and rollback
@@ -332,12 +415,8 @@ def test_a_failure_at_any_stage_restores_the_snapshot_byte_identically(work: Pat
     home = _legacy_home(work)
     before = _state_digest(home)
 
-    def inject(name: str) -> None:
-        if name == stage:
-            raise RuntimeError(f"injected failure after {name}")
-
     with pytest.raises(MigrationFailedError) as failed:
-        run_migration(home.targets(), inject=inject)
+        run_migration(home.targets(), inject=_fail_at(stage))
 
     assert failed.value.stage == stage
     assert failed.value.restored is True
@@ -352,6 +431,168 @@ def test_the_snapshot_is_a_faithful_copy_of_the_pre_migration_state(work: Path) 
 
     copied = report.snapshot_dir / home.uri.name
     assert _tree_digest(copied) == before
+
+
+def test_the_second_run_refuses_to_replace_the_snapshot(work: Path) -> None:
+    """The QA probe: an emptied dataset under an intact snapshot must be refused.
+
+    A rebuild of the empty shell would print "migrated", overwrite the only copy
+    of the four rows, and leave the operator with nothing to roll back to.
+    """
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    snapshot_before = _tree_digest(home.targets().snapshot_dir)
+
+    shutil.rmtree(home.uri)
+    home.uri.mkdir()
+
+    with pytest.raises(MigrationError) as refused:
+        run_migration(home.targets())
+
+    assert "holds no rows" in str(refused.value)
+    assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
+
+
+def test_a_dataset_that_shrank_under_a_snapshot_is_refused(work: Path) -> None:
+    """A live count that no longer matches the snapshot is not the truth."""
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    snapshot_before = _tree_digest(home.targets().snapshot_dir)
+    home.open().delete_chunk("c2")
+
+    with pytest.raises(MigrationError) as refused:
+        plan_migration(home.targets())
+
+    assert "no longer matches the copy taken before it" in str(refused.value)
+    assert "roll back" in str(refused.value)
+    assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
+
+
+def test_an_existing_snapshot_is_named_with_the_step_that_uses_it(work: Path) -> None:
+    """Every refusal that names the snapshot also says how to take it back."""
+    home = _legacy_home(work)
+    with pytest.raises(MigrationFailedError):
+        run_migration(home.targets(), inject=_fail_at("verify"))
+
+    with pytest.raises(MigrationError) as refused:
+        run_migration(home.targets(), replace_snapshot=False)
+
+    message = str(refused.value)
+    assert str(home.targets().snapshot_dir) in message
+    assert "delete" in message and "copy" in message
+    assert "--replace-snapshot" in message
+
+
+def test_the_replace_flag_takes_a_new_snapshot(work: Path) -> None:
+    """Replacing is possible, never implicit: the flag is what states the intent."""
+    home = _legacy_home(work)
+    with pytest.raises(MigrationFailedError):
+        run_migration(home.targets(), inject=_fail_at("verify"))
+    # The failed run restored the dataset and left its snapshot in place.
+    assert home.targets().snapshot_dir.is_dir()
+
+    with pytest.raises(MigrationError) as refused:
+        run_migration(home.targets())
+    assert "--replace-snapshot" in str(refused.value)
+
+    report = run_migration(home.targets(), replace_snapshot=True)
+
+    assert report.rows == _ROWS
+    assert home.open().vector_schema_version == 2
+
+
+def test_a_snapshot_copy_that_cannot_be_verified_never_replaces_the_old_one(work: Path) -> None:
+    """The staged copy is counted first; the old snapshot survives a bad copy."""
+    home = _legacy_home(work)
+    with pytest.raises(MigrationFailedError):
+        run_migration(home.targets(), inject=_fail_at("verify"))
+    snapshot_before = _tree_digest(home.targets().snapshot_dir)
+    targets = home.targets()
+    real_count = targets.vector.count_dataset
+
+    def unreadable(uri: str) -> int:
+        if ".staging" in uri:
+            raise RuntimeError("unreadable copy")
+        return real_count(uri)
+
+    targets.vector.count_dataset = unreadable  # type: ignore[method-assign]
+
+    with pytest.raises(MigrationError) as refused:
+        run_migration(targets, replace_snapshot=True)
+
+    assert "could not be verified" in str(refused.value)
+    assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
+
+
+def test_a_migrated_dataset_names_the_snapshot_when_its_scores_are_incomplete(work: Path) -> None:
+    """S1's "boot with legacy and re-seed" is a dead end once the columns are gone."""
+    from mnemoseed_local.storage.score_store import ScoreSeedIncompleteError
+
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    scores = ScoreStore(home.score_db)
+    try:
+        scores._conn().execute("DELETE FROM chunk_score WHERE chunk_id = 'c2'")  # noqa: SLF001
+        scores._conn().execute(  # noqa: SLF001 - the state a lost store leaves behind
+            "UPDATE score_meta SET value = 'running' WHERE key = 'seed_state'"
+        )
+    finally:
+        scores.close()
+
+    migrated = home.open()
+    attached = ScoreStore(home.score_db)
+    migrated.attach_scores(attached)
+    try:
+        with pytest.raises(ScoreSeedIncompleteError) as refused:
+            migrated.select_recall_path("split")
+    finally:
+        attached.close()
+
+    message = str(refused.value)
+    assert "restore the pre-migration snapshot" in message
+    assert 'path = "legacy"' not in message, "the legacy re-seed path no longer exists here"
+
+
+def test_a_row_lost_during_the_rebuild_is_refused_and_restored(work: Path) -> None:
+    """The post-rebuild count is the snapshot's, not whatever the store now says."""
+    home = _legacy_home(work)
+    before = _state_digest(home)
+    targets = home.targets()
+    real_drop = targets.vector.drop_score_columns
+
+    def drop_a_row_too() -> None:
+        real_drop()
+        targets.vector.delete_chunk("c2")
+
+    targets.vector.drop_score_columns = drop_a_row_too  # type: ignore[method-assign]
+
+    with pytest.raises(MigrationFailedError) as failed:
+        run_migration(targets)
+
+    assert failed.value.stage == "verify_post"
+    assert "from 3 to 2" in str(failed.value.cause)
+    assert failed.value.restored is True
+    assert _state_digest(home) == before
+
+
+def test_an_unreadable_snapshot_is_refused_not_overwritten(work: Path) -> None:
+    """A snapshot nobody can count is not "no snapshot": it is still the rollback."""
+    home = _legacy_home(work)
+    snapshot = home.targets().snapshot_dir
+    (snapshot / home.uri.name).mkdir(parents=True)
+    (snapshot / home.uri.name / "not-a-dataset.txt").write_text("junk", encoding="utf-8")
+    before = _tree_digest(snapshot)
+
+    plan = plan_migration(home.targets())
+    assert plan.snapshot_present is True
+    assert plan.snapshot_rows is None
+
+    with pytest.raises(MigrationError) as refused:
+        run_migration(home.targets())
+
+    assert "unreadable row count" in str(refused.value)
+    assert "--replace-snapshot" in str(refused.value)
+    assert _tree_digest(snapshot) == before
 
 
 # -------------------------------------------------------------- the version gate
@@ -394,16 +635,33 @@ def test_a_marker_promising_a_rebuilt_table_is_refused_when_columns_survive(work
 
 
 def test_the_rebuild_refuses_the_vector_side_score_writes(work: Path) -> None:
+    """Every refusal names the way forward, not just the way it failed."""
     home = _legacy_home(work)
     run_migration(home.targets())
     migrated = home.open()
 
-    with pytest.raises(StorageVersionError):
+    with pytest.raises(StorageVersionError) as decay:
         migrated.update_weights([WeightUpdate(chunk_id="c0", decay_weight=0.9)])
-    with pytest.raises(StorageVersionError):
+    assert "score store" in str(decay.value) and "Recovery:" in str(decay.value)
+
+    with pytest.raises(StorageVersionError) as counter:
         migrated.update_chunk_state(["c0"], hit_increment=1)
-    with pytest.raises(StorageVersionError):
+    assert "hit_increment" in str(counter.value) and "Recovery:" in str(counter.value)
+
+    with pytest.raises(StorageVersionError) as seed:
         migrated.read_score_page(0, 10)
+    assert "snapshot" in str(seed.value) and "Recovery:" in str(seed.value)
+
+
+def test_the_legacy_path_refusal_names_the_split_setting(work: Path) -> None:
+    home = _legacy_home(work)
+    run_migration(home.targets())
+
+    with pytest.raises(StorageVersionError) as refused:
+        home.open().select_recall_path("legacy")
+
+    assert '[recall] path = "split"' in str(refused.value)
+    assert "mnemoseed-local migrate" in str(refused.value)
 
 
 def test_a_migrated_dataset_refuses_the_legacy_read_path(work: Path) -> None:
@@ -412,6 +670,21 @@ def test_a_migrated_dataset_refuses_the_legacy_read_path(work: Path) -> None:
 
     with pytest.raises(StorageVersionError):
         home.open().select_recall_path("legacy")
+
+
+def test_the_marker_write_does_not_reuse_a_predictable_temp_file(work: Path) -> None:
+    """Two writers of the record cannot collide on a name they both invent."""
+    from mnemoseed_local.storage.version_gate import write_marker
+
+    uri = work / "chunks.lance"
+    uri.mkdir(parents=True)
+    squatter = uri / f"{STORAGE_MARKER_NAME}.tmp"
+    squatter.write_text("not a marker", encoding="utf-8")
+
+    write_marker(uri, vector_schema_version=2)
+
+    assert squatter.read_text(encoding="utf-8") == "not a marker"
+    assert json.loads((uri / STORAGE_MARKER_NAME).read_text(encoding="utf-8"))["vector_schema_version"] == 2
 
 
 def test_a_migrated_dataset_accepts_a_new_chunk(work: Path) -> None:
@@ -488,19 +761,7 @@ def test_the_migrated_dataset_refuses_to_boot_on_the_legacy_path(work: Path) -> 
 # ------------------------------------------------------------------------- the CLI
 
 
-@dataclass
-class _DaemonClient:
-    """A client that answers (or does not) the liveness probe."""
-
-    reachable: bool
-
-    def get(self, path: str) -> dict[str, object]:
-        if not self.reachable:
-            raise RuntimeError("connection refused")
-        return {"ok": True}
-
-
-def _cli_home(work: Path, monkeypatch: pytest.MonkeyPatch) -> LegacyHome:
+def _cli_home(work: Path, monkeypatch: pytest.MonkeyPatch, *, service_on: bool = False) -> LegacyHome:
     home = _legacy_home(work)
     cfg = work / "config.toml"
     cfg.write_text(
@@ -516,24 +777,30 @@ def _cli_home(work: Path, monkeypatch: pytest.MonkeyPatch) -> LegacyHome:
     monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", work)
     monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", cfg)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
+    if service_on:
+        from mnemoseed_local.daemon_state import set_enabled
+
+        set_enabled()
+    else:
+        from mnemoseed_local.daemon_state import set_disabled
+
+        set_disabled()
     return home
 
 
-def test_the_verb_refuses_a_running_daemon(
+def test_the_verb_refuses_while_the_service_is_on(
     work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """The gate is the service's off state: a running daemon cannot be rewritten under."""
     from mnemoseed_local.cli import main
 
-    home = _cli_home(work, monkeypatch)
+    home = _cli_home(work, monkeypatch, service_on=True)
     before = _state_digest(home)
-    monkeypatch.setattr(
-        "mnemoseed_local.rest_client.resolve_client", lambda args: _DaemonClient(reachable=True)
-    )
 
     assert main(["migrate"]) == 1
 
     captured = capsys.readouterr()
-    assert "daemon" in captured.err.lower()
+    assert "service is on" in captured.err.lower()
     assert "off" in captured.err.lower()
     assert _state_digest(home) == before
 
@@ -545,9 +812,6 @@ def test_the_verb_dry_run_prints_the_plan_and_writes_nothing(
 
     home = _cli_home(work, monkeypatch)
     before = _state_digest(home)
-    monkeypatch.setattr(
-        "mnemoseed_local.rest_client.resolve_client", lambda args: _DaemonClient(reachable=False)
-    )
 
     assert main(["migrate", "--dry-run"]) == 0
 
@@ -558,19 +822,19 @@ def test_the_verb_dry_run_prints_the_plan_and_writes_nothing(
     assert _state_digest(home) == before
 
 
-def test_the_verb_runs_against_a_stopped_daemon(
+def test_the_verb_runs_with_the_service_off(
     work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from mnemoseed_local.cli import main
 
     home = _cli_home(work, monkeypatch)
-    monkeypatch.setattr(
-        "mnemoseed_local.rest_client.resolve_client", lambda args: _DaemonClient(reachable=False)
-    )
 
     assert main(["migrate"]) == 0
 
-    assert "migrated" in capsys.readouterr().out.lower()
+    captured = capsys.readouterr()
+    assert "migrated" in captured.out.lower()
+    assert "roll back" in captured.out.lower()
+    assert "delete" in captured.out.lower() and "copy" in captured.out.lower()
     names = set(home.open()._table.schema.names)  # noqa: SLF001
     for column in _LEGACY_SCORE_COLUMNS:
         assert column not in names
@@ -584,9 +848,6 @@ def test_the_verb_reports_a_migrated_dataset_without_touching_it(
     home = _cli_home(work, monkeypatch)
     run_migration(home.targets())
     before = _state_digest(home)
-    monkeypatch.setattr(
-        "mnemoseed_local.rest_client.resolve_client", lambda args: _DaemonClient(reachable=False)
-    )
 
     assert main(["migrate"]) == 0
 

@@ -125,6 +125,13 @@ _FACE_RETRY_CAP_S = 60.0
 #: fields with the store's current state, so this is never a served value.
 _ABSENT_DECAY = 1.0
 
+#: The recovery for a rebuilt dataset asked to serve the direct scan: the split
+#: path is the one that reads its weights from the score store.
+_RECOVERY_SERVE_SPLIT = (
+    'set [recall] path = "split" — a rebuilt dataset cannot push the decay band into the'
+    " direct scan's WHERE clause"
+)
+
 
 def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
     """The store-level fused similarity with the gated dense floor (prd-448
@@ -236,6 +243,15 @@ class LanceDbEmbeddedStore:
         """Rows in the chunks table."""
         return int(self._table.count_rows())
 
+    def count_dataset(self, dataset_uri: str) -> int:
+        """Rows in the dataset at `dataset_uri`, a sibling copy included.
+
+        The migration verifies its own snapshot copy with this before that copy
+        replaces the snapshot an operator would roll back to.
+        """
+        db = connect(str(dataset_uri))
+        return int(db.open_table(self.table_name).count_rows())
+
     @property
     def vector_schema_version(self) -> int:
         """Which shape this dataset has: legacy rows or score-split rows."""
@@ -306,12 +322,18 @@ class LanceDbEmbeddedStore:
             )
         return VECTOR_SCHEMA_LEGACY
 
-    def _require_score_columns(self, what: str) -> None:
-        """Refuse a read or write the dataset's shape can no longer express."""
+    def _require_score_columns(self, what: str, recovery: str) -> None:
+        """Refuse a read or write the dataset's shape can no longer express.
+
+        Each caller supplies its own recovery, because "the column is gone" is
+        not an instruction: the operator has to know whether to write the score
+        store, select the split read path, or restore the snapshot.
+        """
         if self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
             raise StorageVersionError(
                 f"{what} lives in the score store: this dataset was rebuilt without its score"
-                " columns, so the vector table cannot carry it"
+                " columns by 'mnemoseed-local migrate'."
+                f" Recovery: {recovery}"
             )
 
     # ------------------------------------------------------------- writes
@@ -475,7 +497,10 @@ class LanceDbEmbeddedStore:
         ]
         if not wanted:
             return
-        self._require_score_columns("a decay weight")
+        self._require_score_columns(
+            "a decay weight",
+            "write the score store instead (ScoreStore.apply) — the vector row no longer carries it",
+        )
         groups: dict[tuple[bool, bool, bool], dict[str, WeightUpdate]] = {}
         for update in wanted:
             signature = (
@@ -526,7 +551,11 @@ class LanceDbEmbeddedStore:
         if hit_increment is None and needs_reconcile is None:
             return
         if hit_increment is not None and hit_increment != 0:
-            self._require_score_columns("a hit count")
+            self._require_score_columns(
+                "a hit count",
+                "record the usage counter on the score store"
+                " (ScoreUpdate.hit_increment) — the vector row no longer carries it",
+            )
         clause = ", ".join(_escape(cid) for cid in ids)
         where = f"chunk_id IN ({clause})"
         updates_sql: dict[str, str] = {}
@@ -704,7 +733,11 @@ class LanceDbEmbeddedStore:
         the values, so it refuses rather than returning an empty page that would
         read as "nothing to seed".
         """
-        self._require_score_columns("the seed's source rows")
+        self._require_score_columns(
+            "the seed's source rows",
+            "there is no source left to seed from, so the score store is the only copy:"
+            " restore the pre-migration snapshot 'mnemoseed-local migrate' keeps beside the dataset",
+        )
         rows = (
             self._table.search()
             .select(
@@ -786,7 +819,7 @@ class LanceDbEmbeddedStore:
             # The direct scan pushes the decay floor into the store's WHERE
             # clause; a rebuilt dataset has no such column, so serving it would
             # admit rows the floor exists to exclude.
-            self._require_score_columns("the direct scan's decay floor")
+            self._require_score_columns("the direct scan's decay floor", _RECOVERY_SERVE_SPLIT)
         self._recall_path = path
         if path != RECALL_PATH_SPLIT:
             self._face = None
@@ -797,7 +830,9 @@ class LanceDbEmbeddedStore:
         """Refuse the split path on a store whose score rows are incomplete.
 
         An empty vector table has nothing unscored, so the first boot of a fresh
-        home passes; a table with rows and no finished seed does not.
+        home passes. A table with rows and no finished seed does not, and the
+        recovery depends on the shape: re-seeding needs the score columns, which
+        a rebuilt dataset no longer has.
         """
         scores = self._scores
         if scores is None:
@@ -813,11 +848,20 @@ class LanceDbEmbeddedStore:
             state,
             rows,
         )
+        if self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
+            recovery = (
+                "this dataset was rebuilt without its score columns, so there is nothing left to"
+                " seed from: restore the pre-migration snapshot that 'mnemoseed-local migrate'"
+                " keeps beside the dataset"
+            )
+        else:
+            recovery = (
+                'boot once with [recall] path = "legacy" — the boot seeding resumes and finishes'
+                ' the copy — then set [recall] path = "split" again'
+            )
         raise ScoreSeedIncompleteError(
             f"score store seed is {state!r} ({scores.count()} score rows) for {rows} vector rows;"
-            " the split read path would rank past unscored rows. Recovery: boot once with"
-            ' [recall] path = "legacy" — the boot seeding resumes and finishes the copy — then'
-            ' set [recall] path = "split" again'
+            f" the split read path would rank past unscored rows. Recovery: {recovery}"
         )
 
     @property
@@ -1484,7 +1528,7 @@ class LanceDbEmbeddedStore:
             # prefilter — sub-floor rows must be explicit pins. The flag covers
             # new rows; the provenance-source disjunct keeps pre-flag legacy
             # rows authoritative (NULL flag never changes class membership).
-            self._require_score_columns("a decay band")
+            self._require_score_columns("a decay band", _RECOVERY_SERVE_SPLIT)
             pin_band = (
                 f"((explicit_pin = true OR provenance['source'] = {_escape(EXPLICIT_PIN_SOURCE)}) "
                 f"AND decay_weight >= {_escape(filter.pin_min_decay)})"
@@ -1494,7 +1538,7 @@ class LanceDbEmbeddedStore:
             else:
                 parts.append(pin_band)
         elif filter.min_decay > 0.0:
-            self._require_score_columns("a decay band")
+            self._require_score_columns("a decay band", _RECOVERY_SERVE_SPLIT)
             parts.append(f"decay_weight >= {_escape(filter.min_decay)}")
         if filter.ingested_after is not None:
             parts.append(f"ingested_at >= {_escape(filter.ingested_after)}")

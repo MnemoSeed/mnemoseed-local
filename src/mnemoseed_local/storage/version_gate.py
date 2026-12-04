@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mnemoseed_local.storage.ports import StorageError
+from mnemoseed_local.util.atomic_file import write_text_atomically
 
 __all__ = [
     "STORAGE_MARKER_NAME",
@@ -110,7 +111,7 @@ def write_marker(
 ) -> StorageMarker:
     """Write the dataset's version record, replacing it atomically.
 
-    The record goes to a temporary file first and is renamed into place: two
+    The record lands in a unique temporary file and is renamed into place: two
     writers of it (a create racing a migration) must never leave half a record.
     """
     now = (clock if clock is not None else time.time)()
@@ -119,16 +120,12 @@ def write_marker(
         dataset_id=dataset_id if dataset_id else uuid.uuid4().hex,
         written_at=now,
     )
-    path = marker_path(vector_uri)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "vector_schema_version": marker.vector_schema_version,
         "dataset_id": marker.dataset_id,
         "written_at": marker.written_at,
     }
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    write_text_atomically(marker_path(vector_uri), json.dumps(payload, indent=2) + "\n")
     return marker
 
 
