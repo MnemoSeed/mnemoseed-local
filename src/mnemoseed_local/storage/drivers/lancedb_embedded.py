@@ -31,7 +31,8 @@ import pyarrow as pa
 from lancedb import connect
 from lancedb.query import ColumnOrdering
 
-from mnemoseed_local.config import CONFIG_DIR, RECALL_PATH_LEGACY, RECALL_PATH_SPLIT, RECALL_PATHS
+import mnemoseed_local.config as config_module
+from mnemoseed_local.config import RECALL_PATH_LEGACY, RECALL_PATH_SPLIT, RECALL_PATHS
 from mnemoseed_local.schema.stamp import (
     EXPLICIT_PIN_SOURCE,
     ChunkStamp,
@@ -81,7 +82,7 @@ _CAPABILITIES = frozenset(
 )
 
 _DEFAULT_TABLE = "chunks"
-_DEFAULT_URI = CONFIG_DIR / "chunks.lance"
+
 _DENSE_FUSION_WEIGHT = 0.5
 
 
@@ -171,7 +172,10 @@ class LanceDbEmbeddedStore:
         self.params: dict[str, Any] = kwargs
         self.dimensions = dimensions
         self.table_name = table_name
-        self._uri = str(os.path.expanduser(str(uri))) if uri is not None else str(_DEFAULT_URI)
+        # Resolved here, not at import: the config home is process state a caller
+        # may pin (tests, an isolated runtime) after this module was imported.
+        default_uri = config_module.CONFIG_DIR / "chunks.lance"
+        self._uri = str(os.path.expanduser(str(uri))) if uri is not None else str(default_uri)
         self._db = connect(self._uri)
         # One store-level lock serializes every mutation. LanceDB serializes
         # writers internally but concurrent commits still collide on the

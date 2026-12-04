@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+import mnemoseed_local.config as config_module
 from mnemoseed_local.config import (
-    CONFIG_DIR,
     DEFAULT_INSTANCE,
     LAYER_TYPES,
     RECALL_PATH_LEGACY,
@@ -236,5 +236,7 @@ def score_db_path(config: Config) -> Path:
     """The score database next to the vector layer's directory."""
     spec = config.layer_instances("vector").get(DEFAULT_INSTANCE)
     uri = spec.params.get("uri") if spec is not None else None
-    base = Path(str(uri)).parent if isinstance(uri, str) and uri else CONFIG_DIR
+    # Read the module attribute, never a copy bound at import: the resolved home
+    # is process state a caller may pin (tests, an isolated runtime).
+    base = Path(str(uri)).parent if isinstance(uri, str) and uri else config_module.CONFIG_DIR
     return base / SCORE_DB_NAME
