@@ -159,6 +159,17 @@ NON_FOCAL_FLOOR = 0.4
 _MIN_SLICE_CHARS = 200
 _SCAN_PAGE_LIMIT = 50
 
+# B2.1 T2 survivor reads: the floor is applied in process at current weights, so
+# the readers walk the newest rows of their filtered set and stop as soon as
+# they hold _SCAN_PAGE_LIMIT survivors. The walk is exact — a survivor is never
+# skipped, however faded the rows above it are — and its page size widens after
+# the first few reads so a long faded run costs a handful of scans instead of
+# one per page. _SCAN_MAX_ROWS is the hard stop for a store where nothing
+# survives: without it a fully faded corpus would walk every row on every
+# prompt.
+_SCAN_WIDEN_AFTER = 4
+_SCAN_MAX_ROWS = 4_000
+
 # Bounded per-session window scan: the exact first/latest over a session's
 # rows. A scan that returns the limit may have missed older rows, so the
 # consumer reports window_truncated (never a page-visible approximation).
@@ -2090,10 +2101,7 @@ class MemoryService:
             return [], self._non_focal_count(profile_id, session_id, query_folded, seen)
         floor = self._config.capture.auto_recall_focal_floor
         now = self._clock()
-        page = self._stores.vector.list_chunks(
-            ChunkFilter(profile_id=profile_id, entities=entities, min_decay=floor),
-            Page(0, _SCAN_PAGE_LIMIT),
-        )
+        survivors = self._survivor_page(ChunkFilter(profile_id=profile_id, entities=entities), floor)
         # expired-window tier, decay, recency-stamp, turn_start, kind, id,
         # text — the expired tier first (PRD-281), then greedily by decay desc
         # and newest-first (D4): stamp desc, then turn_start desc. The stamp is
@@ -2106,7 +2114,7 @@ class MemoryService:
         # sentinel (they have no turn window) so a chunk always precedes a
         # node on a full tie (chunks first).
         candidates: list[tuple[bool, float, float, int, str, str, str, str]] = []
-        for chunk in page.items:
+        for chunk in survivors:
             if chunk.provenance.session_id == session_id:
                 continue  # the requesting session never sees its own chunks
             if chunk.chunk_id in seen:
@@ -2181,6 +2189,48 @@ class MemoryService:
             break
         return items, self._non_focal_count(profile_id, session_id, query_folded, seen)
 
+    def _survivor_page(self, filter: ChunkFilter, floor: float) -> list[ChunkStamp]:
+        """The newest survivors of a filtered read, at CURRENT weights.
+
+        The decay floor is applied here rather than in the storage filter: the
+        vector row's decay column is a frozen snapshot that never moves with a
+        reinforcement, so filtering on it would both admit faded rows and hide
+        reinforced ones.
+
+        The walk is newest-first and exact: it reads pages of the filtered set,
+        keeps the rows whose CURRENT weight clears ``floor``, and stops as soon
+        as it holds ``_SCAN_PAGE_LIMIT`` survivors — so the result is the newest
+        ``_SCAN_PAGE_LIMIT`` survivors of the whole filtered set, however faded
+        the rows above them are. The page size widens after
+        ``_SCAN_WIDEN_AFTER`` reads, and ``_SCAN_MAX_ROWS`` is the named hard
+        stop for a store where nothing survives.
+
+        Building a vector predicate out of the surviving id set instead is what
+        made one read cost tens of seconds on a fragmented table (≈10.4k ids at
+        the focal floor, one ``IN`` per id).
+        """
+        if filter.chunk_ids:
+            raise ValueError("a survivor page never combines with an id restriction")
+        static = replace(filter, min_decay=0.0, pin_min_decay=None)
+        survivors: list[ChunkStamp] = []
+        offset = 0
+        limit = _SCAN_PAGE_LIMIT
+        reads = 0
+        while offset < _SCAN_MAX_ROWS and len(survivors) < _SCAN_PAGE_LIMIT:
+            batch = list(
+                self._stores.vector.list_chunks(
+                    static, Page(offset, min(limit, _SCAN_MAX_ROWS - offset))
+                ).items
+            )
+            survivors.extend(chunk for chunk in batch if chunk.decay_weight >= floor)
+            if len(batch) < limit:
+                break
+            offset += len(batch)
+            reads += 1
+            if reads >= _SCAN_WIDEN_AFTER:
+                limit *= 2
+        return survivors[:_SCAN_PAGE_LIMIT]
+
     def _non_focal_count(
         self, profile_id: str, session_id: str, query_folded: set[str], seen: set[str]
     ) -> int:
@@ -2190,13 +2240,10 @@ class MemoryService:
         mid-session recall can never serve. Nodes are excluded (consolidated
         graph entries are a different population); the probe is a bounded,
         per-scan observation, never a selection."""
-        page = self._stores.vector.list_chunks(
-            ChunkFilter(profile_id=profile_id, min_decay=NON_FOCAL_FLOOR),
-            Page(0, _SCAN_PAGE_LIMIT),
-        )
+        page = self._survivor_page(ChunkFilter(profile_id=profile_id), NON_FOCAL_FLOOR)
         floor = self._config.capture.auto_recall_focal_floor
         count = 0
-        for chunk in page.items:
+        for chunk in page:
             if chunk.provenance.session_id == session_id:
                 continue
             if chunk.chunk_id in seen:

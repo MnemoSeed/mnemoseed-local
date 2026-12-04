@@ -662,6 +662,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     for line in _capability_lines(health.get("capabilities", {})):
         print(line)
     print(f"profile: {client.profile_id}")
+    recall_path = health.get("recall", {}).get("path")
+    if recall_path:
+        print(f"recall: {recall_path}")
     if refinement is None:
         print("refinement: unknown (the config could not be loaded)")
     else:

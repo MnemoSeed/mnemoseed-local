@@ -58,3 +58,29 @@ def test_load_rejects_out_of_range_values_naming_the_key(monkeypatch, tmp_path: 
     ):
         with pytest.raises(ConfigError, match=rf"config\[{key}\]"):
             load_config(_write(tmp_path, body))
+
+
+def test_the_read_path_defaults_to_legacy(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+
+    assert load_config(tmp_path / "missing.toml").recall.path == "legacy"
+
+
+def test_the_read_path_parses_split(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+
+    assert load_config(_write(tmp_path, 'path = "split"\n')).recall.path == "split"
+
+
+def test_the_read_path_rejects_an_unknown_value_naming_the_key(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+
+    with pytest.raises(ConfigError, match=r"config\[recall\.path\]"):
+        load_config(_write(tmp_path, 'path = "sidecars"\n'))
+
+
+def test_the_read_path_is_not_a_configwrite_registry_key() -> None:
+    """Startup-scope, file-only: the process reads it once, so no hot set exists."""
+    from mnemoseed_local.configwrite.service import CONFIG_KEY_REGISTRY
+
+    assert "recall.path" not in CONFIG_KEY_REGISTRY

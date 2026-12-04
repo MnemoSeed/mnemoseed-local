@@ -133,6 +133,11 @@ def _config_toml(home: Path, base_url: str) -> str:
         'model = "stub"\n'
         "[capture]\n"
         "auto_recall = false\n"
+        # The rigs write the declared decay weights to the score store only, so
+        # they must read them back from there: the split path ranks on the score
+        # store, and the vector column has been frozen since the score split.
+        "[recall]\n"
+        'path = "split"\n'
     )
 
 

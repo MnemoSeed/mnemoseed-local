@@ -24,6 +24,7 @@ from pathlib import Path
 import auth_support
 import pytest
 from fastapi.testclient import TestClient
+from score_support import seed_score
 
 from mnemoseed_local.schema.graph import GraphNode, NodeType
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
@@ -35,7 +36,7 @@ from mnemoseed_local.storage.drivers import (
     sqlite_meta,
     synthetic_embedder,
 )
-from mnemoseed_local.storage.ports import ChunkFilter, Page, WeightUpdate
+from mnemoseed_local.storage.ports import ChunkFilter, Page
 from mnemoseed_local.storage.registry import (
     EMBED_DRIVERS,
     GRAPH_DRIVERS,
@@ -43,6 +44,7 @@ from mnemoseed_local.storage.registry import (
     VECTOR_DRIVERS,
     register,
 )
+from mnemoseed_local.storage.score_store import ScoreUpdate
 
 PROFILE = "default"
 
@@ -142,6 +144,29 @@ def _store_chunks(client: TestClient) -> dict[str, str]:
     return {chunk.text: chunk.chunk_id for chunk in page.items}
 
 
+def _declare_decay(client: TestClient, chunk_id: str, decay: float) -> None:
+    """Declare a chunk's current weight on the authoritative store.
+
+    The vector row's decay column is a frozen snapshot of the score store, so a
+    fixture that wants a chunk at a given weight must write the score: writing
+    the column alone leaves the read path serving the chunk's captured weight.
+    """
+    stores = client.app.state.stores
+    chunk = stores.vector.get_chunk(chunk_id)
+    assert chunk is not None
+    stores.scores.apply(
+        [
+            ScoreUpdate(
+                chunk_id=chunk_id,
+                decay_weight=decay,
+                last_reinforced=chunk.last_reinforced
+                if chunk.last_reinforced is not None
+                else chunk.ingested_at,
+            )
+        ]
+    )
+
+
 # ---------------------------------------------------------------- gating (D5/D8)
 
 
@@ -204,6 +229,7 @@ def test_recall_pending_items_carry_pin_source_for_injection(recall_config_path:
         )
         embedded = store.embed.embed(stamp.text)
         store.vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+        seed_score(store.scores, stamp)
         client.post("/session/end", json={"session_id": "sess-a", "profile_id": PROFILE})
         _ingest(client, "sess-b", 2.0, "LanceDb 现在处于什么阶段")
         items = _pull(client, "sess-b")["items"]
@@ -330,7 +356,7 @@ def test_recall_pending_below_focal_floor_is_excluded(recall_config_path: Path) 
         _ingest(client, "sess-a", 1.0, "LanceDb 相关内容")
         _settle(client, "sess-a")
         chunk_id = _store_chunks(client)["user: LanceDb 相关内容"]
-        client.app.state.stores.vector.update_weights([WeightUpdate(chunk_id, decay_weight=0.3)])
+        _declare_decay(client, chunk_id, 0.3)
         _ingest(client, "sess-b", 2.0, "LanceDb 相关")
         payload = _pull(client, "sess-b")
         assert payload["enabled"] is True
@@ -379,6 +405,7 @@ def test_recall_pending_same_stamp_tie_breaks_by_turn_start(recall_config_path: 
             )
             embedded = stores.embed.embed(text)
             stores.vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+            seed_score(stores.scores, stamp)
         _ingest(client, "sess-b", 2.0, "LanceDb 相关")
         items = _pull(client, "sess-b")["items"]
         assert [item["id"] for item in items] == ["tie-newer", "tie-older"], items
@@ -399,13 +426,9 @@ def test_recall_pending_budget_admits_greedy_decay_and_drops_the_rest(
         _settle(client, "sess-a")
         by_text = _store_chunks(client)
         # decay ordering: newest (丙) and middle (乙) at 0.9, oldest (甲) at 0.5
-        client.app.state.stores.vector.update_weights(
-            [
-                WeightUpdate(by_text["user: LanceDb " + "丙" * 150], decay_weight=0.9),
-                WeightUpdate(by_text["user: LanceDb " + "乙" * 200], decay_weight=0.9),
-                WeightUpdate(by_text["user: LanceDb " + "甲" * 200], decay_weight=0.5),
-            ]
-        )
+        _declare_decay(client, by_text["user: LanceDb " + "丙" * 150], 0.9)
+        _declare_decay(client, by_text["user: LanceDb " + "乙" * 200], 0.9)
+        _declare_decay(client, by_text["user: LanceDb " + "甲" * 200], 0.5)
         _ingest(client, "sess-b", 4.0, "LanceDb 相关")
         items = _pull(client, "sess-b")["items"]
         assert [item["id"] for item in items] == [by_text["user: LanceDb " + "丙" * 150]], items
@@ -500,7 +523,7 @@ def test_recall_pending_admits_decay_exactly_at_the_focal_floor(recall_config_pa
         _ingest(client, "sess-a", 1.0, "LanceDb 相关内容")
         _settle(client, "sess-a")
         chunk_id = _store_chunks(client)["user: LanceDb 相关内容"]
-        client.app.state.stores.vector.update_weights([WeightUpdate(chunk_id, decay_weight=0.5)])
+        _declare_decay(client, chunk_id, 0.5)
         _ingest(client, "sess-b", 2.0, "LanceDb 相关")
         items = _pull(client, "sess-b")["items"]
         assert len(items) == 1, items
@@ -720,6 +743,7 @@ def _store_pending_pair(client, *, expired_chunk_id: str, fresh_chunk_id: str) -
         )
         embedded = stores.embed.embed(text)
         stores.vector.upsert_chunk(stamp, embedded.dense, embedded.sparse)
+        seed_score(stores.scores, stamp)
 
 
 def test_recall_pending_expired_window_ranks_after_fresh_candidates(

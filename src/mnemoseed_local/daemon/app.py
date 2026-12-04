@@ -1373,6 +1373,7 @@ def create_app(
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         snap: HealthSnapshot = app.state.health
+        stores: Stores = app.state.stores
         elapsed_ms = (time.perf_counter() - snap.started_at) * 1000.0
         readiness = getattr(app.state, "dream_readiness", None)
         return {
@@ -1388,6 +1389,9 @@ def create_app(
                 "hard_missing": snap.hard_missing,
             },
             "dream_route": readiness.status() if readiness is not None else None,
+            # Served, not configured: a split selection whose face failed to
+            # build serves the direct scan, and this reports what is served.
+            "recall": stores.recall_state,
             "capabilities": _capabilities_payload(snap, readiness),
             "process_commit_mb": process_commit_mb(),
         }

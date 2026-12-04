@@ -14,9 +14,15 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
-from mnemoseed_local.config import CONFIG_DIR, DEFAULT_INSTANCE, LAYER_TYPES, Config
+import mnemoseed_local.config as config_module
+from mnemoseed_local.config import (
+    DEFAULT_INSTANCE,
+    LAYER_TYPES,
+    RECALL_PATH_LEGACY,
+    Config,
+)
 from mnemoseed_local.retrieve.readview import ScoreReader
 from mnemoseed_local.storage.ports import (
     CapabilityStartupError,
@@ -69,6 +75,32 @@ class Stores:
     @property
     def graph(self) -> GraphStore:
         return cast(GraphStore, self._primary("graph"))
+
+    @property
+    def recall_path(self) -> str:
+        """The read path the vector store actually serves.
+
+        Never the configured one: a selection that could not engage (a face that
+        will not build) serves the direct scan and must be reported as such.
+        """
+        served = getattr(self.instances["vector"].get(DEFAULT_INSTANCE), "recall_path", None)
+        return served if isinstance(served, str) else RECALL_PATH_LEGACY
+
+    @property
+    def recall_state(self) -> dict[str, Any]:
+        """The read path and the exact-scan face, as the status surface reports them."""
+        store = self.instances["vector"].get(DEFAULT_INSTANCE)
+        driver = getattr(store, "inner", store)
+        path = getattr(driver, "recall_path", RECALL_PATH_LEGACY)
+        state = getattr(driver, "face_state", "off")
+        return {
+            "path": path if isinstance(path, str) else RECALL_PATH_LEGACY,
+            "face": {
+                "state": state if isinstance(state, str) else "off",
+                "failures": int(getattr(driver, "face_failures", 0)),
+                "retry_in_s": float(getattr(driver, "face_retry_in_s", 0.0)),
+            },
+        }
 
     @property
     def meta(self) -> MetaStore:
@@ -144,6 +176,33 @@ def build_stores(config: Config, *, clock: Callable[[], float] | None = None) ->
 
     score_store = ScoreStore(score_db_path(config))
     vector = cast(VectorStore, resolved["vector"][DEFAULT_INSTANCE])
+    attach = getattr(vector, "attach_scores", None)
+    if attach is not None:
+        attach(score_store)
+    select = getattr(vector, "select_recall_path", None)
+    if select is None:
+        if config.recall.path != RECALL_PATH_LEGACY:
+            # A store that cannot serve the requested path must say so: silently
+            # ranking differently from the configuration is the failure mode the
+            # dual-path discipline exists to prevent.
+            logger.warning(
+                "recall path %r requested but vector driver %r cannot serve it; serving %r",
+                config.recall.path,
+                cast(Store, vector).info.name,
+                RECALL_PATH_LEGACY,
+            )
+    else:
+        select(config.recall.path)
+        # The log states what is served, not what was asked for: a split
+        # selection whose face could not be built serves the direct scan.
+        served = getattr(vector, "recall_path", config.recall.path)
+        if served != config.recall.path:
+            logger.warning(
+                "recall path %r configured, %r served (the requested path could not engage)",
+                config.recall.path,
+                served,
+            )
+    logger.info("recall read path: %s", getattr(vector, "recall_path", config.recall.path))
     resolved["vector"][DEFAULT_INSTANCE] = cast(
         Store,
         ScoreReader(
@@ -177,5 +236,7 @@ def score_db_path(config: Config) -> Path:
     """The score database next to the vector layer's directory."""
     spec = config.layer_instances("vector").get(DEFAULT_INSTANCE)
     uri = spec.params.get("uri") if spec is not None else None
-    base = Path(str(uri)).parent if isinstance(uri, str) and uri else CONFIG_DIR
+    # Read the module attribute, never a copy bound at import: the resolved home
+    # is process state a caller may pin (tests, an isolated runtime).
+    base = Path(str(uri)).parent if isinstance(uri, str) and uri else config_module.CONFIG_DIR
     return base / SCORE_DB_NAME

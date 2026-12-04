@@ -23,14 +23,16 @@ import math
 import os
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
+import numpy
 import pyarrow as pa
 from lancedb import connect
 from lancedb.query import ColumnOrdering
 
-from mnemoseed_local.config import CONFIG_DIR
+import mnemoseed_local.config as config_module
+from mnemoseed_local.config import RECALL_PATH_LEGACY, RECALL_PATH_SPLIT, RECALL_PATHS
 from mnemoseed_local.schema.stamp import (
     EXPLICIT_PIN_SOURCE,
     ChunkStamp,
@@ -45,13 +47,29 @@ from mnemoseed_local.storage.ports import (
     Capability,
     ChunkFilter,
     DriverInfo,
+    DynamicRank,
     Page,
     PageResult,
     SearchHit,
     SparseVector,
+    StaticAdmission,
     WeightUpdate,
 )
 from mnemoseed_local.storage.registry import VECTOR_DRIVERS, register
+from mnemoseed_local.storage.score_store import (
+    SCORE_SEED_COMPLETE,
+    ChunkScore,
+    ChunkScores,
+    ScoreSeedIncompleteError,
+    default_decay,
+)
+from mnemoseed_local.storage.vector_face import (
+    FaceRow,
+    VectorFace,
+    face_row_from_columns,
+    rebuild_interval_s,
+)
+from mnemoseed_local.util.process_memory import process_commit_mb
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +82,31 @@ _CAPABILITIES = frozenset(
 )
 
 _DEFAULT_TABLE = "chunks"
-_DEFAULT_URI = CONFIG_DIR / "chunks.lance"
+
 _DENSE_FUSION_WEIGHT = 0.5
+
+
+def _rank_key(hit: SearchHit) -> tuple[float, str]:
+    """Final order: fused similarity desc, then chunk id.
+
+    The id tie-break is what makes the order reproducible: two captures of the
+    same content score identically, and without it the sibling that fills a tied
+    slot would depend on the engine's internal row order.
+    """
+    return (-hit.similarity, hit.chunk.chunk_id)
+
+
+#: Rows per page of a projection scan. Text and vectors never enter an id scan;
+#: a page is a batch, never a bound — the loops below stop on a short page.
+_SCAN_PAGE = 50_000
+
+#: Warning cadence for a split path that fell back to the direct scan.
+_FACE_WARN_INTERVAL_S = 60.0
+
+#: Backoff between face-build retries: doubling from the base, capped. A store
+#: that cannot build must not pay a full rebuild attempt on every single read.
+_FACE_RETRY_BASE_S = 1.0
+_FACE_RETRY_CAP_S = 60.0
 
 
 def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
@@ -122,6 +163,8 @@ class LanceDbEmbeddedStore:
         uri: str | os.PathLike[str] | None = None,
         table_name: str = _DEFAULT_TABLE,
         dimensions: int = 1024,
+        *,
+        clock: Callable[[], float] | None = None,
         **kwargs: Any,
     ) -> None:
         if dimensions <= 0:
@@ -129,7 +172,10 @@ class LanceDbEmbeddedStore:
         self.params: dict[str, Any] = kwargs
         self.dimensions = dimensions
         self.table_name = table_name
-        self._uri = str(os.path.expanduser(str(uri))) if uri is not None else str(_DEFAULT_URI)
+        # Resolved here, not at import: the config home is process state a caller
+        # may pin (tests, an isolated runtime) after this module was imported.
+        default_uri = config_module.CONFIG_DIR / "chunks.lance"
+        self._uri = str(os.path.expanduser(str(uri))) if uri is not None else str(default_uri)
         self._db = connect(self._uri)
         # One store-level lock serializes every mutation. LanceDB serializes
         # writers internally but concurrent commits still collide on the
@@ -137,6 +183,20 @@ class LanceDbEmbeddedStore:
         # single background loop; a single write lock turns that collision storm
         # into an ordered queue. Reads are snapshot-based and safe lock-free.
         self._write_lock = threading.Lock()
+        self._clock = clock if clock is not None else time.monotonic
+        # The exact-scan face and the score link are wired by the factory, never
+        # by the driver's own params: a stack without them serves the legacy
+        # read path and the row-removal paths simply have no score rows to drop.
+        self._recall_path = RECALL_PATH_LEGACY
+        self._scores: ChunkScores | None = None
+        self._face: VectorFace | None = None
+        self._face_version = 0
+        self._face_checked_at = 0.0
+        self._face_warned_at = 0.0
+        self._face_rebuilds = 0
+        self._face_build_failures = 0
+        self._face_retry_at = 0.0
+        self._face_retry_delay_s = _FACE_RETRY_BASE_S
         self._ensure_table()
 
     def capabilities(self) -> frozenset[Capability]:
@@ -161,6 +221,8 @@ class LanceDbEmbeddedStore:
             self._table.merge_insert(
                 "chunk_id"
             ).when_matched_update_all().when_not_matched_insert_all().execute([row])
+            self._face_written([row])
+            self._note_face_version()
 
     def _find_row(self, chunk_id: str) -> dict[str, Any] | None:
         rows = self._table.search().where(f"chunk_id = {_escape(chunk_id)}").limit(1).to_list()
@@ -236,10 +298,15 @@ class LanceDbEmbeddedStore:
             self._table.merge_insert(
                 "chunk_id"
             ).when_matched_update_all().when_not_matched_insert_all().execute(rows)
+            self._face_written(rows)
+            self._note_face_version()
 
     def delete_chunk(self, chunk_id: str) -> None:
         with self._write_lock:
             self._table.delete(f"chunk_id = {_escape(chunk_id)}")
+            self._face_dropped([chunk_id])
+            self._scores_dropped([chunk_id])
+            self._note_face_version()
 
     def mark_consolidated(self, chunk_ids: Sequence[str]) -> None:
         ids = list(chunk_ids)
@@ -248,6 +315,9 @@ class LanceDbEmbeddedStore:
         clause = ", ".join(_escape(cid) for cid in ids)
         with self._write_lock:
             self._table.update(where=f"chunk_id IN ({clause})", values={"consolidated": True})
+            if self._face is not None:
+                self._face.set_consolidated(ids)
+            self._note_face_version()
 
     def purge_range(self, session_id: str, turn_start: int, turn_end: int) -> int:
         where = (
@@ -256,9 +326,18 @@ class LanceDbEmbeddedStore:
             f"AND turn_start <= {_escape(turn_end)} AND turn_end >= {_escape(turn_start)}"
         )
         with self._write_lock:
-            count = int(self._table.count_rows(filter=where))
+            # The predicate is the only id source a delete has, so it is read
+            # once under this lock: a row added between the read and the delete
+            # would otherwise leave a score row behind.
+            removed = [
+                str(row["chunk_id"])
+                for row in self._table.search().where(where).select(["chunk_id"]).to_list()
+            ]
             self._table.delete(where)
-        return count
+            self._face_dropped(removed)
+            self._scores_dropped(removed)
+            self._note_face_version()
+        return len(removed)
 
     def update_weights(self, updates: Sequence[WeightUpdate]) -> None:
         """Batch weight-column updates in ONE merge commit per field signature.
@@ -316,6 +395,7 @@ class LanceDbEmbeddedStore:
                 )
             with self._write_lock:
                 self._table.merge_insert("chunk_id").when_matched_update_all().execute(pa.table(columns))
+                self._note_face_version()
 
     def update_chunk_state(
         self,
@@ -344,6 +424,7 @@ class LanceDbEmbeddedStore:
         if updates_sql:
             with self._write_lock:
                 self._table.update(where=where, values_sql=updates_sql)
+                self._note_face_version()
 
     # ------------------------------------------------------------- reads
 
@@ -352,6 +433,20 @@ class LanceDbEmbeddedStore:
         return self._to_stamp(rows[0]) if rows else None
 
     def search(
+        self,
+        dense: Sequence[float],
+        sparse: SparseVector | None,
+        filter: ChunkFilter,
+        top_k: int,
+    ) -> list[SearchHit]:
+        """Ranked hybrid search over the requested window (read path decides how)."""
+        if self._recall_path == RECALL_PATH_SPLIT:
+            hits = self._split_search(dense, sparse, filter, top_k)
+            if hits is not None:
+                return hits
+        return self._legacy_search(dense, sparse, filter, top_k)
+
+    def _legacy_search(
         self,
         dense: Sequence[float],
         sparse: SparseVector | None,
@@ -373,7 +468,7 @@ class LanceDbEmbeddedStore:
             sparse_sim = self._sparse_similarity(sparse, row) if sparse is not None else None
             score = _fused_similarity(dense_sim, sparse_sim)
             hits.append(SearchHit(chunk=self._to_stamp(row), similarity=float(score)))
-        hits.sort(key=lambda hit: hit.similarity, reverse=True)
+        hits.sort(key=_rank_key)
         return hits[:top_k]
 
     def near_duplicate(
@@ -517,6 +612,398 @@ class LanceDbEmbeddedStore:
 
     async def close(self) -> None:
         """Release the connection (no-op; LanceDB owns no client handle)."""
+
+    # ------------------------------------------------------- recall read path
+
+    @property
+    def recall_path(self) -> str:
+        """The path this store actually serves.
+
+        Never the configured one: a split selection whose face cannot be built
+        serves the direct scan, so it must not report itself as split.
+        """
+        if self._recall_path == RECALL_PATH_SPLIT and self._face is None:
+            return RECALL_PATH_LEGACY
+        return self._recall_path
+
+    @property
+    def face(self) -> VectorFace | None:
+        """The exact-scan face, or ``None`` when it is not serving."""
+        return self._face
+
+    def attach_scores(self, scores: ChunkScores) -> None:
+        """Wire the score store: row removal co-deletes, split ranking reads it."""
+        self._scores = scores
+
+    def select_recall_path(self, path: str) -> None:
+        """Select the read path and build the exact-scan face for ``split``.
+
+        ``split`` refuses a store whose scores have not finished seeding: ranking
+        a partially scored table would rank past rows it cannot weigh, and the
+        refusal has to be loud because that is a data-integrity state, not a
+        performance one.
+
+        A face build failure is not fatal: the split path serves the direct scan
+        (the legacy query) and warns, because a silent empty result would be the
+        worst outcome of this feature. The build is retried on the read path.
+        """
+        if path not in RECALL_PATHS:
+            raise ValueError(f"unknown recall path {path!r}")
+        if path == RECALL_PATH_SPLIT:
+            self._require_complete_scores()
+        self._recall_path = path
+        if path != RECALL_PATH_SPLIT:
+            self._face = None
+            return
+        self._face = self._rebuild_face("startup")
+
+    def _require_complete_scores(self) -> None:
+        """Refuse the split path on a store whose score rows are incomplete.
+
+        An empty vector table has nothing unscored, so the first boot of a fresh
+        home passes; a table with rows and no finished seed does not.
+        """
+        scores = self._scores
+        if scores is None:
+            raise ScoreSeedIncompleteError("the split read path needs a score store and none is attached")
+        rows = int(self._table.count_rows())
+        if rows == 0:
+            return
+        state = scores.seed_state
+        if state == SCORE_SEED_COMPLETE:
+            return
+        logger.error(
+            "refusing the split recall path: score store seed is %r for %d vector rows",
+            state,
+            rows,
+        )
+        raise ScoreSeedIncompleteError(
+            f"score store seed is {state!r} ({scores.count()} score rows) for {rows} vector rows;"
+            " the split read path would rank past unscored rows. Recovery: boot once with"
+            ' [recall] path = "legacy" — the boot seeding resumes and finishes the copy — then'
+            ' set [recall] path = "split" again'
+        )
+
+    @property
+    def face_state(self) -> str:
+        """The exact-scan face's state: ``off``, ``serving`` or ``degraded``.
+
+        ``degraded`` means the split path is selected but the face cannot be
+        built, so recall is serving the direct scan: the status surface reports
+        that, not the configured path.
+        """
+        if self._recall_path != RECALL_PATH_SPLIT:
+            return "off"
+        return "serving" if self._face is not None else "degraded"
+
+    @property
+    def face_failures(self) -> int:
+        """Consecutive face-build failures since the last successful build."""
+        return self._face_build_failures
+
+    @property
+    def face_retry_in_s(self) -> float:
+        """Seconds until the next build attempt (``0`` when none is pending)."""
+        return max(0.0, round(self._face_retry_at - self._clock(), 1))
+
+    @property
+    def face_rebuilds(self) -> int:
+        """Full face builds since this store was opened (diagnostics)."""
+        return self._face_rebuilds
+
+    def _rebuild_face(self, reason: str) -> VectorFace | None:
+        """Build the face from the store; ``None`` when the build fails.
+
+        A failed build is not fatal: the split path serves the direct scan and
+        warns, and the next read retries. Only the first failure of a run is a
+        warning — a store that cannot build would otherwise log once a second.
+        """
+        started = time.perf_counter()
+        before_mb = process_commit_mb()
+        try:
+            face = self._build_face()
+        except Exception:
+            self._face_build_failures += 1
+            self._face_retry_at = self._clock() + self._face_retry_delay_s
+            self._face_retry_delay_s = min(_FACE_RETRY_CAP_S, self._face_retry_delay_s * 2.0)
+            if self._face_build_failures == 1:
+                logger.warning(
+                    "vector face build failed (%s): the split recall path serves the direct scan"
+                    " until a later read can rebuild it",
+                    reason,
+                    exc_info=True,
+                )
+            else:
+                logger.debug("vector face build failed again (%s)", reason, exc_info=True)
+            return None
+        elapsed = time.perf_counter() - started
+        after_mb = process_commit_mb()
+        self._face_rebuilds += 1
+        self._face_build_failures = 0
+        self._face_retry_at = 0.0
+        self._face_retry_delay_s = _FACE_RETRY_BASE_S
+        self._face_version = int(self._table.version)
+        logger.info(
+            "vector face built (%s) in %.2f s: %d rows, %.1f MiB vectors, process commit %s -> %s MB",
+            reason,
+            elapsed,
+            len(face),
+            face.vectors_bytes / (1024.0 * 1024.0),
+            "n/a" if before_mb is None else f"{before_mb:.0f}",
+            "n/a" if after_mb is None else f"{after_mb:.0f}",
+        )
+        return face
+
+    def _split_search(
+        self,
+        dense: Sequence[float],
+        sparse: SparseVector | None,
+        filter: ChunkFilter,
+        top_k: int,
+    ) -> list[SearchHit] | None:
+        """The ordered read path: admit, score, join, gate, truncate, fuse.
+
+        Returns ``None`` when the face cannot serve (missing or too far out of
+        step with the store and unrebuildable), so the caller can fall back.
+        """
+        try:
+            if self._scores is None:
+                # Ranking without the current weights would be ranking on the
+                # frozen column again: serve the direct scan instead of a
+                # result that looks right and is not.
+                self._warn_face_fallback("the split read path has no score store")
+                return None
+            face = self._current_face()
+            if face is None:
+                return None
+            admission = StaticAdmission.from_filter(filter)
+            rank = DynamicRank.from_filter(filter)
+            # 1. static admission: ids only, the vector table's own semantics.
+            ids = self._admitted_ids(admission)
+            if not ids:
+                return []
+            # 2. exact cosine over the admission set (the in-process face).
+            scored = face.rank(ids, numpy.asarray(dense, dtype=numpy.float32))
+            # 3. left join the current scores; a missing row resolves to default.
+            current: dict[str, ChunkScore] = dict(self._scores.get_many(ids))
+            now = time.time()
+            admitted: list[tuple[FaceRow, float]] = []
+            # 4. the dynamic gate over the FULL admission set, before truncation.
+            for row, similarity in scored:
+                state = current.get(row.chunk_id)
+                decay = (
+                    state.decay_weight
+                    if state is not None
+                    else default_decay(
+                        row.confidence,
+                        row.source,
+                        consolidated=row.consolidated,
+                        ingested_at=row.ingested_at,
+                        now=now,
+                    )
+                )
+                if rank.admits(decay, explicit_pin=row.explicit_pin):
+                    admitted.append((row, similarity))
+            # 5. truncate by DENSE similarity to the candidate window.
+            candidates = admitted[: max(top_k * 4, top_k + 50)]
+            if not candidates:
+                return []
+            # 6. fuse sparse inside that window, order by the fused score.
+            rows = self._rows_by_ids([row.chunk_id for row, _ in candidates])
+            hits: list[SearchHit] = []
+            for row, similarity in candidates:
+                stored = rows.get(row.chunk_id)
+                if stored is None:
+                    continue
+                sparse_sim = self._sparse_similarity(sparse, stored) if sparse is not None else None
+                hits.append(
+                    SearchHit(
+                        chunk=self._to_stamp(stored),
+                        similarity=float(_fused_similarity(similarity, sparse_sim)),
+                    )
+                )
+        except Exception:
+            self._warn_face_fallback("the split read path raised", exc_info=True)
+            return None
+        hits.sort(key=_rank_key)
+        return hits[:top_k]
+
+    def _admitted_ids(self, admission: StaticAdmission) -> list[str]:
+        """Step 1: an id-only projection scan under the static admission.
+
+        Ordered by id so a page boundary can never skip or repeat a row: offset
+        paging over an unordered scan has no stable notion of "the next page".
+        """
+        where = self._filter_sql(admission.to_filter())
+        ids: list[str] = []
+        offset = 0
+        while True:
+            page = (
+                self._table.search()
+                .where(where)
+                .select(["chunk_id"])
+                .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+                .limit(_SCAN_PAGE)
+                .offset(offset)
+                .to_list()
+            )
+            ids.extend(str(row["chunk_id"]) for row in page)
+            if len(page) < _SCAN_PAGE:
+                return ids
+            offset += len(page)
+
+    def _rows_by_ids(self, chunk_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Full rows for a known id set (the candidate window)."""
+        if not chunk_ids:
+            return {}
+        clause = ", ".join(_escape(chunk_id) for chunk_id in chunk_ids)
+        rows = self._table.search().where(f"chunk_id IN ({clause})").limit(len(chunk_ids)).to_list()
+        return {str(row["chunk_id"]): row for row in rows}
+
+    # ------------------------------------------------------------- the face
+
+    def _build_face(self) -> VectorFace:
+        """Read every row's vector and admission columns into a new face."""
+        face = VectorFace(dimensions=self.dimensions)
+        entries: list[tuple[FaceRow, numpy.ndarray]] = []
+        offset = 0
+        while True:
+            table = (
+                self._table.search()
+                .select(
+                    [
+                        "chunk_id",
+                        "vector_dense",
+                        "explicit_pin",
+                        "provenance",
+                        "ingested_at",
+                        "consolidated",
+                    ]
+                )
+                .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+                .limit(_SCAN_PAGE)
+                .offset(offset)
+                .to_arrow()
+            )
+            page = table.num_rows
+            if page == 0:
+                break
+            ids = table.column("chunk_id").to_pylist()
+            pins = table.column("explicit_pin").to_pylist()
+            provenance = table.column("provenance").to_pylist()
+            ingested = table.column("ingested_at").to_pylist()
+            consolidated = table.column("consolidated").to_pylist()
+            flat = table.column("vector_dense").combine_chunks().flatten()
+            vectors = numpy.frombuffer(
+                flat.buffers()[1],
+                dtype=numpy.float32,
+                count=len(flat),
+                offset=flat.offset * (flat.type.bit_width // 8),
+            ).reshape(page, self.dimensions)
+            for position in range(page):
+                entries.append(
+                    (
+                        face_row_from_columns(
+                            {
+                                "chunk_id": ids[position],
+                                "explicit_pin": pins[position],
+                                "provenance": provenance[position],
+                                "ingested_at": ingested[position],
+                                "consolidated": consolidated[position],
+                            }
+                        ),
+                        vectors[position],
+                    )
+                )
+            if page < _SCAN_PAGE:
+                break
+            offset += page
+        face.load(entries)
+        return face
+
+    def _note_face_version(self) -> None:
+        """Record that the face is current for the version this write produced."""
+        self._face_version = int(self._table.version)
+
+    def _current_face(self) -> VectorFace | None:
+        """The face, re-checked against the store at most once a second.
+
+        The signal is the pair ``(version, count)`` read from a probe handle: a
+        version bump catches a writer that replaced a row in place (same count),
+        a count bump catches one that added or removed rows. Both are cheap
+        metadata. When either disagrees with what the face was built from, the
+        face rebuilds before it serves.
+
+        A face that could not be built is retried here rather than staying
+        downgraded for the process's lifetime.
+        """
+        face = self._face
+        now = self._clock()
+        if face is not None and now - self._face_checked_at < rebuild_interval_s():
+            return face
+        if face is None:
+            if self._recall_path != RECALL_PATH_SPLIT or now < self._face_retry_at:
+                return None
+            self._face = self._rebuild_face("retry after a failed build")
+            if self._face is not None:
+                self._face_checked_at = now
+            return self._face
+        try:
+            # The serving handle keeps the version it opened, so its own pair is
+            # this process's last write. A probe handle reads the store's current
+            # one; only a mismatch is worth adopting, because that is the moment
+            # the serving handle becomes a stale view of the dataset. LanceDB
+            # tables hold no independent OS resource (no close to call), so a
+            # probe is bounded by living exactly as long as this check unless it
+            # is adopted; the adopted one replaces the previous reference.
+            probe = self._db.open_table(self.table_name)
+            version = int(probe.version)
+            rows = int(probe.count_rows())
+        except Exception:
+            self._warn_face_fallback("the vector store could not be checked", exc_info=True)
+            return None
+        # Only a successful probe may advance the throttle: a check that could
+        # not run is not a check.
+        self._face_checked_at = now
+        if version == self._face_version and rows == len(face):
+            return face
+        self._table = probe
+        self._face = self._rebuild_face(
+            f"store moved (version {self._face_version}->{version}, rows {len(face)}->{rows})"
+        )
+        return self._face
+
+    def _warn_face_fallback(self, reason: str, *, exc_info: bool = False) -> None:
+        now = self._clock()
+        if now - self._face_warned_at < _FACE_WARN_INTERVAL_S:
+            return
+        self._face_warned_at = now
+        logger.warning("%s: recall serves the direct scan instead", reason, exc_info=exc_info)
+
+    def _face_written(self, rows: Sequence[dict[str, Any]]) -> None:
+        """Record rows this store just wrote, so no rebuild is needed for them."""
+        face = self._face
+        if face is None or not rows:
+            return
+        face.add(
+            [(self._face_row(row), numpy.asarray(row["vector_dense"], dtype=numpy.float32)) for row in rows]
+        )
+
+    def _face_dropped(self, chunk_ids: Sequence[str]) -> None:
+        face = self._face
+        if face is None or not chunk_ids:
+            return
+        face.discard([str(chunk_id) for chunk_id in chunk_ids])
+
+    def _scores_dropped(self, chunk_ids: Sequence[str]) -> None:
+        """Remove the score rows of chunks this store just removed."""
+        if self._scores is None or not chunk_ids:
+            return
+        self._scores.delete_scores([str(chunk_id) for chunk_id in chunk_ids])
+
+    @staticmethod
+    def _face_row(row: dict[str, Any]) -> FaceRow:
+        return face_row_from_columns(row)
 
     # ------------------------------------------------------------ schema
 

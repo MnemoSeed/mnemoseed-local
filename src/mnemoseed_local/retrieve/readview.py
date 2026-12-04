@@ -221,6 +221,12 @@ class ScoreReader:
     def scores(self) -> ScoreStore:
         return self._scores
 
+    @property
+    def recall_path(self) -> str | None:
+        """The served read path of the inner store (``None`` when it has none)."""
+        served = getattr(self._inner, "recall_path", None)
+        return served if isinstance(served, str) else None
+
     # ------------------------------------------------------------ the overlay
 
     def _overlaid(self, stamps: Sequence[ChunkStamp], batch: int) -> list[ChunkStamp]:

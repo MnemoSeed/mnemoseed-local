@@ -56,6 +56,19 @@ def _clear_registries():
         registry.clear()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_config_home(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """Point the resolved config home at this test's temp directory.
+
+    ``_full_config`` builds fake drivers without a ``uri``, so the factory
+    resolves the vector layer (and the score database beside it) from
+    ``CONFIG_DIR``: an unpinned home would create those stores in the installed
+    runtime.
+    """
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", tmp_path / "config.toml")
+
+
 class FakeVector(VectorStore):
     info = DriverInfo(name="fake_vector", capabilities=FULL_VECTOR)
 
