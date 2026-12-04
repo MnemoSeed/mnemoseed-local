@@ -506,6 +506,48 @@ def test_a_healthy_migrated_home_keeps_capturing_past_the_snapshot(
     assert after == before, "reporting already-migrated must not touch anything"
 
 
+def test_a_healthy_migrated_home_that_was_emptied_still_reports_already_migrated(
+    work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Deleting every chunk on purpose is not wreckage; both verbs stay out of the way."""
+    from mnemoseed_local.cli import main
+
+    home = _cli_home(work, monkeypatch)
+    assert main(["migrate"]) == 0
+    capsys.readouterr()
+    live = home.open()
+    for index in range(_ROWS):
+        live.delete_chunk(f"c{index}")
+    assert live.row_count == 0
+    before = _tree_digest(home.uri), _score_digest(home.score_db), _tree_digest(home.targets().snapshot_dir)
+
+    assert main(["migrate"]) == 0
+    assert "already migrated" in capsys.readouterr().out.lower()
+    assert main(["migrate", "--dry-run"]) == 0
+    assert "already migrated" in capsys.readouterr().out.lower()
+
+    after = _tree_digest(home.uri), _score_digest(home.score_db), _tree_digest(home.targets().snapshot_dir)
+    assert after == before, "an already-migrated home must not be told to restore anything"
+
+
+def test_an_empty_snapshot_directory_does_not_print_a_copy_that_is_not_there(work: Path) -> None:
+    """The remedy names a copy that exists, or says nothing at all."""
+    home = _legacy_home(work)
+    snapshot = home.targets().snapshot_dir
+    snapshot.mkdir(parents=True)
+    (snapshot / "notes.txt").write_text("no dataset here", encoding="utf-8")
+    for index in range(_ROWS):
+        home.open().delete_chunk(f"c{index}")
+
+    with pytest.raises(MigrationError) as refused:
+        plan_migration(home.targets())
+
+    message = str(refused.value)
+    assert "holds no rows" in message
+    assert "To roll back" not in message
+    assert str(snapshot / home.uri.name) not in message
+
+
 def test_an_existing_snapshot_is_named_with_the_step_that_uses_it(work: Path) -> None:
     """Every refusal that names the snapshot also says how to take it back."""
     home = _legacy_home(work)

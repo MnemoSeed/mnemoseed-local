@@ -260,34 +260,27 @@ def _score_state(score_db: Path) -> tuple[int | None, str | None]:
 def plan_migration(targets: MigrationTargets) -> MigrationPlan:
     """Report rows, target paths and estimated bytes; touch nothing.
 
-    Refuses the states a rebuild must never touch: a dataset with no rows (there
-    is nothing to migrate), and — while a rebuild is still ahead — a dataset
-    whose row count no longer matches the snapshot taken before it (the copy, not
-    the shrunken dataset, is the truth).
-
-    The count comparison belongs to the retry, not to a dataset that already went
-    through the rebuild: that dataset keeps capturing chunks, so its row count
-    drifting past the snapshot is the normal state of a healthy home.
+    A dataset that has already been rebuilt short-circuits here: its plan comes
+    back marked already-migrated and no refusal is evaluated for it. There is no
+    rebuild ahead of such a dataset, its snapshot is a historical rollback point,
+    and a live home is entitled to outgrow that snapshot or to be emptied on
+    purpose — so every guard that would advise a destructive recovery is reached
+    only while a rebuild is actually pending.
     """
+    plan = _assemble_plan(targets)
+    if not plan.already_migrated:
+        _refuse_unsafe_retry(plan)
+    return plan
+
+
+def _assemble_plan(targets: MigrationTargets) -> MigrationPlan:
+    """The plan's facts: rows, paths, sizes, and how far the split has come."""
     uri = Path(targets.vector.uri)
     present = tuple(targets.vector.score_columns_present)
-    already_migrated = not present
     rows = int(targets.vector.row_count)
     snapshot_dir = Path(targets.snapshot_dir)
     snapshot_present = snapshot_dir.is_dir()
     snapshot_rows = _count_snapshot_rows(targets, snapshot_dir) if snapshot_present else None
-    if rows == 0:
-        remedy = f" {restore_instruction(uri, snapshot_dir)}" if snapshot_present else ""
-        raise MigrationError(
-            f"{uri} holds no rows: there is nothing to migrate, and a daemon started on it would"
-            f" come up with no memories.{remedy}"
-        )
-    if not already_migrated and snapshot_present and snapshot_rows is not None and snapshot_rows != rows:
-        raise MigrationError(
-            f"{uri} holds {rows:,} rows but the pre-migration snapshot {snapshot_dir} holds"
-            f" {snapshot_rows:,}: the dataset no longer matches the copy taken before it."
-            f" {restore_instruction(uri, snapshot_dir)}"
-        )
     score_rows, seed_state = _score_state(targets.score_db)
     dataset_bytes = _tree_bytes(uri) if uri.exists() else 0
     score_bytes = (_tree_bytes(targets.score_db) if targets.score_db.is_file() else 0) + sum(
@@ -306,7 +299,7 @@ def plan_migration(targets: MigrationTargets) -> MigrationPlan:
         score_rows=score_rows,
         seed_state=seed_state,
         drop_columns=present,
-        already_migrated=already_migrated,
+        already_migrated=not present,
         vector_schema_version=int(targets.vector.vector_schema_version),
         dataset_bytes=dataset_bytes,
         reclaim_bytes=rows * SCORE_COLUMN_BYTES,
@@ -315,6 +308,33 @@ def plan_migration(targets: MigrationTargets) -> MigrationPlan:
         snapshot_present=snapshot_present,
         snapshot_rows=snapshot_rows,
     )
+
+
+def _refuse_unsafe_retry(plan: MigrationPlan) -> None:
+    """Refuse a rebuild the dataset's state cannot support, and say how to recover.
+
+    Reached only while a rebuild is still pending: a dataset with no rows has
+    nothing to migrate, and one whose count no longer matches the snapshot was
+    changed after the copy was taken, so the copy — not the changed dataset — is
+    the truth. The remedy names a copy that exists, or says nothing: printing a
+    path to a snapshot that holds no dataset sends the operator nowhere.
+    """
+    remedy = (
+        f" {restore_instruction(plan.vector_uri, plan.snapshot_dir)}"
+        if plan.snapshot_rows is not None
+        else ""
+    )
+    if plan.rows == 0:
+        raise MigrationError(
+            f"{plan.vector_uri} holds no rows: there is nothing to migrate, and a daemon started"
+            f" on it would come up with no memories.{remedy}"
+        )
+    if plan.snapshot_present and plan.snapshot_rows is not None and plan.snapshot_rows != plan.rows:
+        raise MigrationError(
+            f"{plan.vector_uri} holds {plan.rows:,} rows but the pre-migration snapshot"
+            f" {plan.snapshot_dir} holds {plan.snapshot_rows:,}: the dataset no longer matches"
+            f" the copy taken before it.{remedy}"
+        )
 
 
 def _fire(inject: Callable[[str], None] | None, stage: str) -> None:

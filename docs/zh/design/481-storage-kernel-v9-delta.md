@@ -14,6 +14,7 @@
 - **计数对计数**：快照存在时，用快照自己的数据集行数（`count_dataset`）与运行时的行数比对；不等即拒绝，`plan_migration`（含 `--dry-run`）与正式运行同一道门。
 - **`_verify_post` 对齐快照**：重建后的行数必须等于**快照复制时的行数**（`_take_snapshot` 的返回值），不是运行时的 `plan.rows`。
 - **恢复步骤写进输出**：凡是提到快照的地方都给出机械步骤——「停 daemon，删 `<uri>`，把 `<snapshot>/<dataset>` 拷回原位」（`restore_instruction`），README 同步写明。
+- **已重建即短路**：`plan_migration` 先判「已重建」，是则直接返回 `already_migrated=True` 的 plan 并**不评估任何劝退守卫**（0 行、快照/运行行数不符、存在快照的拒绝），因此健康的重建后 home 不会因「继续捕获」或「用户主动删空」而被劝去恢复快照；所有劝退守卫都活在这个判断之后（`_refuse_unsafe_retry` 只对未重建的数据集调用）。第三轮 QA 两次证明同一类缺陷（计数守卫、0 行守卫），本行固定的是规则而非单点。
 
 ## R35（IMPORTANT）— 覆盖门要有自己的 oracle：短投影必须变红
 
