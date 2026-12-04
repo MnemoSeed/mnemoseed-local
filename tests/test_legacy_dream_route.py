@@ -44,7 +44,6 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", config_path)
     monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", base)
     monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", config_path)
-    monkeypatch.setattr("mnemoseed_local.storage.drivers.sqlite_meta.CONFIG_DIR", base)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     return SimpleNamespace(base=base, path=config_path, port=_spare_port())
 

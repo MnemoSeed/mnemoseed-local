@@ -161,14 +161,15 @@ _SCAN_PAGE_LIMIT = 50
 
 # B2.1 T2 survivor reads: the floor is applied in process at current weights, so
 # the readers walk the newest rows of their filtered set and stop as soon as
-# they hold _SCAN_PAGE_LIMIT survivors. The walk is exact — a survivor is never
-# skipped, however faded the rows above it are — and its page size widens after
-# the first few reads so a long faded run costs a handful of scans instead of
-# one per page. _SCAN_MAX_ROWS is the hard stop for a store where nothing
-# survives: without it a fully faded corpus would walk every row on every
-# prompt.
+# they hold _SCAN_PAGE_LIMIT survivors. The page size widens after the first few
+# reads so a long faded run costs a handful of scans instead of one per page.
+# The walk is bounded by wall-clock time, never by rows: a walk of 4,000 rows
+# cost 8.02 s (≈2.0 ms per row) on the fragmented corpus, and the /ingest ack
+# awaits two of these walks inside a 30 s client budget. _SURVIVOR_SCAN_BUDGET_S
+# bounds one walk at ≈750 rows, so the pair sits at ≈3 s. A row cap would add
+# nothing: it drops rows in the fast case, where time is not the constraint.
 _SCAN_WIDEN_AFTER = 4
-_SCAN_MAX_ROWS = 4_000
+_SURVIVOR_SCAN_BUDGET_S = 1.5
 
 # Bounded per-session window scan: the exact first/latest over a session's
 # rows. A scan that returns the limit may have missed older rows, so the
@@ -2189,7 +2190,13 @@ class MemoryService:
             break
         return items, self._non_focal_count(profile_id, session_id, query_folded, seen)
 
-    def _survivor_page(self, filter: ChunkFilter, floor: float) -> list[ChunkStamp]:
+    def _survivor_page(
+        self,
+        filter: ChunkFilter,
+        floor: float,
+        *,
+        clock: Callable[[], float] | None = None,
+    ) -> list[ChunkStamp]:
         """The newest survivors of a filtered read, at CURRENT weights.
 
         The decay floor is applied here rather than in the storage filter: the
@@ -2197,13 +2204,21 @@ class MemoryService:
         reinforcement, so filtering on it would both admit faded rows and hide
         reinforced ones.
 
-        The walk is newest-first and exact: it reads pages of the filtered set,
-        keeps the rows whose CURRENT weight clears ``floor``, and stops as soon
-        as it holds ``_SCAN_PAGE_LIMIT`` survivors — so the result is the newest
-        ``_SCAN_PAGE_LIMIT`` survivors of the whole filtered set, however faded
-        the rows above them are. The page size widens after
-        ``_SCAN_WIDEN_AFTER`` reads, and ``_SCAN_MAX_ROWS`` is the named hard
-        stop for a store where nothing survives.
+        The walk reads the filtered set newest-first — ``ingested_at``
+        descending, then ``chunk_id`` ascending, so rows sharing one timestamp
+        page in one fixed order and the selection never depends on the page
+        size — keeps the rows whose CURRENT weight clears ``floor``, and stops
+        as soon as it holds ``_SCAN_PAGE_LIMIT`` survivors. The page size widens
+        after ``_SCAN_WIDEN_AFTER`` reads.
+
+        The bound is ``_SURVIVOR_SCAN_BUDGET_S`` of wall-clock time, checked
+        after each page, so the walk may overrun by one page read. ``clock`` is
+        that wall-clock source (monotonic by default). It is a lossy bound and
+        this is exactly what it loses: a walk that expires returns the survivors
+        it has already read, so every survivor below the rows it reached is
+        DROPPED from this read — the result can be short of ``_SCAN_PAGE_LIMIT``,
+        or empty, while qualifying rows exist further down. The walk logs what
+        it dropped; no survivor among the rows it did read is ever dropped.
 
         Building a vector predicate out of the surviving id set instead is what
         made one read cost tens of seconds on a fragmented table (≈10.4k ids at
@@ -2211,17 +2226,15 @@ class MemoryService:
         """
         if filter.chunk_ids:
             raise ValueError("a survivor page never combines with an id restriction")
+        elapsed_clock = clock if clock is not None else time.monotonic
         static = replace(filter, min_decay=0.0, pin_min_decay=None)
         survivors: list[ChunkStamp] = []
         offset = 0
         limit = _SCAN_PAGE_LIMIT
         reads = 0
-        while offset < _SCAN_MAX_ROWS and len(survivors) < _SCAN_PAGE_LIMIT:
-            batch = list(
-                self._stores.vector.list_chunks(
-                    static, Page(offset, min(limit, _SCAN_MAX_ROWS - offset))
-                ).items
-            )
+        started = elapsed_clock()
+        while len(survivors) < _SCAN_PAGE_LIMIT:
+            batch = list(self._stores.vector.list_chunks(static, Page(offset, limit)).items)
             survivors.extend(chunk for chunk in batch if chunk.decay_weight >= floor)
             if len(batch) < limit:
                 break
@@ -2229,6 +2242,18 @@ class MemoryService:
             reads += 1
             if reads >= _SCAN_WIDEN_AFTER:
                 limit *= 2
+            if elapsed_clock() - started >= _SURVIVOR_SCAN_BUDGET_S:
+                logger.warning(
+                    "survivor walk stopped at its %.1f s budget after %d rows with %d of %d "
+                    "survivors below the decay floor %.2f: survivors past this point are dropped "
+                    "from this read",
+                    _SURVIVOR_SCAN_BUDGET_S,
+                    offset,
+                    len(survivors),
+                    _SCAN_PAGE_LIMIT,
+                    floor,
+                )
+                break
         return survivors[:_SCAN_PAGE_LIMIT]
 
     def _non_focal_count(

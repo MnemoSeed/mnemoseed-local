@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 import numpy as np
 
-from mnemoseed_local.config import CONFIG_DIR
+import mnemoseed_local.config as config_module
 from mnemoseed_local.storage.ports import (
     Capability,
     DriverInfo,
@@ -125,7 +125,9 @@ class BgeM3OnnxEmbedder:
         self.params: dict[str, Any] = kwargs
         self.dimension = dimension
         self.max_length = max_length
-        default_dir = CONFIG_DIR / "models" / "bge-m3"
+        # Read live, never a copy bound at import: the config home is process
+        # state a caller may pin (tests, an isolated runtime).
+        default_dir = config_module.CONFIG_DIR / "models" / "bge-m3"
         self._dir = Path(os.path.expanduser(str(model_dir))) if model_dir else default_dir
         self._dir.mkdir(parents=True, exist_ok=True)
         self._encoder_repo = encoder_repo

@@ -24,7 +24,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from mnemoseed_local.config import CONFIG_DIR
+import mnemoseed_local.config as config_module
 from mnemoseed_local.schema.graph import (
     Edge,
     GraphNode,
@@ -288,7 +288,9 @@ class SqliteGraphDriver:
     )
 
     def __init__(self, path: str | os.PathLike[str] | None = None, **kwargs: Any) -> None:
-        default_path = CONFIG_DIR / "graph.db"
+        # Read live, never a copy bound at import: the config home is process
+        # state a caller may pin (tests, an isolated runtime).
+        default_path = config_module.CONFIG_DIR / "graph.db"
         self.params: dict[str, Any] = kwargs
         self._path = Path(os.path.expanduser(str(path))) if path is not None else default_path
         if kwargs:

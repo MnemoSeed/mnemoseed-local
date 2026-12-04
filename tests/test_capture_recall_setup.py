@@ -53,14 +53,13 @@ CUSTOM_EMBED_CONFIG = (
 def cli_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".mnemoseed-local"
     home.mkdir(parents=True)
-    # cli.py binds its own CONFIG_DIR/CONFIG_PATH at import time while
-    # load_config() and the bge-m3 driver each read their own module-level
-    # bindings, so every namespace must be patched to the same hermetic home.
+    # cli.py binds its own CONFIG_DIR/CONFIG_PATH at import time, so its
+    # namespace is patched too; load_config() and every storage driver read the
+    # config module live, at construction.
     monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", home)
     monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", home / "config.toml")
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
-    monkeypatch.setattr("mnemoseed_local.storage.drivers.bge_m3_onnx.CONFIG_DIR", home)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     return home
 
