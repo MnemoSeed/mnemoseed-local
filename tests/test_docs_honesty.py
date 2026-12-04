@@ -184,6 +184,13 @@ def test_documented_migration_commands_match_the_cli_parser() -> None:
     assert "migration-snapshot" in README
 
 
+def test_readme_states_the_two_consequences_of_migrating() -> None:
+    """The config the home needs afterwards, and why the store outruns the copy."""
+    assert '[recall] path = "split"' in README
+    assert "split-only" in README
+    assert "intentionally left newer" in README
+
+
 def test_zh_mvp_does_not_claim_manual_only_dream() -> None:
     assert "dream --once（手动）" not in ZH_MVP
 

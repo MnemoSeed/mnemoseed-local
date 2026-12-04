@@ -436,8 +436,9 @@ def test_the_snapshot_is_a_faithful_copy_of_the_pre_migration_state(work: Path) 
 def test_the_second_run_refuses_to_replace_the_snapshot(work: Path) -> None:
     """The QA probe: an emptied dataset under an intact snapshot must be refused.
 
-    A rebuild of the empty shell would print "migrated", overwrite the only copy
-    of the four rows, and leave the operator with nothing to roll back to.
+    A rebuild of the empty shell would print "migrated" and leave the operator
+    with nothing to roll back to, so the refusal names the step that uses the
+    snapshot instead of only stating that the dataset is empty.
     """
     home = _legacy_home(work)
     run_migration(home.targets())
@@ -449,23 +450,60 @@ def test_the_second_run_refuses_to_replace_the_snapshot(work: Path) -> None:
     with pytest.raises(MigrationError) as refused:
         run_migration(home.targets())
 
-    assert "holds no rows" in str(refused.value)
+    message = str(refused.value)
+    assert "holds no rows" in message
+    assert "no memories" in message
+    assert "To roll back" in message
+    assert str(home.targets().snapshot_dir / home.uri.name) in message
     assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
 
 
-def test_a_dataset_that_shrank_under_a_snapshot_is_refused(work: Path) -> None:
-    """A live count that no longer matches the snapshot is not the truth."""
+def test_a_dataset_that_shrank_before_the_rebuild_is_refused(work: Path) -> None:
+    """The retry contract: a live count that no longer matches the copy is refused.
+
+    The snapshot exists and the dataset has not been rebuilt, so the missing row
+    is not "new captures": the copy, not the shrunken dataset, is the truth.
+    """
     home = _legacy_home(work)
-    run_migration(home.targets())
+    with pytest.raises(MigrationFailedError):
+        run_migration(home.targets(), inject=_fail_at("verify"))
     snapshot_before = _tree_digest(home.targets().snapshot_dir)
+    assert home.open().vector_schema_version == 1
     home.open().delete_chunk("c2")
 
     with pytest.raises(MigrationError) as refused:
         plan_migration(home.targets())
 
-    assert "no longer matches the copy taken before it" in str(refused.value)
-    assert "roll back" in str(refused.value)
+    message = str(refused.value)
+    assert "no longer matches the copy taken before it" in message
+    assert str(home.uri) in message
+    assert str(home.targets().snapshot_dir / home.uri.name) in message
+    assert "To roll back" in message
     assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
+
+
+def test_a_healthy_migrated_home_keeps_capturing_past_the_snapshot(
+    work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """New chunks after the rebuild are not a mismatch; both verbs say so and do nothing."""
+    from mnemoseed_local.cli import main
+
+    home = _cli_home(work, monkeypatch)
+    assert main(["migrate"]) == 0
+    capsys.readouterr()
+    # One ordinary capture: the dataset outgrows the snapshot, as any live home does.
+    live = home.open()
+    live.upsert_chunk(_stamp(9), _dense(3), None)
+    assert live.row_count == _ROWS + 1
+    before = _tree_digest(home.uri), _score_digest(home.score_db), _tree_digest(home.targets().snapshot_dir)
+
+    assert main(["migrate"]) == 0
+    assert "already migrated" in capsys.readouterr().out.lower()
+    assert main(["migrate", "--dry-run"]) == 0
+    assert "already migrated" in capsys.readouterr().out.lower()
+
+    after = _tree_digest(home.uri), _score_digest(home.score_db), _tree_digest(home.targets().snapshot_dir)
+    assert after == before, "reporting already-migrated must not touch anything"
 
 
 def test_an_existing_snapshot_is_named_with_the_step_that_uses_it(work: Path) -> None:

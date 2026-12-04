@@ -119,6 +119,12 @@ It is a maintenance verb and a one-way one.
    identity. If a snapshot already exists it refuses rather than overwrite it:
    pass `--replace-snapshot` to state that intent.
 
+The home becomes split-only: the daemon needs `[recall] path = "split"` in
+`config.toml`, because the direct-scan path reads its decay floor from a column
+the rebuild removed. `scores.db` is intentionally left newer than the
+`migration-snapshot/` copy: it is the current state, the snapshot is the bytes at
+the moment of the rebuild.
+
 To roll back by hand: stop the daemon, delete `chunks.lance`, and copy
 `migration-snapshot/chunks.lance` back into its place.
 
