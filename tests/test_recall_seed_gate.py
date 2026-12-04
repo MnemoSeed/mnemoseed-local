@@ -137,3 +137,18 @@ def test_a_rewritten_score_row_keeps_the_seed_gate_satisfied(seeded: tuple[Store
     stores.vector.inner.select_recall_path("split")  # type: ignore[attr-defined]
 
     assert stores.recall_path == "split"
+
+
+def test_the_refusal_names_the_recovery(seeded: tuple[Stores, object]) -> None:
+    """A refusal an operator cannot act on is a wall, not a gate."""
+    stores, _stamps = seeded
+    stores.scores._conn().execute(  # noqa: SLF001 - fixture surgery
+        "UPDATE score_meta SET value = 'running' WHERE key = 'seed_state'"
+    )
+
+    with pytest.raises(ScoreSeedIncompleteError) as refused:
+        stores.vector.inner.select_recall_path("split")  # type: ignore[attr-defined]
+
+    message = str(refused.value)
+    assert 'boot once with [recall] path = "legacy"' in message
+    assert 'path = "split" again' in message

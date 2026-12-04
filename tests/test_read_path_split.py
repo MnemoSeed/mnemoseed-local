@@ -317,3 +317,21 @@ def test_the_admission_scan_pages_in_a_deterministic_order(stack: _Stack, monkey
 
     assert len(ids) == 30
     assert ids == sorted(ids)
+
+
+def test_equal_fused_scores_order_by_chunk_id_on_both_paths(stack: _Stack) -> None:
+    """The tie-break is what makes the order reproducible across engines.
+
+    Two rows with the same vector and the same (absent) sparse leg score
+    identically; inserted newest-id-last, so any order that follows insertion
+    returns them the other way round.
+    """
+    for chunk_id in ("tie-b", "tie-a"):
+        stack.store.upsert_chunk(_stamp(chunk_id), _vector(0.5), None)
+        seed_scores(stack.scores, [_stamp(chunk_id)])
+
+    for path in ("legacy", "split"):
+        stack.select(path)
+        hits = stack.search(top_k=2)
+        assert _ids(hits) == ["tie-a", "tie-b"], f"{path} did not tie-break by chunk id"
+        assert hits[0].similarity == hits[1].similarity

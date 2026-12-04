@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import mnemoseed_local.config as config_module
 from mnemoseed_local.config import RECALL_PATH_LEGACY, RECALL_PATH_SPLIT
 
 _CONFIG_TEMPLATE = """preset = "embedded"
@@ -89,23 +90,89 @@ def _write_config(home: Path, path: str) -> None:
     )
 
 
+def pin_config_home(home: Path) -> tuple[Path, Path, str | None]:
+    """Point the config module at ``home``; return what it pointed at before.
+
+    The config module resolves its home at import time, so setting the
+    environment afterwards changes nothing: these module attributes are the
+    resolution the loader actually reads.
+    """
+    previous = (
+        config_module.CONFIG_DIR,
+        config_module.CONFIG_PATH,
+        os.environ.get("MNEMOSEED_LOCAL_HOME"),
+    )
+    config_module.CONFIG_DIR = home
+    config_module.CONFIG_PATH = home / "config.toml"
+    os.environ["MNEMOSEED_LOCAL_HOME"] = str(home)
+    return previous
+
+
+def restore_config_home(previous: tuple[Path, Path, str | None]) -> None:
+    """Undo :func:`pin_config_home`: a harness is a guest in the process."""
+    config_module.CONFIG_DIR, config_module.CONFIG_PATH, environment = previous
+    if environment is None:
+        os.environ.pop("MNEMOSEED_LOCAL_HOME", None)
+    else:
+        os.environ["MNEMOSEED_LOCAL_HOME"] = environment
+
+
+def load_home_config(home: Path) -> Any:
+    """Load the config of ``home``, pinned for the duration of the load."""
+    pin_config_home(home)
+    return config_module.load_config()
+
+
+def require_isolated(config: Any, home: Path) -> Path:
+    """Refuse a config whose vector store is not inside ``home``.
+
+    A measurement that silently opens the installed runtime is worse than a
+    failed run: it publishes numbers about the wrong corpus and writes to a
+    directory development never touches.
+    """
+    spec = config.layer_instances("vector").get("main")
+    uri = spec.params.get("uri") if spec is not None else None
+    if not isinstance(uri, str) or not uri:
+        raise RuntimeError(f"refusing to measure: {home} declares no vector uri")
+    resolved = Path(uri).resolve()
+    if not resolved.is_relative_to(home.resolve()):
+        raise RuntimeError(
+            f"refusing to measure: the resolved vector store {resolved} is outside the given home"
+            f" {home} — the config was resolved from the installed runtime"
+        )
+    return resolved
+
+
 def run(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
     """Measure both read paths over one corpus copy and return the report."""
+    home = home.resolve()
     _write_config(home, RECALL_PATH_LEGACY)
-    os.environ["MNEMOSEED_LOCAL_HOME"] = str(home)
+    previous = pin_config_home(home)
+    try:
+        return _run_pinned(home, queries=queries, repeats=repeats)
+    finally:
+        restore_config_home(previous)
 
+
+def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
+    """The measurement itself, with the config home already pinned to ``home``."""
     import numpy
 
-    from mnemoseed_local.config import load_config
     from mnemoseed_local.daemon.memory import MemoryService
     from mnemoseed_local.storage.factory import build_stores
     from mnemoseed_local.storage.ports import ChunkFilter, Page
 
-    config = load_config()
+    config = config_module.load_config()
+    resolved_uri = require_isolated(config, home)
     stores = build_stores(config)
     driver = stores.vector.inner  # type: ignore[attr-defined]
     scores = stores.scores
     rows = int(driver._table.count_rows())
+    # Printed before any timing: the numbers below describe this store.
+    print(
+        f"measuring home={home} vector={resolved_uri} rows={rows}",
+        file=sys.stderr,
+    )
 
     if scores.seed_state != "complete":
         source = stores.score_source
@@ -113,7 +180,12 @@ def run(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
             raise RuntimeError("this vector driver cannot project the score columns")
         scores.seed(source)
 
-    report: dict[str, Any] = {"home": str(home), "rows": rows, "table_version": int(driver._table.version)}
+    report: dict[str, Any] = {
+        "home": str(home),
+        "vector_uri": str(resolved_uri),
+        "rows": rows,
+        "table_version": int(driver._table.version),
+    }
 
     started = time.perf_counter()
     driver.select_recall_path(RECALL_PATH_SPLIT)

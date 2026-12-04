@@ -102,6 +102,11 @@ _SCAN_PAGE = 50_000
 #: Warning cadence for a split path that fell back to the direct scan.
 _FACE_WARN_INTERVAL_S = 60.0
 
+#: Backoff between face-build retries: doubling from the base, capped. A store
+#: that cannot build must not pay a full rebuild attempt on every single read.
+_FACE_RETRY_BASE_S = 1.0
+_FACE_RETRY_CAP_S = 60.0
+
 
 def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
     """The store-level fused similarity with the gated dense floor (prd-448
@@ -186,6 +191,8 @@ class LanceDbEmbeddedStore:
         self._face_warned_at = 0.0
         self._face_rebuilds = 0
         self._face_build_failures = 0
+        self._face_retry_at = 0.0
+        self._face_retry_delay_s = _FACE_RETRY_BASE_S
         self._ensure_table()
 
     def capabilities(self) -> frozenset[Capability]:
@@ -667,9 +674,33 @@ class LanceDbEmbeddedStore:
             rows,
         )
         raise ScoreSeedIncompleteError(
-            f"score store seed is {state!r} for {rows} vector rows; the split read path "
-            "would rank past unscored rows"
+            f"score store seed is {state!r} ({scores.count()} score rows) for {rows} vector rows;"
+            " the split read path would rank past unscored rows. Recovery: boot once with"
+            ' [recall] path = "legacy" — the boot seeding resumes and finishes the copy — then'
+            ' set [recall] path = "split" again'
         )
+
+    @property
+    def face_state(self) -> str:
+        """The exact-scan face's state: ``off``, ``serving`` or ``degraded``.
+
+        ``degraded`` means the split path is selected but the face cannot be
+        built, so recall is serving the direct scan: the status surface reports
+        that, not the configured path.
+        """
+        if self._recall_path != RECALL_PATH_SPLIT:
+            return "off"
+        return "serving" if self._face is not None else "degraded"
+
+    @property
+    def face_failures(self) -> int:
+        """Consecutive face-build failures since the last successful build."""
+        return self._face_build_failures
+
+    @property
+    def face_retry_in_s(self) -> float:
+        """Seconds until the next build attempt (``0`` when none is pending)."""
+        return max(0.0, round(self._face_retry_at - self._clock(), 1))
 
     @property
     def face_rebuilds(self) -> int:
@@ -689,6 +720,8 @@ class LanceDbEmbeddedStore:
             face = self._build_face()
         except Exception:
             self._face_build_failures += 1
+            self._face_retry_at = self._clock() + self._face_retry_delay_s
+            self._face_retry_delay_s = min(_FACE_RETRY_CAP_S, self._face_retry_delay_s * 2.0)
             if self._face_build_failures == 1:
                 logger.warning(
                     "vector face build failed (%s): the split recall path serves the direct scan"
@@ -703,6 +736,8 @@ class LanceDbEmbeddedStore:
         after_mb = process_commit_mb()
         self._face_rebuilds += 1
         self._face_build_failures = 0
+        self._face_retry_at = 0.0
+        self._face_retry_delay_s = _FACE_RETRY_BASE_S
         self._face_version = int(self._table.version)
         logger.info(
             "vector face built (%s) in %.2f s: %d rows, %.1f MiB vectors, process commit %s -> %s MB",
@@ -903,7 +938,7 @@ class LanceDbEmbeddedStore:
         if face is not None and now - self._face_checked_at < rebuild_interval_s():
             return face
         if face is None:
-            if self._recall_path != RECALL_PATH_SPLIT:
+            if self._recall_path != RECALL_PATH_SPLIT or now < self._face_retry_at:
                 return None
             self._face = self._rebuild_face("retry after a failed build")
             if self._face is not None:

@@ -144,9 +144,12 @@ def test_a_store_without_score_rows_resolves_the_missing_row_default(
 ) -> None:
     """An unscored row weighs its decay-curve default, never the frozen column.
 
-    The vector column used to be the fallback; it is a snapshot nobody updates,
-    so a row written with a high column value and an ancient ingestion time must
-    still read as faded.
+    Semantics this changes deliberately: before the score split, a store with no
+    score rows fell back to the vector column's floor, so a fixture's declared
+    value decided focus. That column is a snapshot nobody updates, so the
+    readers now resolve the missing-row default from the row's own ingestion
+    time instead — a home seeded from scratch therefore reads "faded" for
+    everything it captured long ago, which is the truth about those rows.
     """
     import time
 
@@ -162,3 +165,25 @@ def test_a_store_without_score_rows_resolves_the_missing_row_default(
 
 def test_the_non_focal_floor_sits_below_the_focal_floor() -> None:
     assert NON_FOCAL_FLOOR <= config_module.DEFAULT_AUTO_RECALL_FOCAL_FLOOR
+
+
+def test_a_long_faded_run_cannot_hide_the_survivors_behind_it(service: MemoryService, stores: Stores) -> None:
+    """The walk is exact: it stops on survivors found, never on rows read.
+
+    Six hundred newest rows are faded and a hundred older ones survive. A fixed
+    read window would return nothing here; the survivor walk must return the
+    full selection.
+    """
+    stamps = [
+        *(_stamp(f"faded{index:03d}", decay=0.1, ingested_at=2000.0 + index) for index in range(600)),
+        *(_stamp(f"old{index:03d}", decay=0.9, ingested_at=1000.0 + index) for index in range(100)),
+    ]
+    for start in range(0, len(stamps), 100):
+        batch = stamps[start : start + 100]
+        stores.vector.upsert_chunks([(stamp, [1.0] + [0.0] * 7, None) for stamp in batch])
+        seed_scores(stores.scores, batch)
+
+    items = _focal_ids(service)
+
+    assert len(items) == 50
+    assert all(chunk_id.startswith("old") for chunk_id in items)

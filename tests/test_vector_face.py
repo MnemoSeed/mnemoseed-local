@@ -21,7 +21,7 @@ from score_support import seed_scores
 
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-from mnemoseed_local.storage.ports import ChunkFilter
+from mnemoseed_local.storage.ports import ChunkFilter, WeightUpdate
 from mnemoseed_local.storage.score_store import ScoreSeedIncompleteError, ScoreStore
 from mnemoseed_local.storage.vector_face import FaceRow
 
@@ -414,3 +414,37 @@ def test_a_read_snapshots_the_containers_under_the_lock(tmp_path: Path) -> None:
     store.face.rank(["c00"], [1.0] + [0.0] * (_DIM - 1))
 
     assert entered, "rank did not snapshot the face containers under its lock"
+
+
+def test_every_write_path_keeps_the_tripwire_satisfied(tmp_path: Path) -> None:
+    """Each commit must record the version, or the next read rebuilds the face.
+
+    Seven paths commit to the vector table: the two upserts, the single delete,
+    the range purge, the consolidation flag, the weight batch and the usage
+    counters. A path that forgets the note makes every subsequent read pay a
+    full rebuild — exactly the cost the incremental upkeep exists to avoid.
+    """
+    clock = _Clock()
+    store, scores = _stack(tmp_path, clock)
+    _write(store, scores, "c00", 0.9)
+    _write(store, scores, "c01", 0.5)
+    _engage_split(store, scores)
+    assert store.face_rebuilds == 1
+
+    writes: list[tuple[str, Any]] = [
+        ("upsert_chunk", lambda: store.upsert_chunk(_stamp("c02"), [0.4] * _DIM, None)),
+        (
+            "upsert_chunks",
+            lambda: store.upsert_chunks([(_stamp("c03"), [0.3] * _DIM, None)]),
+        ),
+        ("delete_chunk", lambda: store.delete_chunk("c03")),
+        ("update_weights", lambda: store.update_weights([WeightUpdate("c00", decay_weight=0.8)])),
+        ("update_chunk_state", lambda: store.update_chunk_state(["c00"], hit_increment=1)),
+        ("mark_consolidated", lambda: store.mark_consolidated(["c01"])),
+        ("purge_range", lambda: store.purge_range("s1", 0, 0)),
+    ]
+    for name, write in writes:
+        write()
+        clock.now += 5.0
+        _search(store)
+        assert store.face_rebuilds == 1, f"{name} forgot to record the version it produced"

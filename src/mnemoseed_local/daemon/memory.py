@@ -160,11 +160,15 @@ _MIN_SLICE_CHARS = 200
 _SCAN_PAGE_LIMIT = 50
 
 # B2.1 T2 survivor reads: the floor is applied in process at current weights, so
-# the readers read ONE window of the newest rows of their filtered set and keep
-# the survivors among them. The window is the bound that keeps a per-prompt scan
-# off the id set: an id predicate over every surviving id (≈10.4k at the focal
-# floor) cost tens of seconds per read on a fragmented table.
-_SCAN_WINDOW_ROWS = 512
+# the readers walk the newest rows of their filtered set and stop as soon as
+# they hold _SCAN_PAGE_LIMIT survivors. The walk is exact — a survivor is never
+# skipped, however faded the rows above it are — and its page size widens after
+# the first few reads so a long faded run costs a handful of scans instead of
+# one per page. _SCAN_MAX_ROWS is the hard stop for a store where nothing
+# survives: without it a fully faded corpus would walk every row on every
+# prompt.
+_SCAN_WIDEN_AFTER = 4
+_SCAN_MAX_ROWS = 4_000
 
 # Bounded per-session window scan: the exact first/latest over a session's
 # rows. A scan that returns the limit may have missed older rows, so the
@@ -2193,21 +2197,38 @@ class MemoryService:
         reinforcement, so filtering on it would both admit faded rows and hide
         reinforced ones.
 
-        The read is ONE page of the newest ``_SCAN_WINDOW_ROWS`` rows of
-        ``filter``, with the floor applied to their current weights in process
-        and the selection capped at ``_SCAN_PAGE_LIMIT`` survivors. The window is
-        the disclosed bound: rows older than it are not considered, so this is
-        "the newest survivors among the newest window", not "the newest
-        survivors of the whole set". Building a vector predicate out of the
-        surviving id set instead is what made one read cost tens of seconds on a
-        fragmented table (≈10.4k ids at the focal floor, one ``IN`` per id).
+        The walk is newest-first and exact: it reads pages of the filtered set,
+        keeps the rows whose CURRENT weight clears ``floor``, and stops as soon
+        as it holds ``_SCAN_PAGE_LIMIT`` survivors — so the result is the newest
+        ``_SCAN_PAGE_LIMIT`` survivors of the whole filtered set, however faded
+        the rows above them are. The page size widens after
+        ``_SCAN_WIDEN_AFTER`` reads, and ``_SCAN_MAX_ROWS`` is the named hard
+        stop for a store where nothing survives.
+
+        Building a vector predicate out of the surviving id set instead is what
+        made one read cost tens of seconds on a fragmented table (≈10.4k ids at
+        the focal floor, one ``IN`` per id).
         """
         if filter.chunk_ids:
             raise ValueError("a survivor page never combines with an id restriction")
-        page = self._stores.vector.list_chunks(
-            replace(filter, min_decay=0.0, pin_min_decay=None), Page(0, _SCAN_WINDOW_ROWS)
-        )
-        survivors = [chunk for chunk in page.items if chunk.decay_weight >= floor]
+        static = replace(filter, min_decay=0.0, pin_min_decay=None)
+        survivors: list[ChunkStamp] = []
+        offset = 0
+        limit = _SCAN_PAGE_LIMIT
+        reads = 0
+        while offset < _SCAN_MAX_ROWS and len(survivors) < _SCAN_PAGE_LIMIT:
+            batch = list(
+                self._stores.vector.list_chunks(
+                    static, Page(offset, min(limit, _SCAN_MAX_ROWS - offset))
+                ).items
+            )
+            survivors.extend(chunk for chunk in batch if chunk.decay_weight >= floor)
+            if len(batch) < limit:
+                break
+            offset += len(batch)
+            reads += 1
+            if reads >= _SCAN_WIDEN_AFTER:
+                limit *= 2
         return survivors[:_SCAN_PAGE_LIMIT]
 
     def _non_focal_count(

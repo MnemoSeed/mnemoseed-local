@@ -267,7 +267,6 @@ class HealthSnapshot:
     gate_ok: bool
     degradations: list[dict[str, str]]
     hard_missing: list[dict[str, str]]
-    recall_path: str = "legacy"
 
 
 def _capabilities_payload(snap: HealthSnapshot, readiness: DreamRouteReadiness | None) -> dict[str, Any]:
@@ -1231,7 +1230,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         gate_ok=stores.report.ok,
         degradations=[_issue_payload(i) for i in stores.report.degradations],
         hard_missing=[_issue_payload(i) for i in stores.report.hard_missing],
-        recall_path=stores.recall_path,
     )
     write_endpoint(
         EndpointRecord(
@@ -1391,9 +1389,9 @@ def create_app(
                 "hard_missing": snap.hard_missing,
             },
             "dream_route": readiness.status() if readiness is not None else None,
-            # Served, not configured: a split selection whose face could not be
-            # built serves the direct scan, and the surface says so.
-            "recall": {"path": stores.recall_path},
+            # Served, not configured: a split selection whose face failed to
+            # build serves the direct scan, and this reports what is served.
+            "recall": stores.recall_state,
             "capabilities": _capabilities_payload(snap, readiness),
             "process_commit_mb": process_commit_mb(),
         }

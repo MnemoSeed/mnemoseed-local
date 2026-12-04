@@ -14,7 +14,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from mnemoseed_local.config import (
     CONFIG_DIR,
@@ -85,6 +85,22 @@ class Stores:
         """
         served = getattr(self.instances["vector"].get(DEFAULT_INSTANCE), "recall_path", None)
         return served if isinstance(served, str) else RECALL_PATH_LEGACY
+
+    @property
+    def recall_state(self) -> dict[str, Any]:
+        """The read path and the exact-scan face, as the status surface reports them."""
+        store = self.instances["vector"].get(DEFAULT_INSTANCE)
+        driver = getattr(store, "inner", store)
+        path = getattr(driver, "recall_path", RECALL_PATH_LEGACY)
+        state = getattr(driver, "face_state", "off")
+        return {
+            "path": path if isinstance(path, str) else RECALL_PATH_LEGACY,
+            "face": {
+                "state": state if isinstance(state, str) else "off",
+                "failures": int(getattr(driver, "face_failures", 0)),
+                "retry_in_s": float(getattr(driver, "face_retry_in_s", 0.0)),
+            },
+        }
 
     @property
     def meta(self) -> MetaStore:

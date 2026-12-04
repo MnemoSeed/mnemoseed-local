@@ -142,7 +142,8 @@ def test_the_status_surface_reports_the_read_path(tmp_path: Path, monkeypatch: p
     with auth_support.boot(home) as client:
         health = client.get("/healthz")
         assert health.status_code == 200, health.text
-        assert health.json()["recall"] == {"path": "split"}
+        assert health.json()["recall"]["path"] == "split"
+        assert health.json()["recall"]["face"]["state"] == "serving"
 
 
 def test_a_split_whose_face_cannot_build_reports_the_served_path(
@@ -186,21 +187,9 @@ def test_a_failed_face_build_is_retried_on_the_read_path(
     config = load_config(_config(tmp_path, path="split"))
     stores = build_stores(config)
     driver = stores.vector.inner  # type: ignore[attr-defined]
+    clock[0] = driver._clock()  # anchor to the clock the failed build used
     driver._clock = lambda: clock[0]  # type: ignore[method-assign]
-    driver.upsert_chunk(
-        __import__("mnemoseed_local.schema.stamp", fromlist=["ChunkStamp"]).ChunkStamp(
-            chunk_id="c00",
-            profile_id=_PROFILE,
-            text="a body",
-            cognitive_tier=1,
-            model_id="m",
-            profile_id_alias=None,
-        )
-        if False
-        else _stamp("c00"),
-        [1.0] + [0.0] * 7,
-        None,
-    )
+    driver.upsert_chunk(_stamp("c00"), [1.0] + [0.0] * 7, None)
     assert stores.recall_path == "legacy"
 
     clock[0] += 5.0
@@ -208,3 +197,38 @@ def test_a_failed_face_build_is_retried_on_the_read_path(
 
     assert [hit.chunk.chunk_id for hit in hits] == ["c00"]
     assert stores.recall_path == "split"
+
+
+def test_a_failed_build_backs_off_instead_of_retrying_every_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store that cannot build must not pay a rebuild attempt per read."""
+    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+
+    clock = [1000.0]
+    attempts = [0]
+
+    def never_builds(self: object) -> object:
+        attempts[0] += 1
+        raise RuntimeError("simulated face build failure")
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", never_builds)
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    config = load_config(_config(tmp_path, path="split"))
+    stores = build_stores(config)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    clock[0] = driver._clock()  # anchor to the clock the failed build used
+    driver._clock = lambda: clock[0]  # type: ignore[method-assign]
+
+    for _ in range(3):
+        driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
+        clock[0] += 0.2
+
+    assert attempts[0] == 1, f"retried {attempts[0]} times within the backoff window"
+    assert stores.recall_state["face"]["state"] == "degraded"
+    assert stores.recall_state["face"]["retry_in_s"] > 0
+
+    # The backoff expires and the next read tries again; the delay has doubled.
+    clock[0] += 2.0
+    driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
+    assert attempts[0] == 2
