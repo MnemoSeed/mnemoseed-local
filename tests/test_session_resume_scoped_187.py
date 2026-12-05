@@ -15,6 +15,7 @@ from pathlib import Path
 import auth_support
 import pytest
 from fastapi.testclient import TestClient
+from score_support import legacy_row, legacy_schema
 
 from mnemoseed_local.daemon.memory import _extract_resume_anchors
 from mnemoseed_local.schema.turn import HostId
@@ -284,13 +285,13 @@ def test_session_parent_id_column_migrates_and_legacy_rows_stay_null(tmp_path: P
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe.lance", dimensions=DIMENSION)
     embedder = SyntheticEmbedder(dimension=DIMENSION)
-    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("session_parent_id"))
-    db.create_table("chunks", schema=old_schema)
+    old_schema = legacy_schema(probe)
+    db.create_table("chunks", schema=old_schema.remove(old_schema.get_field_index("session_parent_id")))
     legacy = make_stamp("legacy-1", "pre-lineage turn")
     emb = embedder.embed(legacy.text)
     row = {
         key: value
-        for key, value in probe._to_row(legacy, list(emb.dense), None).items()
+        for key, value in legacy_row(probe, legacy, list(emb.dense), None).items()
         if key != "session_parent_id"
     }
     db.open_table("chunks").add([row])

@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from score_support import seed_score
 
 from mnemoseed_local.dream import consumer_enabled
 from mnemoseed_local.dream.adjudicate import (
@@ -31,6 +32,7 @@ from mnemoseed_local.storage.ports import (
     ReconciliationApplication,
     StorageError,
 )
+from mnemoseed_local.storage.score_store import ScoreStore
 
 # Mechanism input only; this value has no product meaning.
 TEST_ONLY_DOWNWEIGHT_FACTOR = 0.5
@@ -1017,6 +1019,8 @@ def test_safe_clear_preserves_deferred_ledger_and_node_evidence(tmp_path: Path) 
 
     graph, meta = _stores(tmp_path)
     vector = LanceDbEmbeddedStore(tmp_path / "vectors", dimensions=2)
+    scores = ScoreStore(tmp_path / "scores.db")
+    vector.attach_scores(scores)
     try:
         _seed_pair(graph)
         carrier = _nominate(graph, meta)
@@ -1025,6 +1029,7 @@ def test_safe_clear_preserves_deferred_ledger_and_node_evidence(tmp_path: Path) 
         snap = seam_snapshot(PROFILE)
         for chunk in snap.chunks:
             vector.upsert_chunk(chunk.to_stamp(), [1.0, 0.0])
+            seed_score(scores, chunk.to_stamp())
         marked = []
         mark = vector.mark_consolidated
 
@@ -1047,6 +1052,7 @@ def test_safe_clear_preserves_deferred_ledger_and_node_evidence(tmp_path: Path) 
         _close(graph, meta, vector)
         graph, meta = _stores(tmp_path)
         vector = LanceDbEmbeddedStore(tmp_path / "vectors", dimensions=2)
+        vector.attach_scores(scores)
         reopened = load_snapshot_file(journal / "fixed-id.json")
         assert reopened == snap.with_phase("merge_done")
         fs = FileSnapshotter(store=vector, meta=meta, directory=journal)
@@ -1086,6 +1092,7 @@ def test_safe_clear_preserves_deferred_ledger_and_node_evidence(tmp_path: Path) 
         )
     finally:
         _close(graph, meta, vector)
+        scores.close()
 
 
 def test_clear_affected_evidence_without_pinning_is_not_retryable(tmp_path: Path) -> None:

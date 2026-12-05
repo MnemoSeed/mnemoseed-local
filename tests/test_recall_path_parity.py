@@ -1,8 +1,9 @@
-"""Dual-path discipline: the read path is chosen once, recorded, and paired.
+"""One read path: the exact scan, selected once, recorded, and paired.
 
-``[recall] path`` is a startup-scope, file-only switch. Three things must hold
-while both paths exist: the boot reads it once and logs it, the status surface
-reports it, and the recall layer serves the same result on either path.
+``[recall] path`` is a startup-scope, file-only switch whose only value is
+``split``. The boot reads it once and logs what it serves, the status surface
+reports it, and the retired direct scan refuses by name instead of ranking the
+same rows a different way.
 """
 
 from __future__ import annotations
@@ -15,8 +16,10 @@ import pytest
 from mnemoseed_local.config import load_config
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
+from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.factory import build_stores
-from mnemoseed_local.storage.ports import ChunkFilter
+from mnemoseed_local.storage.ports import ChunkFilter, StorageError
+from mnemoseed_local.storage.version_gate import StorageVersionError
 
 _PROFILE = "alice"
 
@@ -51,7 +54,9 @@ def _config(tmp_path: Path, *, path: str) -> Path:
     return cfg
 
 
-def _boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, path: str) -> tuple[object, MemoryService]:
+def _boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, path: str = "split"
+) -> tuple[object, MemoryService]:
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     config = load_config(_config(tmp_path, path=path))
     stores = build_stores(config)
@@ -63,33 +68,35 @@ def test_the_boot_logs_the_read_path_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.INFO, logger="mnemoseed_local.storage.factory"):
-        stores, _service = _boot(tmp_path, monkeypatch, path="split")
+        stores, _service = _boot(tmp_path, monkeypatch)
 
     lines = [record.message for record in caplog.records if "recall read path" in record.getMessage()]
     assert lines == ["recall read path: split"]
     assert stores.vector.inner.recall_path == "split"  # type: ignore[attr-defined]
 
 
-def test_the_legacy_path_leaves_the_store_unwired_for_a_face(
+def test_the_direct_scan_refuses_the_boot_naming_the_setting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stores, _service = _boot(tmp_path, monkeypatch, path="legacy")
-    driver = stores.vector.inner  # type: ignore[attr-defined]
+    """A config asking for the removed path must fail with the setting in hand."""
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
 
-    assert driver.recall_path == "legacy"
-    assert driver.face is None
+    with pytest.raises(StorageVersionError) as refused:
+        build_stores(load_config(_config(tmp_path, path="legacy")))
+
+    assert '[recall] path = "split"' in str(refused.value)
 
 
 def test_the_driver_counts_its_face_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    stores, _service = _boot(tmp_path, monkeypatch, path="split")
+    stores, _service = _boot(tmp_path, monkeypatch)
     driver = stores.vector.inner  # type: ignore[attr-defined]
 
     assert driver.face_rebuilds == 1
 
 
-def test_both_paths_serve_the_same_recall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The parity suite's core: one corpus, one query set, both paths."""
-    stores, service = _boot(tmp_path, monkeypatch, path="legacy")
+def test_the_exact_scan_serves_the_recall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One corpus, one query set, one read path."""
+    stores, service = _boot(tmp_path, monkeypatch)
     for text in (
         "we settled the AtlasDb indexing strategy after that long review",
         "the AtlasDb ingestion queue drops duplicate turns before draining",
@@ -97,27 +104,15 @@ def test_both_paths_serve_the_same_recall(tmp_path: Path, monkeypatch: pytest.Mo
         "the vector kernel split moves scores into their own store",
     ):
         service.remember(profile_id=_PROFILE, text=text)
-    queries = (
-        "AtlasDb indexing strategy",
-        "vector kernel scores store",
-        "ingestion queue duplicate turns",
-    )
-    legacy = [
-        [entry["id"] for entry in service.recall(profile_id=_PROFILE, query=query)["memory"]["entries"]]
-        for query in queries
-    ]
-
-    # The split path refuses a store whose seed flag is unfinished; the boot
-    # seeding marks it, so this fixture does what a boot does.
-    assert stores.score_source is not None
-    stores.scores.seed(stores.score_source)
     stores.vector.inner.select_recall_path("split")  # type: ignore[attr-defined]
-    split = [
+
+    served = [
         [entry["id"] for entry in service.recall(profile_id=_PROFILE, query=query)["memory"]["entries"]]
-        for query in queries
+        for query in ("AtlasDb indexing strategy", "vector kernel scores store")
     ]
 
-    assert split == legacy
+    assert all(served), "the exact scan must serve a query its corpus answers"
+    assert stores.recall_path == "split"
 
 
 def test_the_status_surface_reports_the_read_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -146,11 +141,8 @@ def test_the_status_surface_reports_the_read_path(tmp_path: Path, monkeypatch: p
         assert health.json()["recall"]["face"]["state"] == "serving"
 
 
-def test_a_split_whose_face_cannot_build_reports_the_served_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Status must never claim split while the direct scan is serving."""
-    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+def test_a_face_that_cannot_build_refuses_the_boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A boot whose read path cannot engage must not come up serving nothing."""
 
     def never_builds(self: object) -> object:
         raise RuntimeError("simulated face build failure")
@@ -158,19 +150,16 @@ def test_a_split_whose_face_cannot_build_reports_the_served_path(
     monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", never_builds)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     config = load_config(_config(tmp_path, path="split"))
-    stores = build_stores(config)
 
     assert config.recall.path == "split"
-    assert stores.recall_path == "legacy"
-    assert stores.vector.inner.recall_path == "legacy"  # type: ignore[attr-defined]
+    with pytest.raises(StorageError, match="face"):
+        build_stores(config)
 
 
 def test_a_failed_face_build_is_retried_on_the_read_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A downgrade lasts until the next read, never for the process's lifetime."""
-    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-
+    """A refusal lasts until the next read, never for the process's lifetime."""
     clock = [1000.0]
     failures = [1]
 
@@ -182,7 +171,6 @@ def test_a_failed_face_build_is_retried_on_the_read_path(
             raise RuntimeError("simulated transient build failure")
         return real_build(self)
 
-    monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", flaky)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     config = load_config(_config(tmp_path, path="split"))
     stores = build_stores(config)
@@ -190,7 +178,11 @@ def test_a_failed_face_build_is_retried_on_the_read_path(
     clock[0] = driver._clock()  # anchor to the clock the failed build used
     driver._clock = lambda: clock[0]  # type: ignore[method-assign]
     driver.upsert_chunk(_stamp("c00"), [1.0] + [0.0] * 7, None)
-    assert stores.recall_path == "legacy"
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", flaky)
+    driver._face = None  # noqa: SLF001 - the state a failed rebuild leaves
+    with pytest.raises(StorageError, match="face"):
+        driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
 
     clock[0] += 5.0
     hits = driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
@@ -203,8 +195,6 @@ def test_a_failed_build_backs_off_instead_of_retrying_every_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A store that cannot build must not pay a rebuild attempt per read."""
-    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-
     clock = [1000.0]
     attempts = [0]
 
@@ -212,7 +202,6 @@ def test_a_failed_build_backs_off_instead_of_retrying_every_read(
         attempts[0] += 1
         raise RuntimeError("simulated face build failure")
 
-    monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", never_builds)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     config = load_config(_config(tmp_path, path="split"))
     stores = build_stores(config)
@@ -220,8 +209,11 @@ def test_a_failed_build_backs_off_instead_of_retrying_every_read(
     clock[0] = driver._clock()  # anchor to the clock the failed build used
     driver._clock = lambda: clock[0]  # type: ignore[method-assign]
 
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_build_face", never_builds)
+    driver._face = None  # noqa: SLF001 - the state a failed rebuild leaves
     for _ in range(3):
-        driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
+        with pytest.raises(StorageError, match="face"):
+            driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
         clock[0] += 0.2
 
     assert attempts[0] == 1, f"retried {attempts[0]} times within the backoff window"
@@ -230,5 +222,6 @@ def test_a_failed_build_backs_off_instead_of_retrying_every_read(
 
     # The backoff expires and the next read tries again; the delay has doubled.
     clock[0] += 2.0
-    driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
+    with pytest.raises(StorageError, match="face"):
+        driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
     assert attempts[0] == 2

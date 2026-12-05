@@ -548,6 +548,13 @@ def run_migration(
 
     An existing snapshot is refused unless `replace_snapshot` is set: it is the
     only rollback there is, and a second run must not overwrite it by accident.
+    The answer for an already rebuilt dataset comes first, so a finished home is
+    never asked to replace a snapshot it may still need.
+
+    Seeding is synchronous here, on this thread, and that is deliberate: the
+    daemon's own copy runs on a seed thread that a teardown may close out from
+    under it, and this verb has no teardown to race — it owns its process, and
+    the score store it opens is closed before the rebuild starts.
     """
     plan = plan_migration(targets)
     if plan.already_migrated:
@@ -576,6 +583,9 @@ def run_migration(
         scores = ScoreStore(plan.score_db, clock=clock)
         before = scores.chunk_ids()
         if scores.seed_state != SCORE_SEED_COMPLETE:
+            # Synchronous, on this thread: the daemon's copy runs on a seed
+            # thread its teardown can close out from under, and this verb has no
+            # teardown to race.
             scores.seed(targets.vector, page_size=page_size)
         _fire(inject, "seed")
 

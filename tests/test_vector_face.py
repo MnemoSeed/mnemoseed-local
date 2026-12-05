@@ -1,11 +1,13 @@
-"""The in-process vector face: build, incremental upkeep, tripwire, fail-open.
+"""The in-process vector face: build, incremental upkeep, tripwire, refusal.
 
 The face has no persisted identity (storage kernel v7 R29): the process that
 owns the vector store builds it at startup, keeps it in step with its own writes,
 and re-checks it against the store's live row count at most once per second. A
 count mismatch means a writer outside this process reached the store, so the
 next read rebuilds before serving — the one failure this feature must never ship
-is a stale face silently dropping newly captured rows.
+is a stale face silently dropping newly captured rows. The face is the read
+path's only scorer, so a build that fails refuses the read instead of ranking a
+different way.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from score_support import seed_scores
 
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-from mnemoseed_local.storage.ports import ChunkFilter, WeightUpdate
+from mnemoseed_local.storage.ports import ChunkFilter, StorageError
 from mnemoseed_local.storage.score_store import ScoreSeedIncompleteError, ScoreStore
 from mnemoseed_local.storage.vector_face import FaceRow
 
@@ -87,12 +89,8 @@ def _face_row(chunk_id: str) -> FaceRow:
 
 
 def _engage_split(store: LanceDbEmbeddedStore, scores: ScoreStore) -> None:
-    """Engage the split path on a store whose scores are finished.
-
-    The split path refuses a store whose score seed is unfinished, so a fixture
-    that seeds rows one by one must also mark the copy complete.
-    """
-    scores.seed(store)
+    """Engage the read path on a store whose rows already carry score rows."""
+    store.attach_scores(scores)
     store.select_recall_path("split")
 
 
@@ -123,14 +121,17 @@ def test_the_face_is_built_from_the_store_at_startup(tmp_path: Path) -> None:
     assert _search(store)[0] == "c00"
 
 
-def test_the_legacy_path_carries_no_face(tmp_path: Path) -> None:
+def test_the_legacy_path_is_gone(tmp_path: Path) -> None:
+    """The direct scan that ranked inside one vector query no longer exists."""
+    from mnemoseed_local.storage.version_gate import StorageVersionError
+
     store, scores = _stack(tmp_path)
     _write(store, scores, "c00", 0.9)
 
-    store.select_recall_path("legacy")
+    with pytest.raises(StorageVersionError, match=r"\[recall\] path"):
+        store.select_recall_path("legacy")
 
     assert store.face is None
-    assert store.recall_path == "legacy"
 
 
 # ------------------------------------------------- incremental upkeep
@@ -259,20 +260,27 @@ def test_the_count_check_is_throttled_to_once_a_second(tmp_path: Path) -> None:
 # ------------------------------------------------------------- fail-open
 
 
-def test_a_store_without_a_score_link_refuses_the_split_path(tmp_path: Path) -> None:
-    """Ranking without the current weights would rank on the frozen column."""
+def test_a_store_without_a_score_link_refuses_to_serve(tmp_path: Path) -> None:
+    """Ranking without the current weights would rank on nothing at all."""
     store = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
     store.upsert_chunk(_stamp("c00"), [1.0] + [0.0] * (_DIM - 1), None)
 
     with pytest.raises(ScoreSeedIncompleteError, match="score store"):
         store.select_recall_path("split")
 
-    assert store.recall_path == "legacy"
+    with pytest.raises(ScoreSeedIncompleteError, match="score store"):
+        _search(store)
 
 
-def test_a_failed_build_serves_the_direct_scan_with_a_warning(
+def test_a_failed_build_refuses_instead_of_ranking_differently(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """The exact scan is the only read path, so its face failing is a failure.
+
+    There is no scan left to fall back to: serving one would rank the same rows
+    by different arithmetic under the same name, and serving nothing would look
+    like an empty corpus.
+    """
     store, scores = _stack(tmp_path)
     _write(store, scores, "c00", 0.9)
 
@@ -280,18 +288,18 @@ def test_a_failed_build_serves_the_direct_scan_with_a_warning(
         raise RuntimeError("simulated build failure")
 
     store._build_face = explode  # type: ignore[method-assign]
-    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.drivers.lancedb_embedded"):
-        _engage_split(store, scores)
-        hits = _search(store)
+    with caplog.at_level(logging.ERROR, logger="mnemoseed_local.storage.drivers.lancedb_embedded"):
+        with pytest.raises(StorageError, match="face"):
+            _engage_split(store, scores)
+        with pytest.raises(StorageError, match="face"):
+            _search(store)
 
     assert store.face is None
-    assert hits == ["c00"]
     assert any("vector face" in record.message for record in caplog.records)
 
 
-def test_a_failed_rebuild_after_a_mismatch_still_serves_rows(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_failed_rebuild_after_a_mismatch_refuses_the_read(tmp_path: Path) -> None:
+    """A stale face is never served: the read refuses and the next one retries."""
     clock = _Clock()
     store, scores = _stack(tmp_path, clock)
     _write(store, scores, "c00", 0.9)
@@ -305,11 +313,8 @@ def test_a_failed_rebuild_after_a_mismatch_still_serves_rows(
 
     store._build_face = explode  # type: ignore[method-assign]
     clock.now += 5.0
-    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.drivers.lancedb_embedded"):
-        hits = _search(store)
-
-    assert hits, "a rebuild failure must never make recall return an empty set"
-    assert any("rebuilt" in record.message or "direct scan" in record.message for record in caplog.records)
+    with pytest.raises(StorageError, match="face"):
+        _search(store)
 
 
 def test_an_in_place_rewrite_rebuilds_the_face(tmp_path: Path) -> None:
@@ -419,10 +424,11 @@ def test_a_read_snapshots_the_containers_under_the_lock(tmp_path: Path) -> None:
 def test_every_write_path_keeps_the_tripwire_satisfied(tmp_path: Path) -> None:
     """Each commit must record the version, or the next read rebuilds the face.
 
-    Seven paths commit to the vector table: the two upserts, the single delete,
-    the range purge, the consolidation flag, the weight batch and the usage
-    counters. A path that forgets the note makes every subsequent read pay a
-    full rebuild — exactly the cost the incremental upkeep exists to avoid.
+    Five paths commit to the vector table: the two upserts, the single delete,
+    the range purge and the consolidation flag. A path that forgets the note
+    makes every subsequent read pay a full rebuild — exactly the cost the
+    incremental upkeep exists to avoid. The score-column writers are not on the
+    list because this row shape has no score columns for them to write.
     """
     clock = _Clock()
     store, scores = _stack(tmp_path, clock)
@@ -438,8 +444,6 @@ def test_every_write_path_keeps_the_tripwire_satisfied(tmp_path: Path) -> None:
             lambda: store.upsert_chunks([(_stamp("c03"), [0.3] * _DIM, None)]),
         ),
         ("delete_chunk", lambda: store.delete_chunk("c03")),
-        ("update_weights", lambda: store.update_weights([WeightUpdate("c00", decay_weight=0.8)])),
-        ("update_chunk_state", lambda: store.update_chunk_state(["c00"], hit_increment=1)),
         ("mark_consolidated", lambda: store.mark_consolidated(["c01"])),
         ("purge_range", lambda: store.purge_range("s1", 0, 0)),
     ]

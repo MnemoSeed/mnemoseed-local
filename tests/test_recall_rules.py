@@ -19,6 +19,7 @@ from pathlib import Path
 
 import auth_support
 import pytest
+from score_support import legacy_schema
 
 from mnemoseed_local.schema.stamp import CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers import (
@@ -516,8 +517,8 @@ def test_session_recent_on_pre_b27_table_succeeds(tmp_path: Path, monkeypatch: p
     uri = tmp_path / "old.lance"
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe2.lance", dimensions=64)
-    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("rules_json"))
-    db.create_table("chunks", schema=old_schema)
+    old_schema = legacy_schema(probe)
+    db.create_table("chunks", schema=old_schema.remove(old_schema.get_field_index("rules_json")))
     cfg = tmp_path / "config.toml"
     cfg.write_text(
         'preset = "embedded"\n'

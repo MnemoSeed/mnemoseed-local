@@ -1,21 +1,19 @@
-"""Read-path parity and cost over a copied corpus home (eval, AC-2 / AC-5).
+"""Recall cost over a copied corpus home (eval, storage kernel AC-5).
 
-The storage kernel's slice S2 changes *where* a recall ranks, not what it
-serves: ``legacy`` ranks inside one vector scan, ``split`` admits on the vector
-table and ranks in process against the score store. This harness measures the
-two claims that need a real corpus rather than a fixture:
+The storage kernel's read path is one exact scan: admission on the vector
+table's own columns, an exact cosine over the in-process vector face, a join of
+the score store's current weights. This harness measures what a real corpus
+costs on that path — the numbers S5's trigger reads:
 
-- **parity** — the same queries served by both paths return the same hits in the
-  same order (ids and order; the fused scores are compared to a tolerance
-  because the two paths compute the dense leg with different arithmetic);
-- **cost** — the end-to-end recall p50 and the store-level search p50 of each
-  path, the exact-scan matmul, and the per-row cost of the new shape. The
-  storage kernel's S5 trigger reads that per-row number, so it is measured here
-  rather than extrapolated from matmul slopes.
+- the end-to-end recall p50 over one query set;
+- the store-level search p50 and its per-row cost;
+- the exact-scan matmul itself, so the ranking arithmetic is separable from
+  everything around it;
+- the face's build time and resident vectors.
 
-Both numbers are read with the write side stubbed: a recall that reinforces its
-hits would move the weights between the two passes and compare different
-corpora. This is a read-path harness, not a live-daemon one.
+The write side is stubbed: a recall that reinforces its hits would move the
+weights between repeats and time a corpus that keeps changing. This is a
+read-path harness, not a live-daemon one.
 
 The corpus is a disposable copy: nothing here writes to the tree's own stores.
 ``--home`` must point at a copy of a corpus home (see ``corpus_baseline`` for
@@ -36,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 import mnemoseed_local.config as config_module
-from mnemoseed_local.config import RECALL_PATH_LEGACY, RECALL_PATH_SPLIT
+from mnemoseed_local.config import RECALL_PATH_SPLIT
 
 _CONFIG_TEMPLATE = """preset = "embedded"
 baseurl = "http://127.0.0.1:57917"
@@ -64,7 +62,7 @@ auto_recall = false
 path = "{path}"
 """
 
-#: The candidate window the store-level comparison asks both paths for.
+#: The candidate window the store-level comparison asks for.
 _TOP_K = 20
 
 #: Fusion floor used by the recall path (the retriever's shipped defaults).
@@ -144,9 +142,9 @@ def require_isolated(config: Any, home: Path) -> Path:
 
 
 def run(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
-    """Measure both read paths over one corpus copy and return the report."""
+    """Measure the read path over one corpus copy and return the report."""
     home = home.resolve()
-    _write_config(home, RECALL_PATH_LEGACY)
+    _write_config(home, RECALL_PATH_SPLIT)
     previous = pin_config_home(home)
     try:
         return _run_pinned(home, queries=queries, repeats=repeats)
@@ -166,19 +164,12 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
     resolved_uri = require_isolated(config, home)
     stores = build_stores(config)
     driver = stores.vector.inner  # type: ignore[attr-defined]
-    scores = stores.scores
     rows = int(driver._table.count_rows())
     # Printed before any timing: the numbers below describe this store.
     print(
         f"measuring home={home} vector={resolved_uri} rows={rows}",
         file=sys.stderr,
     )
-
-    if scores.seed_state != "complete":
-        source = stores.score_source
-        if source is None:
-            raise RuntimeError("this vector driver cannot project the score columns")
-        scores.seed(source)
 
     report: dict[str, Any] = {
         "home": str(home),
@@ -202,48 +193,24 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
     report["queries"] = len(probes)
 
     service = MemoryService(stores, config)
-    # The read path is what changed: stub the write side so both passes rank the
-    # same weights (a live recall reinforces its hits between the two passes).
+    # The read path is what is measured: stub the write side so a recall does not
+    # reinforce its own hits and move the weights between repeats.
     service._record_hits = lambda *args, **kwargs: None  # type: ignore[method-assign]
     service._record_served = lambda *args, **kwargs: None  # type: ignore[method-assign]
-
-    def serve(path: str) -> tuple[list[float], list[list[str]]]:
-        driver.select_recall_path(path)
-        timings: list[float] = []
-        served: list[list[str]] = []
-        for _ in range(repeats):
-            for probe in probes:
-                began = time.perf_counter()
-                payload = service.recall(profile_id="default", query=probe)
-                timings.append((time.perf_counter() - began) * 1000.0)
-                served.append([entry["id"] for entry in payload["memory"]["entries"]])
-        return timings, served
 
     for probe in probes[:3]:
         service.recall(profile_id="default", query=probe)  # warmup
 
-    legacy_times, legacy_served = serve(RECALL_PATH_LEGACY)
-    split_times, split_served = serve(RECALL_PATH_SPLIT)
+    timings: list[float] = []
+    for _ in range(repeats):
+        for probe in probes:
+            began = time.perf_counter()
+            service.recall(profile_id="default", query=probe)
+            timings.append((time.perf_counter() - began) * 1000.0)
+    report["end_to_end"] = _stats(timings)
+    report["us_per_row_end_to_end"] = round(report["end_to_end"]["p50_ms"] * 1000.0 / rows, 3)
 
-    report["end_to_end"] = {"legacy": _stats(legacy_times), "split": _stats(split_times)}
-    report["end_to_end_ratio"] = round(
-        report["end_to_end"]["split"]["p50_ms"] / report["end_to_end"]["legacy"]["p50_ms"], 4
-    )
-    report["us_per_row_end_to_end"] = {
-        "legacy": round(report["end_to_end"]["legacy"]["p50_ms"] * 1000.0 / rows, 3),
-        "split": round(report["end_to_end"]["split"]["p50_ms"] * 1000.0 / rows, 3),
-    }
-
-    pairs = list(zip(legacy_served, split_served, strict=True))
-    report["parity"] = {
-        "pairs": len(pairs),
-        "identical_order": sum(1 for left, right in pairs if left == right),
-        "identical_set": sum(1 for left, right in pairs if set(left) == set(right)),
-    }
-
-    search_times: dict[str, list[float]] = {"legacy": [], "split": []}
-    window_parity: list[bool] = []
-    score_deltas: list[float] = []
+    search_times: list[float] = []
     for probe in probes:
         embedded = stores.embed.embed(probe)
         chunk_filter = ChunkFilter(
@@ -252,36 +219,12 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
             pin_min_decay=_PIN_MIN_DECAY,
             consolidated=False,
         )
-        hits: dict[str, list[tuple[str, float]]] = {}
-        for path in (RECALL_PATH_LEGACY, RECALL_PATH_SPLIT):
-            driver.select_recall_path(path)
-            began = time.perf_counter()
-            found = stores.vector.search(embedded.dense, embedded.sparse, chunk_filter, _TOP_K)
-            search_times[path].append((time.perf_counter() - began) * 1000.0)
-            hits[path] = [(hit.chunk.chunk_id, hit.similarity) for hit in found]
-        window_parity.append(
-            [entry[0] for entry in hits[RECALL_PATH_LEGACY]]
-            == [entry[0] for entry in hits[RECALL_PATH_SPLIT]]
-        )
-        aligned = list(zip(hits[RECALL_PATH_LEGACY], hits[RECALL_PATH_SPLIT], strict=False))
-        if aligned:
-            score_deltas.append(max(abs(left[1] - right[1]) for left, right in aligned))
+        began = time.perf_counter()
+        stores.vector.search(embedded.dense, embedded.sparse, chunk_filter, _TOP_K)
+        search_times.append((time.perf_counter() - began) * 1000.0)
+    report["store_search"] = _stats(search_times)
+    report["us_per_row_store_search"] = round(report["store_search"]["p50_ms"] * 1000.0 / rows, 3)
 
-    report["store_search"] = {
-        "legacy": _stats(search_times[RECALL_PATH_LEGACY]),
-        "split": _stats(search_times[RECALL_PATH_SPLIT]),
-    }
-    report["us_per_row_store_search"] = {
-        "legacy": round(report["store_search"]["legacy"]["p50_ms"] * 1000.0 / rows, 3),
-        "split": round(report["store_search"]["split"]["p50_ms"] * 1000.0 / rows, 3),
-    }
-    report["store_window"] = {
-        "pairs": len(window_parity),
-        "identical_order": sum(window_parity),
-        "max_similarity_delta": round(max(score_deltas, default=0.0), 9),
-    }
-
-    driver.select_recall_path(RECALL_PATH_SPLIT)
     query = numpy.asarray(stores.embed.embed(probes[0]).dense, dtype=numpy.float32)
     face = driver.face
     assert face is not None

@@ -60,10 +60,10 @@ def test_load_rejects_out_of_range_values_naming_the_key(monkeypatch, tmp_path: 
             load_config(_write(tmp_path, body))
 
 
-def test_the_read_path_defaults_to_legacy(monkeypatch, tmp_path: Path) -> None:
+def test_the_read_path_defaults_to_split(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("STORAGE_MODE", raising=False)
 
-    assert load_config(tmp_path / "missing.toml").recall.path == "legacy"
+    assert load_config(tmp_path / "missing.toml").recall.path == "split"
 
 
 def test_the_read_path_parses_split(monkeypatch, tmp_path: Path) -> None:
@@ -77,6 +77,19 @@ def test_the_read_path_rejects_an_unknown_value_naming_the_key(monkeypatch, tmp_
 
     with pytest.raises(ConfigError, match=r"config\[recall\.path\]"):
         load_config(_write(tmp_path, 'path = "sidecars"\n'))
+
+
+def test_the_retired_direct_scan_still_loads_so_the_refusal_can_explain_itself(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A config naming the removed path must reach the storage layer's refusal.
+
+    Rejecting it here would hide the one sentence that says why the read path
+    is gone and what a dataset still carrying its score columns needs.
+    """
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+
+    assert load_config(_write(tmp_path, 'path = "legacy"\n')).recall.path == "legacy"
 
 
 def test_the_read_path_is_not_a_configwrite_registry_key() -> None:

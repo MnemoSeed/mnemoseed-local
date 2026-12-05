@@ -25,7 +25,7 @@ Driver family covered by the `stack` fixture:
 | search | `test_contract_vector.py::test_search_profile_isolation_and_metadata_filters` |
 | snapshot_read | `test_contract_vector.py::test_snapshot_read_consistent_set` |
 | update_chunk_state | `test_contract_vector.py::test_update_chunk_state_usage_counts` |
-| update_weights | `test_contract_vector.py::test_update_weights` |
+| update_weights | `test_contract_vector.py::test_update_weights_refuses_a_row_without_score_columns` |
 | upsert_chunk | `test_contract_vector.py::test_upsert_get_roundtrip` |
 | upsert_chunks | `test_contract_vector.py::test_upsert_chunks_bulk` |
 

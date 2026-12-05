@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from score_support import make_legacy_dataset
 
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
@@ -117,6 +118,7 @@ def _legacy_home(work: Path, *, rows: int = _ROWS) -> LegacyHome:
     driver = LanceDbEmbeddedStore(uri=str(uri), dimensions=_DIM)
     for index in range(rows):
         driver.upsert_chunk(_stamp(index), _dense(index), None)
+    make_legacy_dataset(driver)
     for index in range(rows):
         driver._table.update(  # noqa: SLF001 - fixture surgery
             where=f"chunk_id = 'c{index}'",
@@ -127,7 +129,6 @@ def _legacy_home(work: Path, *, rows: int = _ROWS) -> LegacyHome:
                 "reinforce_count": 2 * index,
             },
         )
-    (uri / STORAGE_MARKER_NAME).unlink(missing_ok=True)
     return LegacyHome(work=work, uri=uri, score_db=work / "scores.db")
 
 
@@ -220,9 +221,14 @@ def test_the_run_removes_the_five_columns_and_keeps_every_row(work: Path) -> Non
     for column in _LEGACY_SCORE_COLUMNS:
         assert column not in names, f"{column} survived the rebuild"
     assert reopened.row_count == _ROWS
-    assert {stamp.chunk_id for stamp in reopened.snapshot_read(_filter())} == {
-        f"c{index}" for index in range(_ROWS)
-    }
+    scores = ScoreStore(home.score_db)
+    try:
+        reopened.attach_scores(scores)
+        assert {stamp.chunk_id for stamp in reopened.snapshot_read(_filter())} == {
+            f"c{index}" for index in range(_ROWS)
+        }
+    finally:
+        scores.close()
     assert reopened.vector_schema_version == 2
 
 
@@ -323,6 +329,70 @@ def test_a_second_run_reports_the_dataset_as_already_migrated(work: Path) -> Non
     assert plan.drop_columns == ()
     with pytest.raises(MigrationError):
         run_migration(home.targets())
+
+
+def test_the_already_migrated_answer_precedes_the_snapshot_refusal(work: Path) -> None:
+    """A rebuilt home is already done, whatever its snapshot says.
+
+    The snapshot guard exists for a rebuild that is still pending. Answering a
+    finished home with "pass --replace-snapshot" would invite an operator to
+    overwrite the one copy a rollback depends on, for no work at all.
+    """
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    assert home.targets().snapshot_dir.is_dir()
+
+    with pytest.raises(MigrationError) as refused:
+        run_migration(home.targets())
+
+    message = str(refused.value)
+    assert "already migrated" in message
+    assert "--replace-snapshot" not in message
+
+
+@pytest.mark.parametrize(
+    "state",
+    (
+        "grew",
+        "emptied",
+        "shrank",
+        "no snapshot",
+        "unreadable snapshot",
+        "snapshot without a copy",
+    ),
+)
+def test_a_rebuilt_home_is_never_told_to_restore_its_snapshot(work: Path, state: str) -> None:
+    """Every state a rebuilt home can be in passes the plan without a refusal.
+
+    A live home captures past its snapshot or deletes rows on purpose, and the
+    snapshot is then a historical rollback point rather than the truth. The
+    guards that advise a destructive recovery belong to a pending rebuild only.
+    """
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    snapshot = home.targets().snapshot_dir
+    live = home.open()
+    if state == "grew":
+        live.upsert_chunk(_stamp(9), _dense(3), None)
+    elif state == "emptied":
+        for index in range(_ROWS):
+            live.delete_chunk(f"c{index}")
+    elif state == "shrank":
+        live.delete_chunk("c2")
+    elif state == "no snapshot":
+        shutil.rmtree(snapshot)
+    elif state == "unreadable snapshot":
+        shutil.rmtree(snapshot / home.uri.name)
+        (snapshot / home.uri.name).mkdir()
+        (snapshot / home.uri.name / "not-a-dataset.txt").write_text("junk", encoding="utf-8")
+    else:
+        shutil.rmtree(snapshot / home.uri.name)
+
+    plan = plan_migration(home.targets())
+
+    assert plan.already_migrated is True
+    assert plan.drop_columns == ()
+    assert plan.rows == live.row_count
 
 
 def test_a_short_source_projection_refuses_the_migration(work: Path) -> None:
@@ -433,12 +503,13 @@ def test_the_snapshot_is_a_faithful_copy_of_the_pre_migration_state(work: Path) 
     assert _tree_digest(copied) == before
 
 
-def test_the_second_run_refuses_to_replace_the_snapshot(work: Path) -> None:
-    """The QA probe: an emptied dataset under an intact snapshot must be refused.
+def test_a_dataset_directory_recreated_empty_after_the_run_is_a_fresh_home(work: Path) -> None:
+    """The QA probe, answered by the shape rule: no table is no migration work.
 
-    A rebuild of the empty shell would print "migrated" and leave the operator
-    with nothing to roll back to, so the refusal names the step that uses the
-    snapshot instead of only stating that the dataset is empty.
+    Deleting the dataset directory leaves a path with no table at all, which is
+    the state every fresh home starts in: the run has nothing to drop, so it
+    reports already-migrated and — the part that matters — writes nothing, so
+    the snapshot the rollback depends on survives untouched.
     """
     home = _legacy_home(work)
     run_migration(home.targets())
@@ -447,14 +518,13 @@ def test_the_second_run_refuses_to_replace_the_snapshot(work: Path) -> None:
     shutil.rmtree(home.uri)
     home.uri.mkdir()
 
+    plan = plan_migration(home.targets())
+    assert plan.already_migrated is True
+    assert plan.rows == 0
     with pytest.raises(MigrationError) as refused:
         run_migration(home.targets())
 
-    message = str(refused.value)
-    assert "holds no rows" in message
-    assert "no memories" in message
-    assert "To roll back" in message
-    assert str(home.targets().snapshot_dir / home.uri.name) in message
+    assert "already migrated" in str(refused.value)
     assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
 
 
@@ -604,10 +674,14 @@ def test_a_snapshot_copy_that_cannot_be_verified_never_replaces_the_old_one(work
     assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
 
 
-def test_a_migrated_dataset_names_the_snapshot_when_its_scores_are_incomplete(work: Path) -> None:
-    """S1's "boot with legacy and re-seed" is a dead end once the columns are gone."""
-    from mnemoseed_local.storage.score_store import ScoreSeedIncompleteError
+def test_a_rebuilt_dataset_serves_a_row_whose_score_was_lost(work: Path) -> None:
+    """A rebuilt dataset has no copy pending, so no watermark gates it.
 
+    The migration seeds and verifies before it drops the columns, and a row
+    without a score row resolves to the decay curve from its own ingestion time
+    — the state a never-reinforced chunk is in. Refusing the whole read would
+    turn one missing row into a dataset that cannot be served at all.
+    """
     home = _legacy_home(work)
     run_migration(home.targets())
     scores = ScoreStore(home.score_db)
@@ -623,14 +697,16 @@ def test_a_migrated_dataset_names_the_snapshot_when_its_scores_are_incomplete(wo
     attached = ScoreStore(home.score_db)
     migrated.attach_scores(attached)
     try:
-        with pytest.raises(ScoreSeedIncompleteError) as refused:
-            migrated.select_recall_path("split")
+        migrated.select_recall_path("split")
+        lost = migrated.get_chunk("c2")
+        kept = migrated.get_chunk("c0")
     finally:
         attached.close()
 
-    message = str(refused.value)
-    assert "restore the pre-migration snapshot" in message
-    assert 'path = "legacy"' not in message, "the legacy re-seed path no longer exists here"
+    assert migrated.recall_path == "split"
+    assert lost is not None and kept is not None
+    assert lost.decay_weight < 1.0, "a lost score row must not read as just reinforced"
+    assert kept.decay_weight == pytest.approx(_DECAY, abs=1e-7)
 
 
 def test_a_row_lost_during_the_rebuild_is_refused_and_restored(work: Path) -> None:
@@ -733,18 +809,23 @@ def test_the_rebuild_refuses_the_vector_side_score_writes(work: Path) -> None:
     assert "snapshot" in str(seed.value) and "Recovery:" in str(seed.value)
 
 
-def test_the_legacy_path_refusal_names_the_split_setting(work: Path) -> None:
-    home = _legacy_home(work)
-    run_migration(home.targets())
+def test_the_direct_scan_is_refused_on_every_dataset_shape(work: Path) -> None:
+    """The removed read path refuses by name, and names the setting.
+
+    It is refused on a dataset that has not been rebuilt yet as well, because
+    the request is about the code, not about the columns: no dataset can serve
+    a rank order that no longer exists.
+    """
+    legacy = _legacy_home(work)
 
     with pytest.raises(StorageVersionError) as refused:
-        home.open().select_recall_path("legacy")
+        legacy.open().select_recall_path("legacy")
 
     assert '[recall] path = "split"' in str(refused.value)
     assert "mnemoseed-local migrate" in str(refused.value)
 
 
-def test_a_migrated_dataset_refuses_the_legacy_read_path(work: Path) -> None:
+def test_a_migrated_dataset_refuses_the_removed_read_path(work: Path) -> None:
     home = _legacy_home(work)
     run_migration(home.targets())
 
@@ -776,23 +857,46 @@ def test_a_migrated_dataset_accepts_a_new_chunk(work: Path) -> None:
     migrated.upsert_chunk(_stamp(99), _dense(3), None)
 
     assert migrated.row_count == _ROWS + 1
-    assert migrated.get_chunk("c99") is not None
+    scores = ScoreStore(home.score_db)
+    try:
+        migrated.attach_scores(scores)
+        assert migrated.get_chunk("c99") is not None
+    finally:
+        scores.close()
     assert migrated.score_columns_present == ()
 
 
-def test_a_fresh_dataset_still_carries_the_score_columns(work: Path) -> None:
-    """The migration, not the create path, is what removes them."""
+def test_a_fresh_dataset_is_created_in_the_rebuilt_shape(work: Path) -> None:
+    """No transitional two-shape: a new dataset never carries the old columns."""
     uri = work / "chunks.lance"
     store = LanceDbEmbeddedStore(uri=str(uri), dimensions=_DIM)
 
-    assert store.vector_schema_version == 1
+    assert store.vector_schema_version == 2
+    assert store.score_columns_present == ()
     names = set(store._table.schema.names)  # noqa: SLF001
     for column in _LEGACY_SCORE_COLUMNS:
-        assert column in names
-    assert read_marker(uri) is None
+        assert column not in names
     declared = [field.name for field in store._schema()]  # noqa: SLF001
-    for column in _LEGACY_SCORE_COLUMNS:
-        assert column not in declared, "the declared row shape is the migrated one"
+    assert sorted(names) == sorted(declared), "the on-disk row is the declared row"
+    marker = read_marker(uri)
+    assert marker is not None, "a created dataset records the shape it was created in"
+    assert marker.vector_schema_version == 2
+
+
+def test_the_created_dataset_is_already_migrated(work: Path) -> None:
+    """The migration verb must leave a fresh home alone, not rebuild it."""
+    uri = work / "chunks.lance"
+    LanceDbEmbeddedStore(uri=str(uri), dimensions=_DIM)
+    targets = MigrationTargets(
+        vector=LanceDbEmbeddedStore(uri=str(uri), dimensions=_DIM),
+        score_db=work / "scores.db",
+        snapshot_dir=work / "migration-snapshot",
+    )
+
+    plan = plan_migration(targets)
+
+    assert plan.already_migrated is True
+    assert plan.drop_columns == ()
 
 
 # -------------------------------------------------------------- the served surface
@@ -836,6 +940,79 @@ def test_the_migrated_dataset_refuses_to_boot_on_the_legacy_path(work: Path) -> 
 
     with pytest.raises(StorageVersionError):
         build_stores(_config(work, path="legacy"))
+
+
+def test_a_rebuilt_row_reads_its_weight_from_the_score_store(work: Path) -> None:
+    """A row with no score column has no weight of its own to report.
+
+    The value a rebuilt row resolves must be the one the score store holds. Any
+    placeholder here is a weight the chunk never had — and a "just reinforced"
+    placeholder would outlive every floor the ranking applies.
+    """
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    scores = ScoreStore(home.score_db)
+    try:
+        scores.apply([ScoreUpdate(chunk_id="c0", decay_weight=0.25, last_reinforced=5.0)])
+        migrated = home.open()
+        migrated.attach_scores(scores)
+
+        chunk = migrated.get_chunk("c0")
+
+        assert chunk is not None
+        assert chunk.decay_weight == pytest.approx(0.25, abs=1e-7)
+        assert chunk.last_reinforced == pytest.approx(5.0)
+    finally:
+        scores.close()
+
+
+def test_a_rebuilt_row_without_its_score_store_refuses(work: Path) -> None:
+    """Reading the row alone would have to invent the weight, so it refuses."""
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    migrated = home.open()
+
+    with pytest.raises(StorageVersionError) as refused:
+        migrated.get_chunk("c0")
+
+    assert "scores.db" in str(refused.value)
+
+
+def test_a_row_with_no_score_field_refuses_to_become_a_stamp(work: Path) -> None:
+    """The row's own shape has no weight, and nothing here invents one.
+
+    This is the most dangerous value in the domain: a stamp that reported a
+    "just reinforced" weight for a row nobody had touched would outlive every
+    floor the ranking applies.
+    """
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    migrated = home.open()
+    row = migrated._table.search().limit(1).to_list()[0]  # noqa: SLF001
+
+    assert "decay_weight" not in row
+
+    with pytest.raises(StorageVersionError, match="nobody recorded"):
+        migrated._to_stamp(row)  # noqa: SLF001
+
+
+def test_a_row_without_a_score_row_resolves_the_decay_curve(work: Path) -> None:
+    """A row captured after the rebuild has no weight yet, and one is not invented."""
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    scores = ScoreStore(home.score_db)
+    try:
+        migrated = home.open()
+        migrated.attach_scores(scores)
+        migrated.upsert_chunk(_stamp(99), _dense(3), None)
+
+        chunk = migrated.get_chunk("c99")
+
+        assert chunk is not None
+        assert chunk.decay_weight < 1.0, "a never-reinforced chunk must not read as just reinforced"
+        assert chunk.last_reinforced == pytest.approx(chunk.ingested_at)
+    finally:
+        scores.close()
 
 
 # ------------------------------------------------------------------------- the CLI

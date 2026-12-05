@@ -24,7 +24,7 @@ COVERAGE: dict[str, dict[str, str]] = {
         "snapshot_read": "test_contract_vector.py::test_snapshot_read_consistent_set",
         "mark_consolidated": "test_contract_vector.py::test_mark_consolidated",
         "purge_range": "test_contract_vector.py::test_purge_range_disjoint_safe",
-        "update_weights": "test_contract_vector.py::test_update_weights",
+        "update_weights": "test_contract_vector.py::test_update_weights_refuses_a_row_without_score_columns",
         "update_chunk_state": "test_contract_vector.py::test_update_chunk_state_usage_counts",
         "list_chunks": "test_contract_vector.py::test_list_chunks_filter_pagination",
         "get_dense": "test_contract_vector.py::test_get_dense_batch_projection",

@@ -15,6 +15,7 @@ from _support import (
     PROFILE,
     make_stamp,
     raw_chunk,
+    upsert_with_score,
     write_turn_chunk,
 )
 
@@ -25,6 +26,7 @@ from mnemoseed_local.storage.ports import (
     SparseVector,
     WeightUpdate,
 )
+from mnemoseed_local.storage.version_gate import StorageVersionError
 
 _DIM = 64
 
@@ -59,7 +61,7 @@ def test_upsert_get_roundtrip(stack) -> None:
         ingested_at=42.0,
     )
     result = stack.embed.embed(stamp.text)
-    stack.vector.upsert_chunk(stamp, result.dense, result.sparse)
+    upsert_with_score(stack, stamp, result.dense, result.sparse)
     got = stack.vector.get_chunk("a1")
     assert got is not None
     assert got.chunk_id == "a1"
@@ -108,8 +110,8 @@ def test_delete_chunk(stack) -> None:
 
 def test_search_profile_isolation_and_metadata_filters(stack) -> None:
     a = stack.embed.embed("alpha beta gamma")
-    stack.vector.upsert_chunk(
-        make_stamp("a1", "alpha beta gamma", decay=0.7, entities=("math",)), a.dense, a.sparse
+    upsert_with_score(
+        stack, make_stamp("a1", "alpha beta gamma", decay=0.7, entities=("math",)), a.dense, a.sparse
     )
     stack.vector.upsert_chunk(make_stamp("b1", "alpha beta gamma", profile_id="bob"), a.dense, a.sparse)
 
@@ -298,49 +300,51 @@ def test_purge_range_disjoint_safe(stack) -> None:
     assert stack.vector.get_chunk("t2") is not None
 
 
-def test_update_weights(stack) -> None:
+def test_update_weights_refuses_a_row_without_score_columns(stack) -> None:
+    """The weight batch is a score write, and this row shape has no column for it.
+
+    The refusal is part of the contract: a driver that quietly dropped the batch
+    would leave the caller believing a reinforcement landed.
+    """
     result = stack.embed.embed("weighted")
-    stack.vector.upsert_chunk(make_stamp("w1", "weighted"), result.dense, result.sparse)
-    stack.vector.upsert_chunk(make_stamp("w2", "weighted"), result.dense, result.sparse)
-    stack.vector.update_weights(
-        [WeightUpdate(chunk_id="w1", decay_weight=0.3, last_reinforced=123.0, reinforce_count=2)]
-    )
-    assert stack.vector.get_chunk("w1").decay_weight == pytest.approx(0.3, abs=1e-6)
-    row = raw_chunk(stack, "w1")
-    assert int(row["reinforce_count"]) == 2
-    assert row["last_reinforced"] is not None
-    assert stack.vector.get_chunk("w2").decay_weight == pytest.approx(1.0, abs=1e-6)
+    upsert_with_score(stack, make_stamp("w1", "weighted"), result.dense, result.sparse)
+
+    with pytest.raises(StorageVersionError) as refused:
+        stack.vector.update_weights(
+            [WeightUpdate(chunk_id="w1", decay_weight=0.3, last_reinforced=123.0, reinforce_count=2)]
+        )
+
+    assert "score store" in str(refused.value)
+    assert "Recovery:" in str(refused.value)
+    assert stack.vector.get_chunk("w1").decay_weight == pytest.approx(1.0, abs=1e-6)
 
 
 def test_update_chunk_state_usage_counts(stack) -> None:
-    """hit_increment>0 also refreshes last_hit_at; zero and None update nothing."""
+    """The counter is a score write and refuses; the reconcile flag still lands."""
     result = stack.embed.embed("stateful")
     stack.vector.upsert_chunk(make_stamp("s1", "stateful"), result.dense, result.sparse)
-    stack.vector.update_chunk_state(["s1"], hit_increment=4, needs_reconcile=True)
-    row = raw_chunk(stack, "s1")
-    assert int(row["hit_count"]) == 4
-    assert row["last_hit_at"] is not None and float(row["last_hit_at"]) > 0.0
-    assert row["needs_reconcile"] is True
 
-    stack.vector.update_chunk_state(["s1"], hit_increment=0)
-    assert int(raw_chunk(stack, "s1")["hit_count"]) == 4  # zero touches nothing
+    with pytest.raises(StorageVersionError) as refused:
+        stack.vector.update_chunk_state(["s1"], hit_increment=4, needs_reconcile=True)
+    assert "hit_increment" in str(refused.value)
+
+    stack.vector.update_chunk_state(["s1"], hit_increment=0, needs_reconcile=True)
+    assert raw_chunk(stack, "s1")["needs_reconcile"] is True
 
     stack.vector.update_chunk_state(["s1"], needs_reconcile=False)
     assert raw_chunk(stack, "s1")["needs_reconcile"] is False
 
     stack.vector.update_chunk_state(["s1"])
-    assert int(raw_chunk(stack, "s1")["hit_count"]) == 4  # no args -> no-op
+    assert raw_chunk(stack, "s1")["needs_reconcile"] is False  # no args -> no-op
 
 
 def test_update_chunk_state_batch_and_unknown(stack) -> None:
     result = stack.embed.embed("batch state")
     stack.vector.upsert_chunk(make_stamp("s2", "batch state"), result.dense, result.sparse)
     stack.vector.upsert_chunk(make_stamp("s3", "batch state"), result.dense, result.sparse)
-    stack.vector.update_chunk_state(["s2", "s3", "ghost"], hit_increment=1, needs_reconcile=True)
+    stack.vector.update_chunk_state(["s2", "s3", "ghost"], needs_reconcile=True)
     for chunk_id in ("s2", "s3"):
-        row = raw_chunk(stack, chunk_id)
-        assert int(row["hit_count"]) == 1
-        assert row["needs_reconcile"] is True
+        assert raw_chunk(stack, chunk_id)["needs_reconcile"] is True
 
 
 def test_list_chunks_filter_pagination(stack) -> None:

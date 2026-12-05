@@ -4,15 +4,17 @@ Implements the full VectorStore surface (prd-08 appendix B.1) on a lazy
 pyarrow/LanceDB table named "chunks". The schema carries every appendix A.1
 field: verbatim text, dense and structured sparse vectors, session/turn bounds,
 and the cues/provenance/score structs. A chunk's mutable decay state and usage
-counters are not on the row: they live in the score store, and a dataset still
-carries their columns as a frozen copy only until the migration rebuilds it.
+counters are not on the row at all: they live in the score store, and a dataset
+that predates that split keeps them as a frozen copy only until the migration
+rebuilds it.
 
-Search is hybrid: a dense ANN prefilter (cosine) followed by a sparse
-dot-product re-rank so the stored sparse vectors actually participate in
-ranking. Metadata filters (profile_id, decay floor, ingestion window, session,
-turn window, entities, consolidation flag) are pushed into the LanceDB SQL
-WHERE clause. Reads of a past committed version back a snapshot_read. Writes
-merge with a chunk_id primary key (upsert), consolidations and weight updates
+Search is the exact scan: a static admission pass over the vector table's own
+columns, an exact cosine over the in-process vector face, a join of the current
+scores, the dynamic decay bands and the reinforcement weights. Metadata filters
+(profile_id, ingestion window, session, turn window, entities, consolidation
+flag) are pushed into the LanceDB SQL WHERE clause; the decay bands are not, the
+row no longer carries a current weight. Reads of a past committed version back a
+snapshot_read. Writes merge with a chunk_id primary key (upsert), consolidations
 are batched column updates, and purge_range removes an overlapping turn window
 for one session in one delete.
 """
@@ -35,9 +37,8 @@ from lancedb.query import ColumnOrdering
 from lancedb.table import LanceTable
 
 import mnemoseed_local.config as config_module
-from mnemoseed_local.config import RECALL_PATH_LEGACY, RECALL_PATH_SPLIT, RECALL_PATHS
+from mnemoseed_local.config import RECALL_PATH_SPLIT, RECALL_PATHS
 from mnemoseed_local.schema.stamp import (
-    EXPLICIT_PIN_SOURCE,
     ChunkStamp,
     CognitiveTier,
     Cues,
@@ -56,6 +57,7 @@ from mnemoseed_local.storage.ports import (
     SearchHit,
     SparseVector,
     StaticAdmission,
+    StorageError,
     WeightUpdate,
 )
 from mnemoseed_local.storage.registry import VECTOR_DRIVERS, register
@@ -65,7 +67,7 @@ from mnemoseed_local.storage.score_store import (
     ChunkScore,
     ChunkScores,
     ScoreSeedIncompleteError,
-    default_decay,
+    default_score,
 )
 from mnemoseed_local.storage.vector_face import (
     FaceRow,
@@ -80,6 +82,7 @@ from mnemoseed_local.storage.version_gate import (
     StorageVersionError,
     marker_path,
     read_marker,
+    stamp_dataset,
 )
 from mnemoseed_local.util.process_memory import process_commit_mb
 
@@ -112,25 +115,10 @@ def _rank_key(hit: SearchHit) -> tuple[float, str]:
 #: a page is a batch, never a bound — the loops below stop on a short page.
 _SCAN_PAGE = 50_000
 
-#: Warning cadence for a split path that fell back to the direct scan.
-_FACE_WARN_INTERVAL_S = 60.0
-
 #: Backoff between face-build retries: doubling from the base, capped. A store
 #: that cannot build must not pay a full rebuild attempt on every single read.
 _FACE_RETRY_BASE_S = 1.0
 _FACE_RETRY_CAP_S = 60.0
-
-#: The stamp value for a row whose table has no score columns. Such a row is
-#: always served through the read-side score overlay, which replaces both score
-#: fields with the store's current state, so this is never a served value.
-_ABSENT_DECAY = 1.0
-
-#: The recovery for a rebuilt dataset asked to serve the direct scan: the split
-#: path is the one that reads its weights from the score store.
-_RECOVERY_SERVE_SPLIT = (
-    'set [recall] path = "split" — a rebuilt dataset cannot push the decay band into the'
-    " direct scan's WHERE clause"
-)
 
 
 def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
@@ -213,20 +201,19 @@ class LanceDbEmbeddedStore:
         self._write_lock = threading.Lock()
         self._clock = clock if clock is not None else time.monotonic
         # The exact-scan face and the score link are wired by the factory, never
-        # by the driver's own params: a stack without them serves the legacy
-        # read path and the row-removal paths simply have no score rows to drop.
-        self._recall_path = RECALL_PATH_LEGACY
+        # by the driver's own params. A stack without the score link cannot rank
+        # at all; the row-removal paths simply have no score rows to drop.
+        self._recall_path = RECALL_PATH_SPLIT
         self._scores: ChunkScores | None = None
         self._face: VectorFace | None = None
         self._face_version = 0
         self._face_checked_at = 0.0
-        self._face_warned_at = 0.0
         self._face_rebuilds = 0
         self._face_build_failures = 0
         self._face_retry_at = 0.0
         self._face_retry_delay_s = _FACE_RETRY_BASE_S
-        self._ensure_table()
-        self._vector_schema_version = self._reconcile_vector_schema()
+        created = self._ensure_table()
+        self._vector_schema_version = self._reconcile_vector_schema(created=created)
 
     def capabilities(self) -> frozenset[Capability]:
         return self.info.capabilities
@@ -288,15 +275,19 @@ class LanceDbEmbeddedStore:
             self._vector_schema_version = VECTOR_SCHEMA_SCORE_SPLIT
             self._note_face_version()
 
-    def _reconcile_vector_schema(self) -> int:
+    def _reconcile_vector_schema(self, *, created: bool) -> int:
         """Compare the dataset's recorded shape with the columns it has.
 
-        Neither direction of disagreement is survivable: a rebuilt table without
-        its record cannot be told from a fresh one, and a record promising a
-        rebuilt table while the columns survive means the rebuild stopped
-        halfway. Both refuse by name rather than serving or writing a mismatched
-        dataset.
+        A dataset this call created is the rebuilt shape by construction, and
+        that is where its record comes from. Otherwise neither direction of
+        disagreement is survivable: a rebuilt table without its record cannot be
+        told from one whose rebuild stopped halfway, and a record promising a
+        rebuilt table while the columns survive is that same half state. Both
+        refuse by name rather than serving or writing a mismatched dataset.
         """
+        if created:
+            stamp_dataset(self._uri)
+            return VECTOR_SCHEMA_SCORE_SPLIT
         marker = read_marker(self._uri)
         present = self.score_columns_present
         if marker is None:
@@ -327,11 +318,11 @@ class LanceDbEmbeddedStore:
 
         Each caller supplies its own recovery, because "the column is gone" is
         not an instruction: the operator has to know whether to write the score
-        store, select the split read path, or restore the snapshot.
+        store, record the counter there, or restore the snapshot.
         """
         if self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
             raise StorageVersionError(
-                f"{what} lives in the score store: this dataset was rebuilt without its score"
+                f"{what} is on the score store: this dataset was rebuilt without its score"
                 " columns by 'mnemoseed-local migrate'."
                 f" Recovery: {recovery}"
             )
@@ -574,7 +565,7 @@ class LanceDbEmbeddedStore:
 
     def get_chunk(self, chunk_id: str) -> ChunkStamp | None:
         rows = self._table.search().where(f"chunk_id = {_escape(chunk_id)}").limit(1).to_list()
-        return self._to_stamp(rows[0]) if rows else None
+        return self._stamps(rows)[0] if rows else None
 
     def search(
         self,
@@ -583,37 +574,8 @@ class LanceDbEmbeddedStore:
         filter: ChunkFilter,
         top_k: int,
     ) -> list[SearchHit]:
-        """Ranked hybrid search over the requested window (read path decides how)."""
-        if self._recall_path == RECALL_PATH_SPLIT:
-            hits = self._split_search(dense, sparse, filter, top_k)
-            if hits is not None:
-                return hits
-        return self._legacy_search(dense, sparse, filter, top_k)
-
-    def _legacy_search(
-        self,
-        dense: Sequence[float],
-        sparse: SparseVector | None,
-        filter: ChunkFilter,
-        top_k: int,
-    ) -> list[SearchHit]:
-        where = self._filter_sql(filter)
-        candidate_k = max(top_k * 4, top_k + 50)
-        rows = (
-            self._table.search(list(dense), vector_column_name="vector_dense")
-            .where(where)
-            .metric("cosine")
-            .limit(candidate_k)
-            .to_list()
-        )
-        hits: list[SearchHit] = []
-        for row in rows:
-            dense_sim = 1.0 - float(row["_distance"])
-            sparse_sim = self._sparse_similarity(sparse, row) if sparse is not None else None
-            score = _fused_similarity(dense_sim, sparse_sim)
-            hits.append(SearchHit(chunk=self._to_stamp(row), similarity=float(score)))
-        hits.sort(key=_rank_key)
-        return hits[:top_k]
+        """Ranked search over the requested window, by the exact scan."""
+        return self._split_search(dense, sparse, filter, top_k)
 
     def near_duplicate(
         self, vector: Sequence[float], threshold: float, profile_id: str | None = None
@@ -666,8 +628,8 @@ class LanceDbEmbeddedStore:
         if not matches:
             return []
         matches.sort(key=lambda entry: (-entry[0], entry[1]))
-        rows_by_id = {str(row["chunk_id"]): row for row in rows}
-        return [(self._to_stamp(rows_by_id[chunk_id]), similarity) for similarity, chunk_id in matches]
+        stamps = dict(zip((str(row["chunk_id"]) for row in rows), self._stamps(rows), strict=True))
+        return [(stamps[chunk_id], similarity) for similarity, chunk_id in matches]
 
     def snapshot_read(self, filter: ChunkFilter) -> list[ChunkStamp]:
         version = self._table.version
@@ -679,7 +641,7 @@ class LanceDbEmbeddedStore:
         for offset in range(0, total, step):
             batch = snapshot.search().where(where).limit(min(step, total - offset)).offset(offset).to_list()
             rows.extend(batch)
-        return [self._to_stamp(row) for row in rows]
+        return self._stamps(rows)
 
     def distinct_profile_ids(self) -> set[str]:
         """Every captured namespace, paged as a projection-only scan."""
@@ -718,7 +680,7 @@ class LanceDbEmbeddedStore:
             .to_list()
         )
         return PageResult(
-            items=[self._to_stamp(row) for row in rows],
+            items=self._stamps(rows),
             total=total,
             offset=page.offset,
             limit=page.limit,
@@ -781,13 +743,7 @@ class LanceDbEmbeddedStore:
 
     @property
     def recall_path(self) -> str:
-        """The path this store actually serves.
-
-        Never the configured one: a split selection whose face cannot be built
-        serves the direct scan, so it must not report itself as split.
-        """
-        if self._recall_path == RECALL_PATH_SPLIT and self._face is None:
-            return RECALL_PATH_LEGACY
+        """The read path this store serves: the exact scan, and nothing else."""
         return self._recall_path
 
     @property
@@ -796,47 +752,52 @@ class LanceDbEmbeddedStore:
         return self._face
 
     def attach_scores(self, scores: ChunkScores) -> None:
-        """Wire the score store: row removal co-deletes, split ranking reads it."""
+        """Wire the score store: row removal co-deletes, the ranking reads it."""
         self._scores = scores
 
     def select_recall_path(self, path: str) -> None:
-        """Select the read path and build the exact-scan face for ``split``.
+        """Select the read path — the exact scan — and build its face.
 
-        ``split`` refuses a store whose scores have not finished seeding: ranking
-        a partially scored table would rank past rows it cannot weigh, and the
-        refusal has to be loud because that is a data-integrity state, not a
-        performance one.
+        The direct scan that ranked inside one vector query is gone: it read a
+        weight the row no longer carries, so the only path left is admission on
+        the vector table plus ranking in process against the score store. Asking
+        for anything else refuses rather than serving a different rank order
+        under the same name.
 
-        A face build failure is not fatal: the split path serves the direct scan
-        (the legacy query) and warns, because a silent empty result would be the
-        worst outcome of this feature. The build is retried on the read path.
+        A dataset that still carries its score columns refuses until its copy is
+        finished (see ``_require_complete_scores``). A face that cannot be built
+        refuses too: it is the only scorer this path has.
         """
         if path not in RECALL_PATHS:
             raise ValueError(f"unknown recall path {path!r}")
-        if path == RECALL_PATH_SPLIT:
-            self._require_complete_scores()
-        else:
-            # The direct scan pushes the decay floor into the store's WHERE
-            # clause; a rebuilt dataset has no such column, so serving it would
-            # admit rows the floor exists to exclude.
-            self._require_score_columns("the direct scan's decay floor", _RECOVERY_SERVE_SPLIT)
-        self._recall_path = path
         if path != RECALL_PATH_SPLIT:
-            self._face = None
-            return
+            raise StorageVersionError(
+                f"recall path {path!r} is gone: recall ranks against the score store, so"
+                ' [recall] path = "split"; a dataset that still carries its score columns is'
+                " rebuilt by 'mnemoseed-local migrate'"
+            )
+        self._require_complete_scores()
+        self._recall_path = path
         self._face = self._rebuild_face("startup")
 
     def _require_complete_scores(self) -> None:
-        """Refuse the split path on a store whose score rows are incomplete.
+        """Refuse a dataset whose score copy has not finished.
 
         An empty vector table has nothing unscored, so the first boot of a fresh
-        home passes. A table with rows and no finished seed does not, and the
-        recovery depends on the shape: re-seeding needs the score columns, which
-        a rebuilt dataset no longer has.
+        home passes. A dataset that still carries its score columns and whose
+        copy is unfinished does not: ranking it would weigh the rows it copied
+        and rank past the rest by a default that is not their state.
+
+        A rebuilt dataset is never gated: the migration seeds and verifies
+        before it drops the columns, a fresh one has nothing to copy, and a
+        chunk with no score row resolves to its decay curve rather than to a
+        claim about the copy.
         """
         scores = self._scores
         if scores is None:
-            raise ScoreSeedIncompleteError("the split read path needs a score store and none is attached")
+            raise ScoreSeedIncompleteError("the exact scan needs a score store and none is attached")
+        if self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
+            return
         rows = int(self._table.count_rows())
         if rows == 0:
             return
@@ -844,36 +805,26 @@ class LanceDbEmbeddedStore:
         if state == SCORE_SEED_COMPLETE:
             return
         logger.error(
-            "refusing the split recall path: score store seed is %r for %d vector rows",
+            "refusing the recall read path: score store seed is %r for %d vector rows",
             state,
             rows,
         )
-        if self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
-            recovery = (
-                "this dataset was rebuilt without its score columns, so there is nothing left to"
-                " seed from: restore the pre-migration snapshot that 'mnemoseed-local migrate'"
-                " keeps beside the dataset"
-            )
-        else:
-            recovery = (
-                'boot once with [recall] path = "legacy" — the boot seeding resumes and finishes'
-                ' the copy — then set [recall] path = "split" again'
-            )
         raise ScoreSeedIncompleteError(
             f"score store seed is {state!r} ({scores.count()} score rows) for {rows} vector rows;"
-            f" the split read path would rank past unscored rows. Recovery: {recovery}"
+            " the read path would rank past rows it cannot weigh."
+            " Recovery: run 'mnemoseed-local migrate' with the service off — it finishes the copy"
+            " into scores.db, verifies it against the score columns, and rebuilds the dataset"
+            " without them"
         )
 
     @property
     def face_state(self) -> str:
-        """The exact-scan face's state: ``off``, ``serving`` or ``degraded``.
+        """The exact-scan face's state: ``serving`` or ``degraded``.
 
-        ``degraded`` means the split path is selected but the face cannot be
-        built, so recall is serving the direct scan: the status surface reports
-        that, not the configured path.
+        ``degraded`` means the face cannot be built, so reads refuse until a
+        later attempt succeeds: the status surface reports that, because a
+        read path that cannot rank is not serving.
         """
-        if self._recall_path != RECALL_PATH_SPLIT:
-            return "off"
         return "serving" if self._face is not None else "degraded"
 
     @property
@@ -891,31 +842,30 @@ class LanceDbEmbeddedStore:
         """Full face builds since this store was opened (diagnostics)."""
         return self._face_rebuilds
 
-    def _rebuild_face(self, reason: str) -> VectorFace | None:
-        """Build the face from the store; ``None`` when the build fails.
+    def _rebuild_face(self, reason: str) -> VectorFace:
+        """Build the face from the store, and refuse the read when it fails.
 
-        A failed build is not fatal: the split path serves the direct scan and
-        warns, and the next read retries. Only the first failure of a run is a
-        warning — a store that cannot build would otherwise log once a second.
+        The face is this path's only scorer, so a build that fails has nothing
+        to serve: the refusal carries the failure and the next read retries
+        after a backoff that doubles to a cap. The failure is logged once per
+        run — a store that cannot build would otherwise log once a second.
         """
         started = time.perf_counter()
         before_mb = process_commit_mb()
         try:
             face = self._build_face()
-        except Exception:
+        except Exception as exc:
             self._face_build_failures += 1
             self._face_retry_at = self._clock() + self._face_retry_delay_s
             self._face_retry_delay_s = min(_FACE_RETRY_CAP_S, self._face_retry_delay_s * 2.0)
             if self._face_build_failures == 1:
-                logger.warning(
-                    "vector face build failed (%s): the split recall path serves the direct scan"
-                    " until a later read can rebuild it",
-                    reason,
-                    exc_info=True,
-                )
+                logger.error("vector face build failed (%s)", reason, exc_info=True)
             else:
                 logger.debug("vector face build failed again (%s)", reason, exc_info=True)
-            return None
+            raise StorageError(
+                f"the exact scan has no vector face: the build failed ({exc}), and recall has no"
+                f" other read path. The next read retries in {self.face_retry_in_s} s"
+            ) from exc
         elapsed = time.perf_counter() - started
         after_mb = process_commit_mb()
         self._face_rebuilds += 1
@@ -940,71 +890,63 @@ class LanceDbEmbeddedStore:
         sparse: SparseVector | None,
         filter: ChunkFilter,
         top_k: int,
-    ) -> list[SearchHit] | None:
-        """The ordered read path: admit, score, join, gate, truncate, fuse.
+    ) -> list[SearchHit]:
+        """The read path: admit, score, join, gate, truncate, fuse.
 
-        Returns ``None`` when the face cannot serve (missing or too far out of
-        step with the store and unrebuildable), so the caller can fall back.
+        The order is the contract (storage kernel v2 §3.3): the dynamic gate
+        applies to the FULL admission set before any truncation, so a sub-floor
+        row never consumes a candidate slot.
         """
-        try:
-            if self._scores is None:
-                # Ranking without the current weights would be ranking on the
-                # frozen column again: serve the direct scan instead of a
-                # result that looks right and is not.
-                self._warn_face_fallback("the split read path has no score store")
-                return None
-            face = self._current_face()
-            if face is None:
-                return None
-            admission = StaticAdmission.from_filter(filter)
-            rank = DynamicRank.from_filter(filter)
-            # 1. static admission: ids only, the vector table's own semantics.
-            ids = self._admitted_ids(admission)
-            if not ids:
-                return []
-            # 2. exact cosine over the admission set (the in-process face).
-            scored = face.rank(ids, numpy.asarray(dense, dtype=numpy.float32))
-            # 3. left join the current scores; a missing row resolves to default.
-            current: dict[str, ChunkScore] = dict(self._scores.get_many(ids))
-            now = time.time()
-            admitted: list[tuple[FaceRow, float]] = []
-            # 4. the dynamic gate over the FULL admission set, before truncation.
-            for row, similarity in scored:
-                state = current.get(row.chunk_id)
-                decay = (
-                    state.decay_weight
-                    if state is not None
-                    else default_decay(
-                        row.confidence,
-                        row.source,
-                        consolidated=row.consolidated,
-                        ingested_at=row.ingested_at,
-                        now=now,
-                    )
+        scores = self._scores
+        if scores is None:
+            raise ScoreSeedIncompleteError(
+                "the exact scan ranks on the score store and this store has none attached:"
+                " a vector row does not carry the current weights"
+            )
+        face = self._current_face()
+        admission = StaticAdmission.from_filter(filter)
+        rank = DynamicRank.from_filter(filter)
+        # 1. static admission: ids only, the vector table's own semantics.
+        ids = self._admitted_ids(admission)
+        if not ids:
+            return []
+        # 2. exact cosine over the admission set (the in-process face).
+        scored = face.rank(ids, numpy.asarray(dense, dtype=numpy.float32))
+        # 3. left join the current scores; a missing row resolves to its default.
+        current: dict[str, ChunkScore] = dict(scores.get_many(ids))
+        now = time.time()
+        admitted: list[tuple[FaceRow, float, ChunkScore]] = []
+        # 4. the dynamic gate over the FULL admission set, before truncation.
+        for row, similarity in scored:
+            state = current.get(row.chunk_id) or default_score(
+                row.chunk_id,
+                confidence=row.confidence,
+                source=row.source,
+                consolidated=row.consolidated,
+                ingested_at=row.ingested_at,
+                last_reinforced=row.ingested_at,
+                now=now,
+            )
+            if rank.admits(state.decay_weight, explicit_pin=row.explicit_pin):
+                admitted.append((row, similarity, state))
+        # 5. truncate by DENSE similarity to the candidate window.
+        candidates = admitted[: max(top_k * 4, top_k + 50)]
+        if not candidates:
+            return []
+        # 6. fuse sparse inside that window, order by the fused score.
+        rows = self._rows_by_ids([row.chunk_id for row, _, _ in candidates])
+        hits: list[SearchHit] = []
+        for row, similarity, state in candidates:
+            stored = rows.get(row.chunk_id)
+            if stored is None:
+                continue
+            sparse_sim = self._sparse_similarity(sparse, stored) if sparse is not None else None
+            hits.append(
+                SearchHit(
+                    chunk=self._to_stamp(stored, score=state),
+                    similarity=float(_fused_similarity(similarity, sparse_sim)),
                 )
-                if rank.admits(decay, explicit_pin=row.explicit_pin):
-                    admitted.append((row, similarity))
-            # 5. truncate by DENSE similarity to the candidate window.
-            candidates = admitted[: max(top_k * 4, top_k + 50)]
-            if not candidates:
-                return []
-            # 6. fuse sparse inside that window, order by the fused score.
-            rows = self._rows_by_ids([row.chunk_id for row, _ in candidates])
-            hits: list[SearchHit] = []
-            for row, similarity in candidates:
-                stored = rows.get(row.chunk_id)
-                if stored is None:
-                    continue
-                sparse_sim = self._sparse_similarity(sparse, stored) if sparse is not None else None
-                hits.append(
-                    SearchHit(
-                        chunk=self._to_stamp(stored),
-                        similarity=float(_fused_similarity(similarity, sparse_sim)),
-                    )
-                )
-        except Exception:
-            self._warn_face_fallback("the split read path raised", exc_info=True)
-            return None
+            )
         hits.sort(key=_rank_key)
         return hits[:top_k]
 
@@ -1105,7 +1047,7 @@ class LanceDbEmbeddedStore:
         """Record that the face is current for the version this write produced."""
         self._face_version = int(self._table.version)
 
-    def _current_face(self) -> VectorFace | None:
+    def _current_face(self) -> VectorFace:
         """The face, re-checked against the store at most once a second.
 
         The signal is the pair ``(version, count)`` read from a probe handle: a
@@ -1114,19 +1056,21 @@ class LanceDbEmbeddedStore:
         metadata. When either disagrees with what the face was built from, the
         face rebuilds before it serves.
 
-        A face that could not be built is retried here rather than staying
-        downgraded for the process's lifetime.
+        A face that could not be built is retried here, after its backoff, for
+        as long as this store lives.
         """
         face = self._face
         now = self._clock()
         if face is not None and now - self._face_checked_at < rebuild_interval_s():
             return face
         if face is None:
-            if self._recall_path != RECALL_PATH_SPLIT or now < self._face_retry_at:
-                return None
+            if now < self._face_retry_at:
+                raise StorageError(
+                    "the exact scan has no vector face: its last build failed and recall has no"
+                    f" other read path. The next attempt is in {self.face_retry_in_s} s"
+                )
             self._face = self._rebuild_face("retry after a failed build")
-            if self._face is not None:
-                self._face_checked_at = now
+            self._face_checked_at = now
             return self._face
         try:
             # The serving handle keeps the version it opened, so its own pair is
@@ -1139,9 +1083,11 @@ class LanceDbEmbeddedStore:
             probe = self._db.open_table(self.table_name)
             version = int(probe.version)
             rows = int(probe.count_rows())
-        except Exception:
-            self._warn_face_fallback("the vector store could not be checked", exc_info=True)
-            return None
+        except Exception as exc:
+            raise StorageError(
+                f"the exact scan could not check its store ({exc}), so it cannot tell whether the"
+                " face it holds still matches the dataset"
+            ) from exc
         # Only a successful probe may advance the throttle: a check that could
         # not run is not a check.
         self._face_checked_at = now
@@ -1152,13 +1098,6 @@ class LanceDbEmbeddedStore:
             f"store moved (version {self._face_version}->{version}, rows {len(face)}->{rows})"
         )
         return self._face
-
-    def _warn_face_fallback(self, reason: str, *, exc_info: bool = False) -> None:
-        now = self._clock()
-        if now - self._face_warned_at < _FACE_WARN_INTERVAL_S:
-            return
-        self._face_warned_at = now
-        logger.warning("%s: recall serves the direct scan instead", reason, exc_info=exc_info)
 
     def _face_written(self, rows: Sequence[dict[str, Any]]) -> None:
         """Record rows this store just wrote, so no rebuild is needed for them."""
@@ -1188,13 +1127,7 @@ class LanceDbEmbeddedStore:
     # ------------------------------------------------------------ schema
 
     def _schema(self) -> pa.Schema:
-        """The A.1 row shape this release targets: no score columns on the row.
-
-        A dataset reaches this shape by the migration that rebuilds it. A
-        dataset created before that migration runs keeps the five score columns
-        as a frozen copy (``_storage_schema``); both shapes are readable, and
-        only the migration removes the second one.
-        """
+        """The A.1 row shape: a chunk row carries no score state at all."""
         sparse = pa.struct(
             [
                 pa.field("indices", pa.list_(pa.int64())),
@@ -1274,30 +1207,6 @@ class LanceDbEmbeddedStore:
             ]
         )
 
-    #: The five score columns a dataset carries until the migration rebuilds it,
-    #: each inserted after the field it historically followed.
-    _LEGACY_SCORE_LAYOUT: tuple[tuple[str, pa.DataType, str], ...] = (
-        ("decay_weight", pa.float32(), "score"),
-        ("last_reinforced", pa.float64(), "decay_weight"),
-        ("hit_count", pa.int64(), "needs_reconcile"),
-        ("last_hit_at", pa.float64(), "hit_count"),
-        ("reinforce_count", pa.int64(), "last_hit_at"),
-    )
-
-    def _storage_schema(self) -> pa.Schema:
-        """The row shape a dataset is created with.
-
-        It is the A.1 row plus the five score columns: a dataset keeps them as a
-        frozen copy until the migration rebuilds it, and the release that
-        removes them for good is the one that also stops creating datasets this
-        way.
-        """
-        fields = list(self._schema())
-        for name, column_type, anchor in self._LEGACY_SCORE_LAYOUT:
-            position = next(index for index, field in enumerate(fields) if field.name == anchor)
-            fields.insert(position + 1, pa.field(name, column_type))
-        return pa.schema(fields)
-
     def _existing_tables(self) -> list[str]:
         """Table names in this database.
 
@@ -1311,7 +1220,8 @@ class LanceDbEmbeddedStore:
         tables = getattr(listing, "tables", None)
         return [str(name) for name in tables] if tables is not None else []
 
-    def _ensure_table(self) -> None:
+    def _ensure_table(self) -> bool:
+        """Open the dataset's table, or create it; ``True`` when it was created."""
         if self.table_name in self._existing_tables():
             self._table = self._db.open_table(self.table_name)
             # rules_json: B2.7 standing constraints; explicit_pin: design/09
@@ -1327,8 +1237,9 @@ class LanceDbEmbeddedStore:
             ):
                 if name not in self._table.schema.names:
                     self._add_nullable_column(name, column_type)
-        else:
-            self._table = self._db.create_table(self.table_name, schema=self._storage_schema())
+            return False
+        self._table = self._db.create_table(self.table_name, schema=self._schema())
+        return True
 
     def _add_nullable_column(self, name: str, column_type: pa.DataType) -> None:
         """Add one NULL-born column (existing rows stay NULL until rewritten)."""
@@ -1421,7 +1332,15 @@ class LanceDbEmbeddedStore:
                 row.pop(field, None)
         return row
 
-    def _to_stamp(self, row: dict[str, Any]) -> ChunkStamp:
+    def _to_stamp(self, row: dict[str, Any], *, score: ChunkScore | None = None) -> ChunkStamp:
+        """One stored row as a stamp, with the score state it can supply.
+
+        A row of this shape carries no weight of its own: the values come from
+        the score store, and a row with no score row resolves to its decay-curve
+        default. Nothing outside the domain is invented here — a "just
+        reinforced" weight for a row nobody has touched would outlive every
+        floor the ranking applies.
+        """
         cues_row = row["cues"] or {}
         prov_row = row["provenance"] or {}
         score_row = row["score"] or {}
@@ -1429,6 +1348,7 @@ class LanceDbEmbeddedStore:
         valence = float(valence_raw) if isinstance(valence_raw, (int, float)) else None
         peripheral_gaps = bool(row["peripheral_gaps"])
         has_emotion = valence is not None or peripheral_gaps
+        decay_weight, last_reinforced = self._stored_score(row, score)
         return ChunkStamp(
             chunk_id=str(row["chunk_id"]),
             profile_id=str(row["profile_id"]),
@@ -1461,10 +1381,8 @@ class LanceDbEmbeddedStore:
                     for event in (prov_row.get("history") or [])
                 ],
             ),
-            decay_weight=float(row["decay_weight"]) if "decay_weight" in row else _ABSENT_DECAY,
-            last_reinforced=(
-                float(row["last_reinforced"]) if row.get("last_reinforced") is not None else None
-            ),
+            decay_weight=decay_weight,
+            last_reinforced=last_reinforced,
             score=float(score_row.get("total", 0.0)),
             consolidated=bool(row["consolidated"]),
             needs_reconcile=bool(row.get("needs_reconcile", False)),
@@ -1483,6 +1401,67 @@ class LanceDbEmbeddedStore:
         except ValueError, TypeError:
             return []
         return parsed if isinstance(parsed, list) else []
+
+    def _stored_score(self, row: dict[str, Any], score: ChunkScore | None) -> tuple[float, float | None]:
+        """The decay state a stamp reports: the row's frozen copy, or a resolved score.
+
+        A dataset that still carries the score columns supplies the copy it was
+        written with; a rebuilt row supplies nothing, so the caller passes the
+        value the score store holds. Neither is invented here: a row with no
+        value of its own and nothing resolved for it refuses, because a weight
+        nobody recorded would outlive every floor the ranking applies.
+        """
+        decay = row.get("decay_weight")
+        if decay is not None:
+            baseline = row.get("last_reinforced")
+            return float(decay), None if baseline is None else float(baseline)
+        if score is None:
+            raise StorageVersionError(
+                f"chunk {str(row['chunk_id'])!r} carries no decay_weight and no score was resolved"
+                " for it: this row shape keeps that value in the score store, and a stamp is never"
+                " given a weight nobody recorded"
+            )
+        return float(score.decay_weight), float(score.last_reinforced)
+
+    def _missing_score(self, row: dict[str, Any], now: float) -> ChunkScore:
+        """The state of a row with no score row: the decay curve from its ingestion."""
+        prov_row = row["provenance"] or {}
+        ingested_at = float(row["ingested_at"])
+        return default_score(
+            str(row["chunk_id"]),
+            confidence=float(prov_row.get("confidence", 0.5)),
+            source=str(prov_row.get("source", "")),
+            consolidated=bool(row["consolidated"]),
+            ingested_at=ingested_at,
+            last_reinforced=ingested_at,
+            now=now,
+        )
+
+    def _stamps(self, rows: Sequence[dict[str, Any]]) -> list[ChunkStamp]:
+        """Stamps for stored rows, with the score state the row no longer carries.
+
+        A rebuilt dataset's rows have no score columns, and the score store is
+        the only place their values live: a read that has no score store behind
+        it refuses rather than reporting a weight nobody recorded.
+        """
+        if self._vector_schema_version < VECTOR_SCHEMA_SCORE_SPLIT:
+            return [self._to_stamp(row) for row in rows]
+        if not rows:
+            return []
+        scores = self._scores
+        if scores is None:
+            raise StorageVersionError(
+                f"{self._uri} was rebuilt without its score columns by 'mnemoseed-local migrate',"
+                " so its weights live in scores.db and this store has no score store attached:"
+                " a read here would have to invent them"
+            )
+        ids = [str(row["chunk_id"]) for row in rows]
+        found = scores.get_many(ids)
+        now = time.time()
+        return [
+            self._to_stamp(row, score=found.get(chunk_id) or self._missing_score(row, now))
+            for row, chunk_id in zip(rows, ids, strict=True)
+        ]
 
     # ------------------------------------------------------------- helpers
 
@@ -1523,23 +1502,15 @@ class LanceDbEmbeddedStore:
 
     def _filter_extra_sql(self, filter: ChunkFilter) -> list[str]:
         parts: list[str] = []
-        if filter.pin_min_decay is not None and filter.pin_min_decay < filter.min_decay:
-            # design/09 §3.5 route (b): two-band admission in the STORAGE
-            # prefilter — sub-floor rows must be explicit pins. The flag covers
-            # new rows; the provenance-source disjunct keeps pre-flag legacy
-            # rows authoritative (NULL flag never changes class membership).
-            self._require_score_columns("a decay band", _RECOVERY_SERVE_SPLIT)
-            pin_band = (
-                f"((explicit_pin = true OR provenance['source'] = {_escape(EXPLICIT_PIN_SOURCE)}) "
-                f"AND decay_weight >= {_escape(filter.pin_min_decay)})"
+        if filter.min_decay > 0.0 or filter.pin_min_decay is not None:
+            # A decay band is a ranking rule, and the row carries no current
+            # weight to express it against. Ignoring it here would silently
+            # widen the read; the band belongs to the ranking side.
+            raise StorageError(
+                "a storage scan cannot express a decay band: the current weight lives in the"
+                " score store, so a floor belongs to the ranking side of a read, not to this"
+                " WHERE clause"
             )
-            if filter.min_decay > 0.0:
-                parts.append(f"(decay_weight >= {_escape(filter.min_decay)} OR {pin_band})")
-            else:
-                parts.append(pin_band)
-        elif filter.min_decay > 0.0:
-            self._require_score_columns("a decay band", _RECOVERY_SERVE_SPLIT)
-            parts.append(f"decay_weight >= {_escape(filter.min_decay)}")
         if filter.ingested_after is not None:
             parts.append(f"ingested_at >= {_escape(filter.ingested_after)}")
         if filter.ingested_before is not None:

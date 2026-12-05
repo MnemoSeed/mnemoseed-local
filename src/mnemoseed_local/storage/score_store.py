@@ -43,6 +43,7 @@ import numpy
 from mnemoseed_local.schema.stamp import ChunkStamp
 from mnemoseed_local.storage.drivers._threadlocal import ThreadLocalConnections
 from mnemoseed_local.storage.ports import WeightUpdate
+from mnemoseed_local.storage.version_gate import StorageVersionError
 
 __all__ = [
     "DEFAULT_SEED_PAGE_SIZE",
@@ -282,32 +283,57 @@ def default_decay(
     return decay_weight(confidence, lam, days)
 
 
+def default_score(
+    chunk_id: str,
+    *,
+    confidence: float,
+    source: str,
+    consolidated: bool,
+    ingested_at: float,
+    last_reinforced: float,
+    now: float,
+    lambda_per_type: Mapping[str, float] | None = None,
+) -> ChunkScore:
+    """The state of a chunk that has no score row.
+
+    A missing row means the chunk was never reinforced and never swept, so the
+    weight is the decay curve evaluated from its own ingestion time. Both the
+    stamp read and the ranking join resolve a missing row here, so the two
+    cannot disagree.
+    """
+    return ChunkScore(
+        chunk_id=chunk_id,
+        decay_weight=default_decay(
+            confidence,
+            source,
+            consolidated=consolidated,
+            ingested_at=ingested_at,
+            now=now,
+            lambda_per_type=lambda_per_type,
+        ),
+        last_reinforced=last_reinforced,
+        hit_count=0,
+        last_hit_at=None,
+        reinforce_count=0,
+    )
+
+
 def resolve_missing_score(
     chunk: ChunkStamp,
     *,
     now: float,
     lambda_per_type: Mapping[str, float] | None = None,
 ) -> ChunkScore:
-    """The default state of a chunk that has no score row.
-
-    A missing row means the chunk was never reinforced and never swept, so the
-    weight is the decay curve evaluated from its own ingestion time and the
-    baseline is that same timestamp.
-    """
-    return ChunkScore(
-        chunk_id=chunk.chunk_id,
-        decay_weight=default_decay(
-            chunk.provenance.confidence,
-            chunk.provenance.source,
-            consolidated=chunk.consolidated,
-            ingested_at=chunk.ingested_at,
-            now=now,
-            lambda_per_type=lambda_per_type,
-        ),
+    """The default state of a chunk that has no score row."""
+    return default_score(
+        chunk.chunk_id,
+        confidence=chunk.provenance.confidence,
+        source=chunk.provenance.source,
+        consolidated=chunk.consolidated,
+        ingested_at=chunk.ingested_at,
         last_reinforced=_baseline(chunk),
-        hit_count=0,
-        last_hit_at=None,
-        reinforce_count=0,
+        now=now,
+        lambda_per_type=lambda_per_type,
     )
 
 
@@ -551,6 +577,11 @@ class ScoreStore:
             return
         try:
             self._seed_pages(conn, source, page_size=page_size)
+        except StorageVersionError as exc:
+            # The source refused: its dataset no longer carries the columns this
+            # copy reads. There is nothing to resume from, and its own refusal
+            # says what the score store is the only copy of.
+            logger.warning("score-store seeding cannot resume: %s", exc)
         except Exception:
             # Leave the state at ``running``: the copy is insert-only, so the
             # next boot resumes it instead of trusting a partial store.
