@@ -61,6 +61,7 @@ from mnemoseed_local.storage.ports import (
     WeightUpdate,
 )
 from mnemoseed_local.storage.registry import VECTOR_DRIVERS, register
+from mnemoseed_local.storage.score_coverage import gap_sentence
 from mnemoseed_local.storage.score_store import (
     SCORE_FIELDS,
     SCORE_SEED_COMPLETE,
@@ -790,8 +791,10 @@ class LanceDbEmbeddedStore:
                 " rebuilt by 'mnemoseed-local migrate'"
             )
         self._require_complete_scores()
-        self._face = self._rebuild_face("startup")
+        # The coverage line goes first: a face build that raises refuses the boot,
+        # and the record of which rows lost their weights must outlive it.
         self._report_score_coverage()
+        self._face = self._rebuild_face("startup")
 
     def _report_score_coverage(self) -> None:
         """Name a gap between vector rows and score rows, once per boot.
@@ -811,14 +814,7 @@ class LanceDbEmbeddedStore:
         coverage = self.score_coverage
         if coverage["missing"] == 0:
             return
-        logger.error(
-            "score coverage: %d of %d vector rows have no score row: those rows serve at their"
-            " decay-curve default. Nothing deletes a score row together with its vector row, so"
-            " scores.db was replaced or edited out of band; %s",
-            coverage["missing"],
-            coverage["rows"],
-            "restore the pre-migration snapshot 'mnemoseed-local migrate' keeps beside the dataset",
-        )
+        logger.error("score coverage: %s", gap_sentence(coverage))
 
     def _require_complete_scores(self) -> None:
         """Refuse a dataset whose score copy has not finished.

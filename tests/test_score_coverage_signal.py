@@ -23,6 +23,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mnemoseed_local.schema.turn import HostId
+from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+from mnemoseed_local.storage.ports import StorageError
+from mnemoseed_local.storage.score_store import ScoreStore
 
 _PROFILE = "default"
 _CHUNK_LOGGER = "mnemoseed_local.storage.drivers.lancedb_embedded"
@@ -115,6 +118,42 @@ def test_a_score_row_lost_out_of_band_is_reported_at_boot_and_on_healthz(
     assert "1 of 2" in message
     assert "scores.db" in message
     assert "restore the pre-migration snapshot" in message
+
+
+def test_the_coverage_line_survives_a_failed_face_build(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gap is named even when the same boot cannot build its face.
+
+    The build failure is the louder of the two, and it is the only one that
+    refuses the boot; the coverage line is the record of which rows lost their
+    weights, so a build that raises must not take it down with the boot.
+    """
+    home = _home(tmp_path)
+    with auth_support.boot(home) as client:
+        _drain(client, "sess-kept", 1_000.0, "the deploy window is 02:00 UTC")
+        _drain(client, "sess-lost", 2_000.0, "the rollback needs a migration snapshot")
+    with sqlite3.connect(home / "scores.db") as conn:
+        conn.execute("DELETE FROM chunk_score WHERE rowid IN (SELECT rowid FROM chunk_score LIMIT 1)")
+
+    store = LanceDbEmbeddedStore(uri=home / "chunks.lance", dimensions=64)
+    scores = ScoreStore(home / "scores.db")
+    try:
+        store.attach_scores(scores)
+
+        def explode() -> None:
+            raise RuntimeError("simulated build failure")
+
+        monkeypatch.setattr(store, "_build_face", explode)
+        with caplog.at_level(logging.ERROR, logger=_CHUNK_LOGGER):
+            with pytest.raises(StorageError, match="face"):
+                store.select_recall_path("split")
+    finally:
+        scores.close()
+
+    signals = _signals(caplog)
+    assert len(signals) == 1, "the coverage line must outlive the failed face build"
+    assert "1 of 2" in signals[0].getMessage()
 
 
 def test_a_fresh_home_keeps_its_coverage_after_capturing_again(

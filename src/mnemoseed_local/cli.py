@@ -777,6 +777,7 @@ def _print_migration_fields(fields: tuple[tuple[str, str], ...]) -> None:
 
 def cmd_status(args: argparse.Namespace) -> int:
     from mnemoseed_local.rest_client import resolve_client
+    from mnemoseed_local.storage.score_coverage import gap_sentence
 
     client = resolve_client(args)
     try:
@@ -813,6 +814,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     recall_path = health.get("recall", {}).get("path")
     if recall_path:
         print(f"recall: {recall_path}")
+    coverage = health.get("score_coverage")
+    if isinstance(coverage, dict) and coverage.get("missing", 0) > 0:
+        print(f"score coverage: {gap_sentence(coverage)}")
     if refinement is None:
         print("refinement: unknown (the config could not be loaded)")
     else:
@@ -864,10 +868,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from mnemoseed_local.storage.ports import StorageError
 
     unregistered_profiles: list[str] = []
+    coverage: dict[str, int] | None = None
     try:
         stores = build_stores(config)
         checks.append(("storage", True, "all layers resolved; capability gate passed"))
         unregistered_profiles = _unregistered_profile_ids(stores)
+        coverage = getattr(stores, "score_coverage", None)
     except StorageError as exc:
         checks.append(("storage", False, str(exc)))
         return _doctor_report(checks)
@@ -877,6 +883,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 asyncio.run(stores.close())
         except Exception:
             pass
+
+    if coverage is not None:
+        checks.append(_score_coverage_check(coverage))
 
     router = RoleRouter(routes=config.llm, audit=None)
     dream_route = config.llm.get("dream")
@@ -959,6 +968,24 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ):
         print(line)
     return _doctor_report(checks, warnings)
+
+
+def _score_coverage_check(coverage: dict[str, int]) -> tuple[str, bool, str]:
+    """The checklist row for vector rows that have no score row.
+
+    A gap is a failed check, not a warning: those rows rank at their decay-curve
+    default instead of their recorded weight, and the recovery is an operator
+    step no restart performs.
+    """
+    from mnemoseed_local.storage.score_coverage import gap_sentence
+
+    if coverage["missing"] > 0:
+        return ("score coverage", False, gap_sentence(coverage))
+    return (
+        "score coverage",
+        True,
+        f"{coverage['rows']} vector rows and {coverage['score_rows']} score rows, none missing",
+    )
 
 
 def _doctor_report(checks: list[tuple[str, bool, str]], warnings: list[tuple[str, str]] | None = None) -> int:

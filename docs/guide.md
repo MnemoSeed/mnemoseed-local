@@ -395,6 +395,21 @@ Current technical surfaces include:
 - A loopback daemon, MCP gateway, CLI, web console, durable `daemon.log`, and
   an in-process TCP-probe watchdog with a socket-alive veto against spurious kills.
 
+### Score coverage
+
+`mnemoseed-local status` prints one `score coverage:` line when the vector
+dataset holds rows without a score row, and `mnemoseed-local doctor` carries a
+`score coverage` checklist row for the same counts. A score row is the recorded
+weight a rebuilt chunk row no longer carries, so those rows serve at their
+decay-curve default instead of their recorded weight: recall keeps working and
+ranks them by the fallback, and `doctor` fails that row until the counts match.
+
+Nothing in the product removes a score row without its vector row, so a gap
+means `scores.db` was replaced or edited out of band. To recover the weights,
+restore the pre-migration snapshot that `mnemoseed-local migrate` keeps as
+`migration-snapshot` beside the dataset: stop the daemon and put its copy of
+the dataset back in place.
+
 ### Recent recall work
 
 - Recall can bridge some differences in wording using semantic signals, and

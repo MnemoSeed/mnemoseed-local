@@ -192,6 +192,16 @@ def test_readme_states_the_two_consequences_of_migrating() -> None:
     assert "intentionally left newer" in README
 
 
+def test_guide_documents_the_score_coverage_troubleshooting_entry() -> None:
+    """A gap between vector rows and score rows has an operator-facing home."""
+    assert "### Score coverage" in GUIDE
+    section = GUIDE.split("### Score coverage", 1)[1].split("\n### ", 1)[0]
+    assert "mnemoseed-local status" in section
+    assert "mnemoseed-local doctor" in section
+    assert "scores.db" in section
+    assert "pre-migration snapshot" in section
+
+
 def test_zh_mvp_does_not_claim_manual_only_dream() -> None:
     assert "dream --once（手动）" not in ZH_MVP
 
