@@ -192,6 +192,27 @@ def test_readme_states_the_two_consequences_of_migrating() -> None:
     assert "intentionally left newer" in README
 
 
+def test_guide_documents_the_score_coverage_troubleshooting_entry() -> None:
+    """The entry carries the whole recovery, not only the rollback.
+
+    Copying a snapshot back restores the dataset; it restores no weight on its
+    own, because the score store the migration left behind still claims a
+    complete seed. The entry has to carry the deletion that makes the seed run
+    again and the rebuild that verifies it.
+    """
+    assert "### Score coverage" in GUIDE
+    section = GUIDE.split("### Score coverage", 1)[1].split("\n### ", 1)[0]
+    assert "mnemoseed-local status" in section
+    assert "mnemoseed-local doctor" in section
+    assert "migration-snapshot" in section
+    assert "scores.db" in section
+    assert "scores.db-wal" in section
+    assert "mnemoseed-local migrate --replace-snapshot" in section
+    assert "discard" in section.lower()
+    assert "report no coverage" in section
+    assert "restore the weights" not in section
+
+
 def test_zh_mvp_does_not_claim_manual_only_dream() -> None:
     assert "dream --once（手动）" not in ZH_MVP
 

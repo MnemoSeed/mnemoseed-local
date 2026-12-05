@@ -37,6 +37,7 @@ from mnemoseed_local.storage.ports import (
 )
 from mnemoseed_local.storage.registry import DRIVER_REGISTRIES
 from mnemoseed_local.storage.score_store import ScoreSource, ScoreStore
+from mnemoseed_local.storage.version_gate import VECTOR_SCHEMA_SCORE_SPLIT
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +108,15 @@ class Stores:
 
         The driver computes it from the store it actually serves; a driver that
         does not expose it reports nothing rather than a number nobody measured.
+        A pre-split row still carries its own weight, so a short score store
+        there is a copy in progress rather than lost state — silence matches the
+        driver's own boot signal instead of contradicting it.
         """
         store = self.instances["vector"].get(DEFAULT_INSTANCE)
         driver = getattr(store, "inner", store)
+        version = int(getattr(driver, "vector_schema_version", VECTOR_SCHEMA_SCORE_SPLIT))
+        if version < VECTOR_SCHEMA_SCORE_SPLIT:
+            return None
         coverage = getattr(driver, "score_coverage", None)
         return dict(coverage) if isinstance(coverage, dict) else None
 

@@ -35,7 +35,7 @@ S4 删 `_legacy_search` 时，连带退役了 S2 §5 的「过期失败开放回
 
 ## R41 — AC-7 的文档面与测量面
 
-- **文档面（已交付）**：`472-fragment-compaction-v1.md` 顶部与 `472-fragment-compaction-slices-v1.md` 顶部各加 supersede 横幅——碎片常量归 #481（`481-storage-kernel-v2.md` §3.6：`FRAGMENT_INTERVAL_S` 删除，`hard_fragments` / `cooldown_s` 重推导且不低于 `MIN_CYCLE_SPACING_S`），两条不变式（`MIN_CYCLE_SPACING_S`、读窗口、`SnapshotPinLost` → 503）仍归 #472；历史正文一字未改。
+- **文档面（已交付）**：`472-fragment-compaction-v1.md` 顶部与 `472-fragment-compaction-slices-v1.md` 顶部各加 supersede 横幅——碎片常量归 #481（`481-storage-kernel-v2.md` §3.6：`FRAGMENT_INTERVAL_S` 删除，`hard_fragments` / `cooldown_s` 重推导且不低于 `MIN_CYCLE_SPACING_S`），三条不变式（`MIN_CYCLE_SPACING_S`、读窗口、`SnapshotPinLost` → 503）仍归 #472；历史正文一字未改。
 - **测量面（MEASURED，迁移后的真实语料副本）**：副本 `%TEMP%\opencode\481-s3\home`，先只读核对：`vector_schema_version = 2`、`rows = 21894`、`table.version = 16757`、评分行 21894、`seed_state = complete`、行内无评分列。命令：
   `uv run python -m mnemoseed_local.eval.read_path_parity --home <copy>`
   | 指标 | 值 |
@@ -46,7 +46,7 @@ S4 删 `_legacy_search` 时，连带退役了 S2 §5 的「过期失败开放回
   | 存储级 µs/行 | **38.738** |
   | matmul p50（21,894×1024 f32） | **4.56 ms**（AC-5a ≤ 8 ms ✓） |
   | face 构建 / 常驻 | 0.764 s / 94.1 MiB（21,894 行） |
-  | 存储增长 | `chunks.lance` 树 **4,912,364,536 B** + `scores.db` **2,326,528 B** |
+  | 存储增长 | `chunks.lance` 树 **4,912,364,536 B** + `scores.db` **2,326,528 B**；迁移**峰值**磁盘占用 **≈1.87× 原 home**（快照 + 重写，非稳定态增长），峰值过后净回收 **788,184 B**（#492 实测） |
   | AC-5b 比值 | 1762.56 / 1693.55 = **1.041**（≤ 1.15 ✓） |
 - **INHERITED**：#488 的 legacy 端到端 p50 **1693.55 ms** 由 QA / 该批报告给出，本批未重测——该路径在 S4 之后已不存在，无法再在同一副本上重跑；因此这里的比值只能作为「对 #488 基线」的对照，不作为独立复现。
 - **归属未变**：碎片常量的重推导仍留 #472 的 v5；AC-7 因此无未交付项，`#472` 的去留仍由 owner 裁定。

@@ -13,6 +13,7 @@ from mnemoseed_local.cli import _opencode_mcp_registered, build_parser, main, mo
 from mnemoseed_local.config import default_config_toml, load_config
 from mnemoseed_local.hardware import recommended_tier
 from mnemoseed_local.llm.types import HealthReport
+from mnemoseed_local.storage.score_coverage import gap_sentence
 
 
 @pytest.fixture
@@ -521,6 +522,154 @@ def test_doctor_report_lists_new_checks_in_order(cli_home: Path, monkeypatch, ca
     assert out.index("dream llm") < out.index("dream model")
     # the informational tier line is config-only, before the storage assembly
     assert out.index("hardware tier") < out.index("storage")
+
+
+# --------------------------------------- score coverage on status and doctor
+
+
+def _status_health(score_coverage: dict[str, int] | None = None) -> dict:
+    health: dict = {
+        "preset": "embedded",
+        "gate": {"ok": True},
+        "capabilities": {},
+        "recall": {"path": "split"},
+    }
+    if score_coverage is not None:
+        health["score_coverage"] = score_coverage
+    return health
+
+
+def _run_status(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], health: dict
+) -> tuple[int, str]:
+    class _Client:
+        profile_id = "default"
+
+        def get(self, path: str) -> dict:
+            if path == "/healthz":
+                return health
+            return {"config": {"dream": {"auto_trigger": False, "llm": {}}}}
+
+    monkeypatch.setattr("mnemoseed_local.rest_client.resolve_client", lambda args: _Client())
+    monkeypatch.setattr("mnemoseed_local.cli._refinement_state", lambda: None)
+    code = main(["status"])
+    return code, capsys.readouterr().out
+
+
+def test_status_names_a_score_coverage_gap(monkeypatch, capsys) -> None:
+    """The operator's own verb prints the shared sentence, not a paraphrase of it."""
+    coverage = {"rows": 2, "score_rows": 1, "missing": 1}
+    code, out = _run_status(monkeypatch, capsys, _status_health(coverage))
+
+    assert code == 0
+    line = next(line for line in out.splitlines() if line.startswith("score coverage:"))
+    assert line == f"score coverage: {gap_sentence(coverage)}"
+    assert out.index("recall: split") < out.index("score coverage:")
+
+
+def test_status_is_silent_when_every_row_has_a_score_row(monkeypatch, capsys) -> None:
+    code, out = _run_status(monkeypatch, capsys, _status_health({"rows": 2, "score_rows": 2, "missing": 0}))
+
+    assert code == 0
+    assert "score coverage" not in out
+
+
+def test_status_is_silent_without_a_coverage_block(monkeypatch, capsys) -> None:
+    """A daemon that reports no coverage leaves the line with nothing to say."""
+    code, out = _run_status(monkeypatch, capsys, _status_health(None))
+
+    assert code == 0
+    assert "score coverage" not in out
+
+
+def test_status_is_silent_on_a_partial_coverage_block(monkeypatch, capsys) -> None:
+    """A block carrying only ``missing`` says nothing about the row counts."""
+    health = _status_health(None)
+    health["score_coverage"] = {"missing": 1}
+    code, out = _run_status(monkeypatch, capsys, health)
+
+    assert code == 0
+    assert "score coverage" not in out
+
+
+class _CoverageDoctorStores:
+    """A stores object whose coverage is only readable while it is open."""
+
+    def __init__(self, coverage: dict[str, int]) -> None:
+        self._coverage = coverage
+        self._open = True
+
+    @property
+    def score_coverage(self) -> dict[str, int]:
+        assert self._open, "the coverage must be read before the stores are closed"
+        return self._coverage
+
+    async def close(self) -> None:
+        self._open = False
+
+
+class _UnreadableCoverageStores:
+    """A stores object whose coverage read fails."""
+
+    @property
+    def score_coverage(self) -> dict[str, int]:
+        raise RuntimeError("the vector layer is unreadable")
+
+    async def close(self) -> None:
+        pass
+
+
+def _doctor_with_coverage(cli_home: Path, monkeypatch: pytest.MonkeyPatch, coverage: dict[str, int]) -> None:
+    _write_doctor_config(cli_home)
+    _mock_doctor_backend(cli_home, monkeypatch)
+    monkeypatch.setattr(
+        "mnemoseed_local.storage.factory.build_stores",
+        lambda config: _CoverageDoctorStores(coverage),
+    )
+
+
+def test_doctor_fails_a_score_coverage_gap(cli_home: Path, monkeypatch, capsys) -> None:
+    """A gap fails the checklist row, right after the storage it qualifies."""
+    coverage = {"rows": 2, "score_rows": 1, "missing": 1}
+    _doctor_with_coverage(cli_home, monkeypatch, coverage)
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("[FAIL] score coverage"))
+    assert row == f"[FAIL] score coverage: {gap_sentence(coverage)}"
+    assert out.index("] storage:") < out.index("] score coverage:") < out.index("] dream llm:")
+
+
+def test_doctor_reports_a_coverage_read_that_raises(cli_home: Path, monkeypatch, capsys) -> None:
+    """A store that cannot be read fails the row with the error, not a traceback."""
+    _write_doctor_config(cli_home)
+    _mock_doctor_backend(cli_home, monkeypatch)
+    monkeypatch.setattr(
+        "mnemoseed_local.storage.factory.build_stores", lambda config: _UnreadableCoverageStores()
+    )
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("[FAIL] score coverage"))
+    assert "the vector layer is unreadable" in row
+
+
+def test_doctor_passes_complete_score_coverage(cli_home: Path, monkeypatch, capsys) -> None:
+    _doctor_with_coverage(cli_home, monkeypatch, {"rows": 2, "score_rows": 2, "missing": 0})
+
+    assert main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("[  ok] score coverage"))
+    assert "none missing" in row
+
+
+def test_doctor_omits_the_row_when_coverage_is_not_measured(cli_home: Path, monkeypatch, capsys) -> None:
+    """A driver that does not measure coverage reports nothing, not a zero."""
+    _write_doctor_config(cli_home)
+    _mock_doctor_backend(cli_home, monkeypatch)
+
+    assert main(["doctor"]) == 0
+    assert "score coverage" not in capsys.readouterr().out
 
 
 # ------------------------------------------- B1 T3: doctor "ensemble verifier" check
