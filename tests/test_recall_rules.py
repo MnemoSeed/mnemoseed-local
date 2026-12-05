@@ -516,7 +516,7 @@ def test_session_recent_on_pre_b27_table_succeeds(tmp_path: Path, monkeypatch: p
     uri = tmp_path / "old.lance"
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe2.lance", dimensions=64)
-    old_schema = probe._schema().remove(probe._schema().get_field_index("rules_json"))
+    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("rules_json"))
     db.create_table("chunks", schema=old_schema)
     cfg = tmp_path / "config.toml"
     cfg.write_text(

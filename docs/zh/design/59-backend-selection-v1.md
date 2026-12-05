@@ -181,7 +181,7 @@ v1 被独立 QA 判 **5 BLOCKER / 10 IMPORTANT / 7 NIT**。本轮不是叠加补
 | 漂移检测：`verify_manifest` 不等即 `InvalidRun` | `manifest.py:121-123`；`cli.py:92` |
 | S0 序列：`_verify_home` → `snapshot_pristine` → `baseline = directory_digest(pristine)` → 每 run 断言 `directory_digest(work) == baseline` → `pin_home_in_config(work)` → `daemon_context(work)` | `eval/realcorpus_recall/cli.py:157-188`；`corpus.py:69-87`；`isolation.py:109-122` |
 | 该 pin 对**任何留下旁挂文件的只读打开**都敏感（`-shm`/`-wal`） | `.mnemoseeding/works/design-addenda-20261202/471-execution-state-recall-mechanism-v2.md:38,271` |
-| 23 列冻结清单（A.1）只跑 lance | `tests/contract/test_schema_freeze.py:33-57,60` |
+| 18 列冻结清单（A.1）只跑 lance；五个评分列已迁出（`scores.db`），否定断言防「忘了删」 | `tests/contract/test_schema_freeze.py:33-53,67-85,87-97` |
 
 ### 2.5 契约套件与 doctor 的现状（v2 新增两行）
 

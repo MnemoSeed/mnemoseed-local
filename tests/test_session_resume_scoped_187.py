@@ -284,7 +284,7 @@ def test_session_parent_id_column_migrates_and_legacy_rows_stay_null(tmp_path: P
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe.lance", dimensions=DIMENSION)
     embedder = SyntheticEmbedder(dimension=DIMENSION)
-    old_schema = probe._schema().remove(probe._schema().get_field_index("session_parent_id"))
+    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("session_parent_id"))
     db.create_table("chunks", schema=old_schema)
     legacy = make_stamp("legacy-1", "pre-lineage turn")
     emb = embedder.embed(legacy.text)

@@ -103,6 +103,31 @@ Import does not add score-pool credit and therefore does not trigger dreams;
 run `mnemoseed-local dream once` yourself if you want consolidation.
 See the [import guide](docs/guide.md#import-historical-sessions).
 
+## Storage migration
+
+`mnemoseed-local migrate` rebuilds the chunk table without the five score
+columns it no longer needs: their current values already live in `scores.db`.
+It is a maintenance verb and a one-way one.
+
+1. `mnemoseed-local off` — the migration refuses to run while the service is on,
+   and holds the start/stop transition lock for the whole rebuild.
+2. `mnemoseed-local migrate --dry-run` — rows, target paths, and the disk the
+   rebuild needs (a worst case of about three times the dataset).
+3. `mnemoseed-local migrate` — copies the dataset and `scores.db` into
+   `migration-snapshot/` beside them, verifies that every vector row has a score
+   row, rebuilds the table in one transaction, and stamps the dataset with a new
+   identity. If a snapshot already exists it refuses rather than overwrite it:
+   pass `--replace-snapshot` to state that intent.
+
+The home becomes split-only: the daemon needs `[recall] path = "split"` in
+`config.toml`, because the direct-scan path reads its decay floor from a column
+the rebuild removed. `scores.db` is intentionally left newer than the
+`migration-snapshot/` copy: it is the current state, the snapshot is the bytes at
+the moment of the rebuild.
+
+To roll back by hand: stop the daemon, delete `chunks.lance`, and copy
+`migration-snapshot/chunks.lance` back into its place.
+
 ## Documentation and support
 
 - [Complete guide](docs/guide.md): setup, memory behavior, configuration, and troubleshooting.
