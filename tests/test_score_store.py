@@ -9,6 +9,7 @@ insert-only, page-per-commit copy whose integrity is counted in source rows.
 
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 import struct
@@ -426,6 +427,263 @@ def test_start_seed_runs_on_a_background_thread_and_is_a_no_op_once_complete(
 
     # a completed copy is not restarted
     assert store.start_seed(source) is None
+
+
+class _Barrier:
+    """Park the seeding thread at a known point until the test releases it."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.released = threading.Event()
+
+    def wait(self) -> None:
+        self.entered.set()
+        if not self.released.wait(30.0):  # pragma: no cover - a wedged test run
+            raise AssertionError("the test never released the seeding thread")
+
+
+class _ParkingSource(_Source):
+    """A paging source that parks the reader just after a given offset's page."""
+
+    def __init__(self, rows: Sequence[Mapping[str, Any]], *, park_at: int, barrier: _Barrier) -> None:
+        super().__init__(rows)
+        self._park_at = park_at
+        self._barrier = barrier
+
+    def read_score_page(self, offset: int, limit: int) -> Sequence[Mapping[str, Any]]:
+        rows = super().read_score_page(offset, limit)
+        if offset == self._park_at:
+            self._barrier.wait()
+        return rows
+
+
+class _TouchingSource(_Source):
+    """A paging source that reads a public store method from the seeding thread."""
+
+    def __init__(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        store: ScoreStore,
+        park_at: int,
+        barrier: _Barrier,
+        seen: list[int],
+    ) -> None:
+        super().__init__(rows)
+        self._store = store
+        self._park_at = park_at
+        self._barrier = barrier
+        self._seen = seen
+
+    def read_score_page(self, offset: int, limit: int) -> Sequence[Mapping[str, Any]]:
+        rows = super().read_score_page(offset, limit)
+        if offset == self._park_at:
+            self._seen.append(self._store.count())
+            self._barrier.wait()
+            self._seen.append(self._store.count())
+        return rows
+
+
+def _meta_of(db: Path) -> tuple[dict[str, str], int]:
+    """Read ``score_meta`` and the row count straight from the file, no store."""
+    raw = sqlite3.connect(db)
+    try:
+        meta = {str(key): str(value) for key, value in raw.execute("SELECT key, value FROM score_meta")}
+        count = int(raw.execute("SELECT COUNT(*) FROM chunk_score").fetchone()[0])
+    finally:
+        raw.close()
+    return meta, count
+
+
+def test_close_leaves_an_in_flight_seed_transaction_to_its_own_thread(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Teardown must never pull a live handle out from under the seeding thread.
+
+    The copy is parked inside its completion transaction (the clock is read
+    there), so ``close`` provably lands while that transaction is open: the own
+    thread runs it to its commit, and the closed pool refuses everyone else.
+    """
+    db = tmp_path / "scores.db"
+    barrier = _Barrier()
+
+    def clock() -> float:
+        barrier.wait()
+        return 1_700_000_000.0
+
+    store = ScoreStore(db, clock=clock)
+    source = _Source([_row(f"c{index}", decay=0.5, baseline=1.0) for index in range(5)])
+    thread = store.start_seed(source)
+    assert thread is not None
+    assert barrier.entered.wait(30.0)
+
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        store.close()
+        store.close()  # a second teardown must close nothing twice
+        assert not barrier.released.is_set()
+        barrier.released.set()
+        thread.join(30.0)
+
+    assert not thread.is_alive()
+    assert [record.getMessage() for record in caplog.records] == []
+
+    meta, count = _meta_of(db)
+    assert meta["seed_state"] == "complete"
+    assert meta["seeded_rows"] == "5"
+    assert count == 5
+
+    # the pool stays closed: no thread may open a connection after teardown
+    with pytest.raises(sqlite3.ProgrammingError):
+        store.count()
+    assert store.start_seed(source) is None
+
+
+def test_close_between_pages_stops_the_copy_at_the_page_boundary(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stop is cooperative: the copy starts no further transaction and leaves
+    the resumable ``running`` state behind, without logging a fault."""
+    db = tmp_path / "scores.db"
+    barrier = _Barrier()
+    store = ScoreStore(db)
+    source = _ParkingSource(
+        [_row(f"c{index}", decay=0.5, baseline=1.0) for index in range(20)],
+        park_at=10,
+        barrier=barrier,
+    )
+    thread = store.start_seed(source, page_size=10)
+    assert thread is not None
+    assert barrier.entered.wait(30.0)
+
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        store.close()
+        barrier.released.set()
+        thread.join(30.0)
+
+    assert not thread.is_alive()
+    assert [record.getMessage() for record in caplog.records] == []
+
+    meta, count = _meta_of(db)
+    assert meta["seed_state"] == "running"
+    assert meta["seeded_rows"] == "10"
+    assert "seeded_at" not in meta
+    assert count == 10
+
+
+def test_close_after_the_copy_finished_is_a_no_op(tmp_path: Path) -> None:
+    """Both orders are safe: closing a store whose copy already completed."""
+    store = _store(tmp_path)
+    source = _Source([_row("a", decay=0.5, baseline=1.0)])
+    thread = store.start_seed(source)
+    assert thread is not None
+    thread.join(30.0)
+
+    store.close()
+    store.close()
+
+    meta, count = _meta_of(tmp_path / "scores.db")
+    assert meta["seed_state"] == "complete"
+    assert count == 1
+
+
+def test_a_private_open_that_fails_reaches_the_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An open that fails for any reason must be logged, not die in the thread.
+
+    The next start resumes the copy, so a silent thread would leave the store
+    permanently unseeded behind a default one-line traceback on stderr.
+    """
+    db = tmp_path / "scores.db"
+    store = _store(tmp_path)
+    source = _Source([_row(f"c{index}", decay=0.5, baseline=1.0) for index in range(5)])
+
+    def refuse_open(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", refuse_open)
+            thread = store.start_seed(source)
+            assert thread is not None
+            thread.join(30.0)
+
+    assert not thread.is_alive()
+    assert [record.getMessage() for record in caplog.records] == [
+        "score-store seeding stopped early; it resumes on the next start"
+    ]
+
+    meta, count = _meta_of(db)
+    assert "seed_state" not in meta
+    assert count == 0
+
+    resumed = store.start_seed(source)
+    assert resumed is not None
+    resumed.join(30.0)
+    meta, count = _meta_of(db)
+    assert meta["seed_state"] == "complete"
+    assert count == 5
+
+
+def test_a_private_open_that_loses_to_teardown_stays_quiet(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Teardown winning the open race is benign: it copies nothing and logs nothing."""
+    db = tmp_path / "scores.db"
+    store = _store(tmp_path)
+    source = _Source([_row("a", decay=0.5, baseline=1.0)])
+    pool = store._conns
+    open_private = pool.open_private
+
+    def open_after_teardown() -> sqlite3.Connection:
+        store.close()
+        return open_private()
+
+    monkeypatch.setattr(pool, "open_private", open_after_teardown)
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        thread = store.start_seed(source)
+        assert thread is not None
+        thread.join(30.0)
+
+    assert not thread.is_alive()
+    assert [record.getMessage() for record in caplog.records] == []
+
+    meta, count = _meta_of(db)
+    assert "seed_state" not in meta
+    assert count == 0
+
+
+def test_seed_thread_public_calls_resolve_to_its_own_handle(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The seed thread never reads through a handle the pool can close under it.
+
+    A public read made from the seeding thread after teardown still answers from
+    the handle that thread owns, and the copy is not logged as a fault.
+    """
+    db = tmp_path / "scores.db"
+    barrier = _Barrier()
+    store = ScoreStore(db)
+    seen: list[int] = []
+    source = _TouchingSource(
+        [_row(f"c{index}", decay=0.5, baseline=1.0) for index in range(20)],
+        store=store,
+        park_at=10,
+        barrier=barrier,
+        seen=seen,
+    )
+    thread = store.start_seed(source, page_size=10)
+    assert thread is not None
+    assert barrier.entered.wait(30.0)
+
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        store.close()
+        barrier.released.set()
+        thread.join(30.0)
+
+    assert not thread.is_alive()
+    assert seen == [10, 10]
+    assert [record.getMessage() for record in caplog.records] == []
 
 
 def test_store_is_usable_from_several_threads(tmp_path: Path) -> None:

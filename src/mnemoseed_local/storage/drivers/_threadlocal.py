@@ -6,7 +6,9 @@ sequentially rather than concurrently. WAL allows concurrent readers plus a
 serialized writer across separate connections, so each thread lazily opens and
 keeps its own connection. Every open handle is tracked so ``close_all``
 releases all of them, and a closed pool refuses new connections so a driver
-never silently reopens after teardown.
+never silently reopens after teardown. A thread that can outlive teardown
+(``open_private``) owns its handle instead: closing a connection from another
+thread while its owner is inside it is not an exception but a crash.
 """
 
 from __future__ import annotations
@@ -45,6 +47,30 @@ class ThreadLocalConnections:
 
     def _local_conn(self) -> sqlite3.Connection | None:
         return cast("sqlite3.Connection | None", getattr(self._local, "conn", None))
+
+    @property
+    def closed(self) -> bool:
+        """Whether the pool has been closed; a closed pool never reopens."""
+        return self._closed
+
+    def open_private(self) -> sqlite3.Connection:
+        """Open a connection the pool never tracks and never closes.
+
+        For a thread that can outlive or race teardown: the caller owns the
+        handle and releases it itself, so ``close_all`` on another thread can
+        never close a connection that thread is executing on. The handle also
+        becomes the calling thread's own connection, so a later ``get`` on that
+        thread resolves to this handle instead of opening a pooled one.
+        """
+        with self._lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("cannot operate on a closed database")
+            conn = self._connect()
+            # Untracked from this instant: the pool keeps no reference to a
+            # handle another thread is executing on.
+            self._open.discard(conn)
+            self._local.conn = conn
+            return conn
 
     def _connect(self) -> sqlite3.Connection:
         # ``check_same_thread=False`` only permits close_all() to release a

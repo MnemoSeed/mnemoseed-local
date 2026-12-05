@@ -333,6 +333,7 @@ class ScoreStore:
         self._conns = ThreadLocalConnections(self.path)
         self._seed_lock = threading.Lock()
         self._seed_thread: threading.Thread | None = None
+        self._seed_stop = threading.Event()
         self._ensure_schema()
 
     # ------------------------------------------------------------- schema
@@ -465,16 +466,25 @@ class ScoreStore:
         Returns the number of source rows read, which is what the integrity
         accounting counts — skipped rows contribute no SQLite changes.
         """
+        return self._seed_pages(self._conn(), source, page_size=page_size)
+
+    def _seed_pages(self, conn: sqlite3.Connection, source: ScoreSource, *, page_size: int) -> int:
+        """Paged copy on a connection the caller owns.
+
+        The stop check sits at page boundaries only, never inside a transaction:
+        a copy that is asked to stop finishes the commit it already began (its
+        handle belongs to its own thread, so nothing can abort it from outside)
+        and starts no other.
+        """
         if page_size <= 0:
             raise ValueError("page_size must be positive")
-        conn = self._conn()
         with _transaction(conn):
             self._write_meta(conn, "seed_state", _SEED_RUNNING)
         read_rows = 0
         offset = 0
-        while True:
+        while not self._seed_stop.is_set():
             page = list(source.read_score_page(offset=offset, limit=page_size))
-            if not page:
+            if not page or self._seed_stop.is_set():
                 break
             values = [_source_values(row) for row in page]
             with _transaction(conn):
@@ -484,6 +494,10 @@ class ScoreStore:
             if len(page) < page_size:
                 break
             offset += len(page)
+        if self._seed_stop.is_set():
+            # ``running`` is the resumable state; the copy is insert-only, so
+            # the next start continues from what this one committed.
+            return read_rows
         with _transaction(conn):
             self._write_meta(conn, "seeded_rows", str(read_rows))
             self._write_meta(conn, "seeded_at", repr(self._clock()))
@@ -497,10 +511,10 @@ class ScoreStore:
 
         The caller never waits: the vector store keeps serving from the lazy
         default resolution while the copy runs, and ``seed_state`` reports how
-        far it got.
+        far it got. A closed store starts no copy.
         """
         with self._seed_lock:
-            if self.seed_state == _SEED_COMPLETE:
+            if self._conns.closed or self.seed_state == _SEED_COMPLETE:
                 return None
             running = self._seed_thread
             if running is not None and running.is_alive():
@@ -516,15 +530,42 @@ class ScoreStore:
             return thread
 
     def _seed_in_background(self, source: ScoreSource, page_size: int) -> None:
+        """Run the copy on a connection this thread owns and closes itself.
+
+        The handle is deliberately outside the pool's registry: a teardown
+        thread closing a connection another thread is executing on is an access
+        violation, so only its owner may release it. The pool also pins it as
+        this thread's connection, so a public call made from here resolves to
+        the handle being copied on rather than to a pooled one.
+        """
         try:
-            self.seed(source, page_size=page_size)
+            conn = self._conns.open_private()
+        except Exception:
+            # A closed pool loses the open race benignly; any other failure is a
+            # fault the daemon has to see.
+            if not self._conns.closed:
+                logger.warning(
+                    "score-store seeding stopped early; it resumes on the next start",
+                    exc_info=True,
+                )
+            return
+        try:
+            self._seed_pages(conn, source, page_size=page_size)
         except Exception:
             # Leave the state at ``running``: the copy is insert-only, so the
             # next boot resumes it instead of trusting a partial store.
             logger.warning("score-store seeding stopped early; it resumes on the next start", exc_info=True)
+        finally:
+            conn.close()
 
     def close(self) -> None:
-        """Close every connection the pool opened."""
+        """Stop the background copy and close every pooled connection.
+
+        The seeding thread's connection is not in the pool, so it is asked to
+        stop here and released by that thread afterwards; both orders are safe
+        and repeating a close closes nothing twice.
+        """
+        self._seed_stop.set()
         self._conns.close_all()
 
 
