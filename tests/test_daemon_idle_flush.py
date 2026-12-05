@@ -80,7 +80,11 @@ def funnel(
     clock = [1_800_000_000.0]
     scoring = ScoringPipeline(scorer=TurnScorer(embedder=stores.embed))
     writing = WritingPipeline(
-        store=stores.vector, inner=scoring, embedder=stores.embed, clock=lambda: clock[0]
+        store=stores.vector,
+        inner=scoring,
+        embedder=stores.embed,
+        clock=lambda: clock[0],
+        scores=stores.scores,
     )
     segmenter = TurnSegmenter(writing)
     return stores, config, writing, segmenter, clock

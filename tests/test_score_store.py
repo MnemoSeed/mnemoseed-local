@@ -30,6 +30,7 @@ from mnemoseed_local.storage.score_store import (
     ScoreUpdate,
     resolve_missing_score,
 )
+from mnemoseed_local.storage.version_gate import StorageVersionError
 
 _PROFILE = "p1"
 _DAY = 86400.0
@@ -457,6 +458,18 @@ class _ParkingSource(_Source):
         return rows
 
 
+class _RetiredSource:
+    """A source whose dataset was rebuilt without the columns it copies.
+
+    Standing in for the driver's own refusal: a rebuilt dataset has no columns
+    left, so the projection raises instead of returning an empty page that would
+    read as "nothing to copy".
+    """
+
+    def read_score_page(self, offset: int, limit: int) -> Sequence[Mapping[str, Any]]:
+        raise StorageVersionError("this dataset was rebuilt: there is no source left to seed from")
+
+
 class _TouchingSource(_Source):
     """A paging source that reads a public store method from the seeding thread."""
 
@@ -623,6 +636,32 @@ def test_a_private_open_that_fails_reaches_the_log(
     meta, count = _meta_of(db)
     assert meta["seed_state"] == "complete"
     assert count == 5
+
+
+def test_a_rebuilt_dataset_never_promises_a_resume_that_cannot_happen(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A copy has nothing to resume from once the source's columns are gone.
+
+    The migration removes the columns this copy reads, so the source refuses.
+    The log has to say that — a fixed "it resumes on the next start" would
+    promise a copy that can never run again.
+    """
+    store = _store(tmp_path)
+    source = _RetiredSource()
+
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        thread = store.start_seed(source)
+        assert thread is not None
+        thread.join(30.0)
+
+    assert not thread.is_alive()
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert messages[0].startswith("score-store seeding cannot resume:")
+    assert "no source left" in messages[0]
+    assert "resumes on the next start" not in messages[0]
+    assert store.seed_state != "complete"
 
 
 def test_a_private_open_that_loses_to_teardown_stays_quiet(

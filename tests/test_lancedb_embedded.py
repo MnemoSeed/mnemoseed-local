@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
+from score_support import make_legacy_dataset, seed_score
 
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers import lancedb_embedded as _lancedb_embedded
@@ -25,6 +26,8 @@ from mnemoseed_local.storage.ports import (
     WeightUpdate,
 )
 from mnemoseed_local.storage.registry import VECTOR_DRIVERS, register
+from mnemoseed_local.storage.score_store import ScoreStore
+from mnemoseed_local.storage.version_gate import StorageVersionError
 
 
 @pytest.fixture(autouse=True)
@@ -41,8 +44,11 @@ def embedder():
 
 @pytest.fixture
 def store(tmp_path):
+    scores = ScoreStore(tmp_path / "scores.db")
     db = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    db.attach_scores(scores)
     yield db
+    scores.close()
     asyncio.run(db.close())
 
 
@@ -95,6 +101,9 @@ def _make(
 def _write(store: LanceDbEmbeddedStore, embedder: SyntheticEmbedder, stamp: ChunkStamp) -> None:
     result = embedder.embed(stamp.text)
     store.upsert_chunk(stamp, result.dense, result.sparse)
+    scores = getattr(store, "_scores", None)
+    if scores is not None:
+        seed_score(scores, stamp)
 
 
 # ---------------------------------------------------------------- basics
@@ -680,26 +689,67 @@ def test_mark_consolidated_empty_and_unknown(store):
     store.mark_consolidated(["never-written"])
 
 
-def test_update_weights_batch(store, embedder):
-    _write(store, embedder, _make("a1", "alpha beta gamma"))
-    _write(store, embedder, _make("a2", "alpha beta delta"))
-    store.update_weights(
+# --------------------------------------- the pre-migration row shape's writers
+
+
+@pytest.fixture
+def legacy_store(tmp_path):
+    """A dataset that still carries the score columns, with its writers live.
+
+    This is the shape the previous release left on disk, and the only one the
+    score-column writers can still serve: the migration is what takes it away.
+    """
+    uri = tmp_path / "legacy.lance"
+    make_legacy_dataset(LanceDbEmbeddedStore(uri=uri, dimensions=_DIM))
+    driver = LanceDbEmbeddedStore(uri=uri, dimensions=_DIM)
+    scores = ScoreStore(tmp_path / "scores.db")
+    driver.attach_scores(scores)
+    yield driver
+    scores.close()
+    asyncio.run(driver.close())
+
+
+def _legacy_write(store: LanceDbEmbeddedStore, embedder: SyntheticEmbedder, stamp: ChunkStamp) -> None:
+    """Write a pre-migration row: the score columns come along on the row."""
+    result = embedder.embed(stamp.text)
+    store.upsert_chunk(stamp, result.dense, result.sparse)
+
+
+def _legacy_row(store: LanceDbEmbeddedStore, chunk_id: str, values: dict[str, Any]) -> None:
+    store._table.update(where=f"chunk_id = '{chunk_id}'", values=values)
+
+
+def test_update_weights_batch(legacy_store, embedder):
+    _legacy_write(legacy_store, embedder, _make("a1", "alpha beta gamma"))
+    _legacy_write(legacy_store, embedder, _make("a2", "alpha beta delta"))
+    legacy_store.update_weights(
         [
             WeightUpdate(chunk_id="a1", decay_weight=0.3, reinforce_count=2),
             WeightUpdate(chunk_id="a2", last_reinforced=500.0),
         ]
     )
-    first = store.get_chunk("a1")
+    first = legacy_store.get_chunk("a1")
     assert first is not None
     assert first.decay_weight == pytest.approx(0.3)
-    second = store.get_chunk("a2")
+    second = legacy_store.get_chunk("a2")
     assert second is not None
 
 
-def test_update_weights_partial_fields(store, embedder):
-    _write(store, embedder, _make("a1", "alpha beta gamma"))
-    store.update_weights([WeightUpdate(chunk_id="a1", decay_weight=0.0)])
-    assert store.get_chunk("a1").decay_weight == pytest.approx(0.0)
+def test_update_weights_partial_fields(legacy_store, embedder):
+    _legacy_write(legacy_store, embedder, _make("a1", "alpha beta gamma"))
+    legacy_store.update_weights([WeightUpdate(chunk_id="a1", decay_weight=0.0)])
+    assert legacy_store.get_chunk("a1").decay_weight == pytest.approx(0.0)
+
+
+def test_the_score_column_writers_refuse_the_current_row_shape(store, embedder):
+    """The row this release writes has no column for a weight or a counter."""
+    _write(store, embedder, _make("n1", "alpha beta gamma"))
+
+    with pytest.raises(StorageVersionError, match="score store"):
+        store.update_weights([WeightUpdate(chunk_id="n1", decay_weight=0.3)])
+
+    with pytest.raises(StorageVersionError, match="hit_increment"):
+        store.update_chunk_state(["n1"], hit_increment=1)
 
 
 # ---------------------------------------------------------------- chunk state
@@ -710,10 +760,11 @@ def _raw_row(store: LanceDbEmbeddedStore, chunk_id: str) -> dict:
     return rows[0] if rows else {}
 
 
-def test_update_chunk_state_hit_increment_refreshes_last_hit_at(store, embedder):
-    _write(store, embedder, _make("m1", "alpha beta gamma"))
-    store.update_chunk_state(["m1"], hit_increment=3)
-    row = _raw_row(store, "m1")
+def test_update_chunk_state_hit_increment_refreshes_last_hit_at(legacy_store, embedder):
+    _legacy_write(legacy_store, embedder, _make("m1", "alpha beta gamma"))
+    _legacy_row(legacy_store, "m1", {"hit_count": 0, "last_hit_at": None})
+    legacy_store.update_chunk_state(["m1"], hit_increment=3)
+    row = _raw_row(legacy_store, "m1")
     assert row["hit_count"] == 3
     assert row["last_hit_at"] is not None and row["last_hit_at"] > 0.0
 
@@ -726,41 +777,46 @@ def test_update_chunk_state_sets_and_clears_reconcile_flag(store, embedder):
     assert _raw_row(store, "m2")["needs_reconcile"] is False
 
 
-def test_update_chunk_state_batches_multiple_ids(store, embedder):
-    _write(store, embedder, _make("m3", "alpha beta gamma"))
-    _write(store, embedder, _make("m4", "alpha beta delta"))
-    _write(store, embedder, _make("m5", "rho sigma tau"))
-    store.update_chunk_state(["m3", "m4"], hit_increment=2, needs_reconcile=True)
+def test_update_chunk_state_batches_multiple_ids(legacy_store, embedder):
+    _legacy_write(legacy_store, embedder, _make("m3", "alpha beta gamma"))
+    _legacy_write(legacy_store, embedder, _make("m4", "alpha beta delta"))
+    _legacy_write(legacy_store, embedder, _make("m5", "rho sigma tau"))
+    for chunk_id in ("m3", "m4", "m5"):
+        _legacy_row(legacy_store, chunk_id, {"hit_count": 0, "needs_reconcile": False})
+    legacy_store.update_chunk_state(["m3", "m4"], hit_increment=2, needs_reconcile=True)
     for cid in ("m3", "m4"):
-        row = _raw_row(store, cid)
+        row = _raw_row(legacy_store, cid)
         assert row["hit_count"] == 2
         assert row["needs_reconcile"] is True
-    untouched = _raw_row(store, "m5")
+    untouched = _raw_row(legacy_store, "m5")
     assert untouched["hit_count"] == 0
     assert untouched["needs_reconcile"] is False
 
 
-def test_update_chunk_state_ignores_unknown_ids_silently(store, embedder):
-    _write(store, embedder, _make("m6", "alpha beta gamma"))
-    store.update_chunk_state(["never-written"], hit_increment=1, needs_reconcile=True)
-    row = _raw_row(store, "m6")
+def test_update_chunk_state_ignores_unknown_ids_silently(legacy_store, embedder):
+    _legacy_write(legacy_store, embedder, _make("m6", "alpha beta gamma"))
+    _legacy_row(legacy_store, "m6", {"hit_count": 0, "needs_reconcile": False})
+    legacy_store.update_chunk_state(["never-written"], hit_increment=1, needs_reconcile=True)
+    row = _raw_row(legacy_store, "m6")
     assert row["hit_count"] == 0
     assert row["needs_reconcile"] is False
 
 
-def test_update_chunk_state_noop_cases(store, embedder):
-    _write(store, embedder, _make("m7", "alpha beta gamma"))
-    store.update_chunk_state(["m7"])  # neither argument
-    store.update_chunk_state([], hit_increment=1)  # empty batch
-    row = _raw_row(store, "m7")
+def test_update_chunk_state_noop_cases(legacy_store, embedder):
+    _legacy_write(legacy_store, embedder, _make("m7", "alpha beta gamma"))
+    _legacy_row(legacy_store, "m7", {"hit_count": 0, "last_hit_at": None})
+    legacy_store.update_chunk_state(["m7"])  # neither argument
+    legacy_store.update_chunk_state([], hit_increment=1)  # empty batch
+    row = _raw_row(legacy_store, "m7")
     assert row["hit_count"] == 0
     assert row["last_hit_at"] is None
 
 
-def test_update_chunk_state_zero_hit_is_noop(store, embedder):
-    _write(store, embedder, _make("m8", "alpha beta gamma"))
-    store.update_chunk_state(["m8"], hit_increment=0)
-    row = _raw_row(store, "m8")
+def test_update_chunk_state_zero_hit_is_noop(legacy_store, embedder):
+    _legacy_write(legacy_store, embedder, _make("m8", "alpha beta gamma"))
+    _legacy_row(legacy_store, "m8", {"hit_count": 0, "last_hit_at": None})
+    legacy_store.update_chunk_state(["m8"], hit_increment=0)
+    row = _raw_row(legacy_store, "m8")
     assert row["hit_count"] == 0
     assert row["last_hit_at"] is None
 
@@ -850,7 +906,7 @@ _WRITE_STORM_BUDGET_SECONDS = 30.0
 
 
 def test_concurrent_mixed_writes_exact_counts_no_errors(tmp_path):
-    """One shared store, 8 threads x 10 mixed ops (upsert + read + weight/state
+    """One shared store, 8 threads x 10 mixed ops (upsert + read + state
     updates) must hold exact final counts, zero exceptions, and no multi-second
     per-op stall. Count/exception assertions alone cannot trip the defect:
     LanceDB falls back to directory listing when concurrent commits collide on
@@ -859,6 +915,7 @@ def test_concurrent_mixed_writes_exact_counts_no_errors(tmp_path):
     multi-second stalls, so asserting the tail per-op latency is what catches
     the un-serialized write path."""
     store = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    store.attach_scores(ScoreStore(tmp_path / "scores.db"))
     embedder = SyntheticEmbedder(dimension=_DIM)
     errors: list[Exception] = []
     finished: list[int] = []
@@ -878,8 +935,7 @@ def test_concurrent_mixed_writes_exact_counts_no_errors(tmp_path):
                     seen = store.get_chunk(chunk_id)
                     if seen is None:
                         raise AssertionError(f"worker {w} did not read back its own write {chunk_id}")
-                store.update_chunk_state([chunk_id], hit_increment=1)
-                store.update_weights([WeightUpdate(chunk_id=chunk_id, decay_weight=0.5)])
+                store.update_chunk_state([chunk_id], needs_reconcile=True)
                 local_max = max(local_max, time.monotonic() - start)
             with guard:
                 max_op.append(local_max)
@@ -916,8 +972,7 @@ def test_concurrent_mixed_writes_exact_counts_no_errors(tmp_path):
     assert total == _CONCURRENT_WORKERS * _CONCURRENT_OPS
     for w in range(_CONCURRENT_WORKERS):
         row = _raw_row(store, f"cw{w:02d}-000")
-        assert row["hit_count"] == 1
-        assert row["decay_weight"] == pytest.approx(0.5)
+        assert row["needs_reconcile"] is True
     asyncio.run(store.close())
 
 

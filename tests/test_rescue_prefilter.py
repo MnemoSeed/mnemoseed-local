@@ -1,18 +1,19 @@
-"""Route (b) rescue prefilter (design/09 §3.5, QA IMPORTANT-2): an additive
-pin-class flag in the vector-track metadata so the STORAGE prefilter itself
-excludes sub-floor non-pin chunks — the relaxed band never lets faded ordinary
-chunks consume the vector top-K window. The joint post-filter condition in the
-hybrid retriever stays as defense-in-depth.
+"""Route (b) rescue prefilter (design/09 §3.5): the pin-class flag on the row.
+
+An additive pin-class flag in the vector-track metadata lets a read tell a
+sub-floor explicit pin from a faded ordinary chunk without reading provenance
+for every row. The band itself is a ranking rule and lives in ``DynamicRank``
+(``test_read_path_split``); the storage scan carries no decay band at all, so
+these tests pin the flag's write and the refusal a band in a storage filter now
+gets.
 """
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 import pytest
 
-from mnemoseed_local.retrieve.hybrid import ExtractedCues  # noqa: F401  (re-export check)
 from mnemoseed_local.schema.stamp import (
     EXPLICIT_PIN_SOURCE,
     ChunkStamp,
@@ -22,7 +23,8 @@ from mnemoseed_local.schema.stamp import (
 )
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
-from mnemoseed_local.storage.ports import Capability, ChunkFilter
+from mnemoseed_local.storage.ports import Capability, ChunkFilter, Page, StorageError
+from mnemoseed_local.storage.score_store import ScoreStore
 
 _DIM = 64
 _PROFILE = "p1"
@@ -30,7 +32,9 @@ _PROFILE = "p1"
 
 @pytest.fixture
 def store(tmp_path: Path) -> LanceDbEmbeddedStore:
-    return LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    driver = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    driver.attach_scores(ScoreStore(tmp_path / "scores.db"))
+    return driver
 
 
 def _stamp(chunk_id: str, text: str, *, source: str, decay: float) -> ChunkStamp:
@@ -66,56 +70,38 @@ def test_metadata_view_carries_the_pin_flag() -> None:
     assert plain.metadata_filter_view()["explicit_pin"] is False
 
 
-def test_prefilter_two_band_search_admits_only_pins_below_main_floor(store) -> None:
-    """The storage prefilter itself expresses 'relax pins only': below the main
-    floor only the flashbulb pin survives the search, the faded capture chunk
-    never enters the candidate window."""
-    _seed(store, _stamp("aged-pin", "AtlasDb keeps the export warm", source=EXPLICIT_PIN_SOURCE, decay=0.2))
-    _seed(store, _stamp("faded-plain", "AtlasDb fades like any capture", source="capture.session", decay=0.2))
+def test_the_row_carries_the_pin_class_the_flag_is_derived_from(store) -> None:
+    """The stored flag is what a face row resolves; provenance is its source."""
+    _seed(store, _stamp("pin", "AtlasDb keeps the export warm", source=EXPLICIT_PIN_SOURCE, decay=1.0))
+    _seed(store, _stamp("plain", "AtlasDb fades like any capture", source="capture.session", decay=1.0))
 
-    embedder = SyntheticEmbedder(dimension=_DIM)
-    query = embedder.embed("AtlasDb")
-    hits = store.search(
-        query.dense,
-        query.sparse,
-        ChunkFilter(profile_id=_PROFILE, min_decay=0.4, pin_min_decay=0.15),
-        top_k=10,
-    )
+    rows = {row["chunk_id"]: row for row in store._table.search().to_list()}
 
-    ids = {hit.chunk.chunk_id for hit in hits}
-    assert "aged-pin" in ids
-    assert "faded-plain" not in ids
+    assert rows["pin"]["explicit_pin"] is True
+    assert rows["plain"]["explicit_pin"] is False
 
 
-def test_pin_floor_clause_covers_legacy_rows_without_the_flag(store) -> None:
-    """Rows written before the denormalized flag existed carry NULL; the pin
-    clause falls back to the authoritative provenance source so legacy pins
-    stay rescuable while legacy non-pins stay excluded."""
-    # simulate the pre-flag era: strip the column value back to NULL
-    _seed(store, _stamp("legacy-pin", "AtlasDb keeps the export warm", source=EXPLICIT_PIN_SOURCE, decay=0.2))
-    table = store._table
-    table.update(where="chunk_id = 'legacy-pin'", values={"explicit_pin": None})
+def test_a_decay_band_in_a_storage_filter_refuses(store) -> None:
+    """The band is a ranking rule; silently widening the scan is not an option.
 
-    embedder = SyntheticEmbedder(dimension=_DIM)
-    query = embedder.embed("AtlasDb")
-    hits = store.search(
-        query.dense,
-        query.sparse,
-        ChunkFilter(profile_id=_PROFILE, min_decay=0.4, pin_min_decay=0.15),
-        top_k=10,
-    )
+    The current weight lives in the score store, so a storage filter has no
+    column to evaluate it against — an ignored floor would admit exactly the
+    rows the caller excluded.
+    """
+    with pytest.raises(StorageError, match="decay band"):
+        store.list_chunks(ChunkFilter(profile_id=_PROFILE, min_decay=0.4), Page(offset=0, limit=10))
 
-    assert {hit.chunk.chunk_id for hit in hits} == {"legacy-pin"}
-    asyncio.run(store.close())
+    with pytest.raises(StorageError, match="decay band"):
+        store.snapshot_read(ChunkFilter(profile_id=_PROFILE, min_decay=0.4, pin_min_decay=0.15))
 
 
-def test_default_filter_without_pin_floor_is_unchanged(store) -> None:
-    """No ``pin_min_decay`` set -> byte-identical semantics to main: the plain
-    min_decay clause applies to everyone."""
-    sql = store._filter_sql(ChunkFilter(profile_id=_PROFILE, min_decay=0.4))
-    assert "decay_weight >= 0.4" in sql
-    assert "provenance" not in sql
-    asyncio.run(store.close())
+def test_a_band_free_storage_filter_still_scans(store) -> None:
+    """The same reader without a band is unaffected."""
+    _seed(store, _stamp("plain", "AtlasDb fades like any capture", source="capture.session", decay=1.0))
+
+    page = store.list_chunks(ChunkFilter(profile_id=_PROFILE, min_decay=0.0), Page(offset=0, limit=10))
+
+    assert [chunk.chunk_id for chunk in page.items] == ["plain"]
 
 
 def test_capability_surface_unchanged(store) -> None:

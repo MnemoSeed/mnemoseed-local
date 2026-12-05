@@ -119,11 +119,14 @@ It is a maintenance verb and a one-way one.
    identity. If a snapshot already exists it refuses rather than overwrite it:
    pass `--replace-snapshot` to state that intent.
 
-The home becomes split-only: the daemon needs `[recall] path = "split"` in
-`config.toml`, because the direct-scan path reads its decay floor from a column
-the rebuild removed. `scores.db` is intentionally left newer than the
-`migration-snapshot/` copy: it is the current state, the snapshot is the bytes at
-the moment of the rebuild.
+The daemon serves one read path: the exact scan, which ranks against
+`scores.db`. A dataset that still carries the score columns must be migrated
+before the daemon starts, because a boot cannot rank a half-copied store — and
+`mnemoseed-local migrate` is what finishes that copy and then removes the
+columns. Fresh homes need nothing: `[recall] path` defaults to `split`, and the
+direct scan that read its decay floor from a column no longer exists.
+`scores.db` is intentionally left newer than the `migration-snapshot/` copy: it
+is the current state, the snapshot is the bytes at the moment of the rebuild.
 
 To roll back by hand: stop the daemon, delete `chunks.lance`, and copy
 `migration-snapshot/chunks.lance` back into its place.

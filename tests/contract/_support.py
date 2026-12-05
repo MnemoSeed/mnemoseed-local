@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from score_support import seed_score
+
 from mnemoseed_local.schema.graph import Edge, GraphNode, NodeType, RelType
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
@@ -22,6 +24,7 @@ from mnemoseed_local.storage.drivers.sqlite_graph import SqliteGraphDriver
 from mnemoseed_local.storage.drivers.sqlite_meta import SqliteMetaDriver
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
 from mnemoseed_local.storage.ports import SparseVector
+from mnemoseed_local.storage.score_store import ScoreStore
 
 PROFILE = "alice"
 DIMENSION = 64
@@ -45,6 +48,7 @@ class ContractStack:
     graph: Any
     meta: Any
     embed: SyntheticEmbedder
+    scores: Any = None
     dimension: int = DIMENSION
     profile: str = PROFILE
 
@@ -56,16 +60,27 @@ class ContractStack:
             closer = getattr(store, "close", None)
             if closer is not None:
                 await closer()
+        if self.scores is not None:
+            self.scores.close()
 
 
 def build_embedded(tmp_path: Path) -> ContractStack:
-    """Embedded stack: lancedb chunks + sqlite graph + sqlite meta + synthetic."""
+    """Embedded stack: lancedb chunks + its score store + graph + meta + synthetic.
+
+    The score store is part of the stack, not a test extra: a chunk row carries
+    no decay state of its own, so the vector store cannot answer a stamp read
+    without it.
+    """
+    scores = ScoreStore(tmp_path / "scores.db")
+    vector = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=DIMENSION)
+    vector.attach_scores(scores)
     return ContractStack(
         backend="embedded",
-        vector=LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=DIMENSION),
+        vector=vector,
         graph=SqliteGraphDriver(path=tmp_path / "cortex.db"),
         meta=SqliteMetaDriver(path=tmp_path / "meta.db"),
         embed=SyntheticEmbedder(dimension=DIMENSION),
+        scores=scores,
     )
 
 
@@ -192,6 +207,24 @@ def write_turn_chunk(
     row["turn_start"] = int(start)
     row["turn_end"] = int(end)
     stack.vector._table.merge_insert("chunk_id").when_not_matched_insert_all().execute([row])
+
+
+def upsert_with_score(
+    stack: ContractStack,
+    stamp: ChunkStamp,
+    dense: list[float] | None = None,
+    sparse: SparseVector | None = None,
+) -> None:
+    """Write a chunk and the score row its stamped weight implies.
+
+    A chunk's decay state lives in the score store, so a fixture that writes a
+    specific weight for a row has to record it there as well; the row alone
+    carries nothing a read could resolve.
+    """
+    if dense is None:
+        dense = list(stack.text_vector(stamp.text))
+    stack.vector.upsert_chunk(stamp, dense, sparse)
+    seed_score(stack.scores, stamp)
 
 
 def raw_chunk(stack: ContractStack, chunk_id: str) -> dict[str, Any]:

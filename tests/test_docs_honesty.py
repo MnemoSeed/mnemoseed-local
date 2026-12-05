@@ -185,9 +185,10 @@ def test_documented_migration_commands_match_the_cli_parser() -> None:
 
 
 def test_readme_states_the_two_consequences_of_migrating() -> None:
-    """The config the home needs afterwards, and why the store outruns the copy."""
-    assert '[recall] path = "split"' in README
-    assert "split-only" in README
+    """One read path, the migration it requires first, and the store's recency."""
+    assert "`[recall] path` defaults to `split`" in README
+    assert "must be migrated" in README
+    assert "direct scan" in README and "no longer exists" in README
     assert "intentionally left newer" in README
 
 

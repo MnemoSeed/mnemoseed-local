@@ -1,12 +1,11 @@
-"""The split recall read path: six ordered steps, byte-comparable to legacy.
+"""The recall read path: six ordered steps of the exact scan.
 
 The order is the contract (storage kernel v2 §3.3, v3 R2): static admission on
 the vector table, exact cosine over that id set, a left join of the current
 scores, the dynamic gate over the FULL admission set, a DENSE truncation to the
 candidate window, then sparse fusion inside that window and a top-k slice.
 
-Each test below pins one of those steps through the public ``search`` surface,
-and the parity tests pin that the two paths agree on the same corpus.
+Each test below pins one of those steps through the public ``search`` surface.
 """
 
 from __future__ import annotations
@@ -72,12 +71,9 @@ class _Stack:
         self.store.upsert_chunk(stamp, _vector(cosine), None)
         seed_scores(self.scores, [stamp])
 
-    def select(self, path: str) -> None:
+    def select(self) -> None:
         self.store.attach_scores(self.scores)
-        if path == "split":
-            # The split path refuses a store whose score seed is unfinished.
-            self.scores.seed(self.store)
-        self.store.select_recall_path(path)
+        self.store.select_recall_path("split")
 
     def search(
         self,
@@ -109,22 +105,19 @@ def _ids(hits: list[Any]) -> list[str]:
     return [hit.chunk.chunk_id for hit in hits]
 
 
-# --------------------------------------------------------------- parity
+# --------------------------------------------------------------- the order
 
 
-def test_the_two_paths_agree_on_the_same_corpus(stack: _Stack) -> None:
+def test_the_exact_scan_serves_the_corpus_in_descending_similarity(stack: _Stack) -> None:
     for index in range(30):
         stack.write(f"c{index:02d}", 0.9 - index * 0.02)
-    stack.select("legacy")
-    legacy = stack.search()
-    stack.select("split")
-    split = stack.search()
+    stack.select()
+    hits = stack.search()
 
-    assert _ids(split) == _ids(legacy)
-    assert [round(hit.similarity, 6) for hit in split] == [round(hit.similarity, 6) for hit in legacy]
+    assert _ids(hits) == [f"c{index:02d}" for index in range(5)]
 
 
-def test_the_two_paths_agree_with_a_floor_and_a_pin_band(stack: _Stack) -> None:
+def test_the_exact_scan_serves_a_floor_and_a_pin_band(stack: _Stack) -> None:
     from mnemoseed_local.schema.stamp import EXPLICIT_PIN_SOURCE
 
     for index in range(10):
@@ -139,13 +132,10 @@ def test_the_two_paths_agree_with_a_floor_and_a_pin_band(stack: _Stack) -> None:
             source=EXPLICIT_PIN_SOURCE,
             session_id=None,
         )
-    stack.select("legacy")
-    legacy = stack.search(min_decay=0.5, pin_min_decay=0.15, top_k=10)
-    stack.select("split")
-    split = stack.search(min_decay=0.5, pin_min_decay=0.15, top_k=10)
+    stack.select()
+    hits = stack.search(min_decay=0.5, pin_min_decay=0.15, top_k=10)
 
-    assert _ids(split) == _ids(legacy)
-    served = set(_ids(split))
+    served = set(_ids(hits))
     assert len(served) == 10
     assert not any(chunk_id.startswith("cold") for chunk_id in served)
     assert {"pin0", "pin1", "pin2"} <= served
@@ -166,7 +156,7 @@ def test_the_gate_applies_to_the_full_admission_set_before_truncation(stack: _St
     for index in range(3):
         stack.write(f"warm{index}", 0.5 - index * 0.01, decay=0.9)
 
-    stack.select("split")
+    stack.select()
     hits = stack.search(min_decay=0.4, top_k=3)
 
     assert _ids(hits) == ["warm0", "warm1", "warm2"]
@@ -179,7 +169,7 @@ def test_a_rescued_pin_enters_through_the_band_and_a_plain_row_does_not(stack: _
     stack.write("pin", 0.8, decay=0.2, source=EXPLICIT_PIN_SOURCE, session_id=None)
     stack.write("warm", 0.1, decay=0.9)
 
-    stack.select("split")
+    stack.select()
     hits = stack.search(min_decay=0.5, pin_min_decay=0.15, top_k=5)
 
     assert _ids(hits) == ["pin", "warm"]
@@ -194,7 +184,7 @@ def test_truncation_uses_dense_similarity_not_the_fused_score(stack: _Stack) -> 
     Thirty rows carry a perfect sparse match (the fused score would lift them
     above every dense-strong row) while ranking below the candidate window on
     dense similarity. Truncating by the fused score instead of by dense would
-    surface them; the legacy window cannot.
+    surface them; a candidate window cut by dense similarity cannot.
     """
     query_sparse = SparseVector(indices=(7,), values=(1.0,))
     for index in range(70):
@@ -206,13 +196,11 @@ def test_truncation_uses_dense_similarity_not_the_fused_score(stack: _Stack) -> 
         stack.store.upsert_chunk(stamp, _vector(0.05), SparseVector((7,), (1.0,)))
         seed_scores(stack.scores, [stamp])
 
-    stack.select("legacy")
-    legacy = stack.search(top_k=5, sparse=query_sparse)
-    stack.select("split")
+    stack.select()
     split = stack.search(top_k=5, sparse=query_sparse)
 
-    assert _ids(split) == _ids(legacy)
     assert not any(chunk_id.startswith("sparse") for chunk_id in _ids(split))
+    assert len(_ids(split)) == 5
 
 
 # ------------------------------------------------------- the score join
@@ -233,6 +221,9 @@ class _RecordingScores:
     def delete_scores(self, chunk_ids: Any) -> None:
         self.inner.delete_scores(list(chunk_ids))
 
+    def count(self) -> int:
+        return self.inner.count()
+
     @property
     def seed_state(self) -> str | None:
         return self.inner.seed_state
@@ -243,7 +234,6 @@ def test_the_score_join_is_one_batched_read_not_one_per_row(stack: _Stack) -> No
         stack.write(f"c{index:02d}", 0.9 - index * 0.01)
     recorder = _RecordingScores(stack.scores)
     stack.store.attach_scores(recorder)
-    stack.scores.seed(stack.store)
     stack.store.select_recall_path("split")
 
     stack.search(top_k=5)
@@ -255,7 +245,7 @@ def test_a_missing_score_row_resolves_the_default_instead_of_dropping_the_row(st
     """A row with no score row keeps its decay-curve default (never a silent drop)."""
     stack.write("scored", 0.4)
     stack.store.upsert_chunk(_stamp("unscored", ingested_at=0.0), _vector(0.9), None)
-    stack.select("split")
+    stack.select()
 
     hits = stack.search(min_decay=0.0, top_k=5)
 
@@ -266,7 +256,7 @@ def test_the_score_join_reads_the_current_weight_not_the_vector_column(stack: _S
     """A reinforced row must clear a floor its frozen vector column does not."""
     stack.write("stale", 0.9, decay=0.1)
     stack.scores.apply([ScoreUpdate(chunk_id="stale", decay_weight=0.9, last_reinforced=1.0)])
-    stack.select("split")
+    stack.select()
 
     hits = stack.search(min_decay=0.4, top_k=5)
 
@@ -278,7 +268,7 @@ def test_the_candidate_window_is_wider_than_the_served_top_k(stack: _Stack) -> N
 
     ``candidate_k = max(top_k*4, top_k+50)`` is what allows the sparse leg to
     lift a row the dense order alone would have cut. Collapsing the window to
-    ``top_k`` in either path drops it, so this pins the constant on both.
+    ``top_k`` drops it, so this pins the constant.
     """
     query_sparse = SparseVector(indices=(7,), values=(1.0,))
     for index in range(60):
@@ -291,13 +281,10 @@ def test_the_candidate_window_is_wider_than_the_served_top_k(stack: _Stack) -> N
     stack.store.upsert_chunk(stamp, _vector(0.5), query_sparse)
     seed_scores(stack.scores, [stamp])
 
-    stack.select("legacy")
-    legacy = stack.search(top_k=5, sparse=query_sparse)
-    stack.select("split")
+    stack.select()
     split = stack.search(top_k=5, sparse=query_sparse)
 
     assert "lifted" in _ids(split)
-    assert _ids(split) == _ids(legacy)
 
 
 def test_the_admission_scan_pages_in_a_deterministic_order(stack: _Stack, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -319,7 +306,7 @@ def test_the_admission_scan_pages_in_a_deterministic_order(stack: _Stack, monkey
     assert ids == sorted(ids)
 
 
-def test_equal_fused_scores_order_by_chunk_id_on_both_paths(stack: _Stack) -> None:
+def test_equal_fused_scores_order_by_chunk_id(stack: _Stack) -> None:
     """The tie-break is what makes the order reproducible across engines.
 
     Two rows with the same vector and the same (absent) sparse leg score
@@ -330,8 +317,8 @@ def test_equal_fused_scores_order_by_chunk_id_on_both_paths(stack: _Stack) -> No
         stack.store.upsert_chunk(_stamp(chunk_id), _vector(0.5), None)
         seed_scores(stack.scores, [_stamp(chunk_id)])
 
-    for path in ("legacy", "split"):
-        stack.select(path)
-        hits = stack.search(top_k=2)
-        assert _ids(hits) == ["tie-a", "tie-b"], f"{path} did not tie-break by chunk id"
-        assert hits[0].similarity == hits[1].similarity
+    stack.select()
+    hits = stack.search(top_k=2)
+
+    assert _ids(hits) == ["tie-a", "tie-b"]
+    assert hits[0].similarity == hits[1].similarity

@@ -16,6 +16,7 @@ import asyncio
 from dataclasses import dataclass, replace
 
 import pytest
+from score_support import seed_score
 
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.dream.delta import estimate_tokens
@@ -43,6 +44,7 @@ from mnemoseed_local.storage.drivers.sqlite_meta import SqliteMetaDriver
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
 from mnemoseed_local.storage.ports import TurnRange
 from mnemoseed_local.storage.registry import GRAPH_DRIVERS, META_DRIVERS, VECTOR_DRIVERS, register
+from mnemoseed_local.storage.score_store import ScoreStore
 
 _DIM = 64
 _PROFILE = "alice"
@@ -54,6 +56,7 @@ class _Stack:
     graph: SqliteGraphDriver
     meta: SqliteMetaDriver
     embed: SyntheticEmbedder
+    scores: ScoreStore
 
 
 @pytest.fixture(autouse=True)
@@ -69,13 +72,18 @@ def _ensure_registered():
 
 @pytest.fixture
 def stack(tmp_path):
+    scores = ScoreStore(tmp_path / "scores.db")
+    vector = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    vector.attach_scores(scores)
     db = _Stack(
-        vector=LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM),
+        vector=vector,
         graph=SqliteGraphDriver(path=tmp_path / "graph.db"),
         meta=SqliteMetaDriver(path=tmp_path / "meta.db"),
         embed=SyntheticEmbedder(dimension=_DIM),
+        scores=scores,
     )
     yield db
+    scores.close()
     asyncio.run(db.vector.close())
     asyncio.run(db.graph.close())
     asyncio.run(db.meta.close())
@@ -124,6 +132,7 @@ def _chunk(
 def _write(stack: _Stack, stamp: ChunkStamp) -> None:
     result = stack.embed.embed(stamp.text)
     stack.vector.upsert_chunk(stamp, result.dense, result.sparse)
+    seed_score(stack.scores, stamp)
 
 
 def _props(node_type: NodeType, statement: str | None = None) -> dict:

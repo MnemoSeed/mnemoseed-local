@@ -15,6 +15,7 @@ from pathlib import Path
 
 from _support import DIMENSION, PROFILE, make_stamp, raw_chunk
 from lancedb import connect
+from score_support import legacy_row, legacy_schema
 
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import ChunkFilter, Page
@@ -90,15 +91,17 @@ def test_upsert_chunk_merges_rules_union_and_max_ttl(stack) -> None:
     assert got.rules == [{**_RULE_A, "ttl_turns": 9}, _RULE_B]
 
 
-def test_upsert_chunk_preserves_usage_counters_on_match(stack) -> None:
-    """A matched upsert (rules merge) must never clobber the usage counters or
-    the reconcile flag — the remember merge path shares the row."""
+def test_upsert_chunk_preserves_the_reconcile_flag_on_match(stack) -> None:
+    """A matched upsert (rules merge) must never clobber the reconcile flag.
+
+    The usage counters are score-store state now, so the row carries the flag
+    alone, and the remember merge path must still keep it.
+    """
     emb = stack.embed.embed("counter rules")
     stack.vector.upsert_chunk(_with_rules(stack, "c1", "counter rules", []), emb.dense, emb.sparse)
-    stack.vector.update_chunk_state(["c1"], hit_increment=3, needs_reconcile=True)
+    stack.vector.update_chunk_state(["c1"], needs_reconcile=True)
     stack.vector.upsert_chunk(_with_rules(stack, "c1", "counter rules", [_RULE_PROF]), emb.dense, emb.sparse)
     row = raw_chunk(stack, "c1")
-    assert int(row["hit_count"]) == 3
     assert row["needs_reconcile"] is True
     got = stack.vector.get_chunk("c1")
     assert got is not None and got.rules == [_RULE_PROF]
@@ -124,21 +127,12 @@ def test_upsert_chunk_merges_rules_keeps_larger_ttl_when_old_larger(stack) -> No
     assert got.rules == [{**_RULE_A, "ttl_turns": 9}]
 
 
-def test_upsert_chunks_bulk_preserves_counters_and_merges_rules(stack) -> None:
-    """Bulk upsert must reuse the per-row merge logic: counters survive and rules merge."""
+def test_upsert_chunks_bulk_preserves_the_flag_and_merges_rules(stack) -> None:
+    """Bulk upsert must reuse the per-row merge logic: the flag survives, rules merge."""
     emb = stack.embed.embed("bulk rules")
-    # seed one row with counters and a rule
+    # seed one row with a reconcile flag and a rule
     stack.vector.upsert_chunk(_with_rules(stack, "bulk-1", "bulk rules", [_RULE_A]), emb.dense, emb.sparse)
-    stack.vector.update_chunk_state(["bulk-1"], hit_increment=2, needs_reconcile=True)
-    # also set reinforce_count / last_hit_at via direct table update
-    from mnemoseed_local.storage.drivers.lancedb_embedded import _escape as _esc
-
-    # bump reinforce_count manually via raw update to simulate prior reinforce
-    stack.vector._table.update(where=f"chunk_id = {_esc('bulk-1')}", values={"reinforce_count": 5})
-    import time as _time
-
-    before = _time.time()
-    stack.vector._table.update(where=f"chunk_id = {_esc('bulk-1')}", values_sql={"last_hit_at": repr(before)})
+    stack.vector.update_chunk_state(["bulk-1"], needs_reconcile=True)
     # bulk upsert with colliding id carries a different rule and should merge
     stamp_new = make_stamp("bulk-1", "bulk rules")
     stamp_new.rules = [_RULE_B]
@@ -152,10 +146,7 @@ def test_upsert_chunks_bulk_preserves_counters_and_merges_rules(stack) -> None:
         ]
     )
     row = raw_chunk(stack, "bulk-1")
-    assert int(row["hit_count"]) == 2
-    assert int(row["reinforce_count"]) == 5
     assert row["needs_reconcile"] is True
-    assert float(row["last_hit_at"]) >= before
     got = stack.vector.get_chunk("bulk-1")
     assert got is not None
     # union of old and new rules, max ttl for overlapping identity (none overlap here)
@@ -173,8 +164,8 @@ def test_list_chunks_rules_not_null_on_pre_b27_table(tmp_path: Path) -> None:
     uri = tmp_path / "old.lance"
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe.lance", dimensions=DIMENSION)
-    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("rules_json"))
-    db.create_table("chunks", schema=old_schema)
+    old_schema = legacy_schema(probe)
+    db.create_table("chunks", schema=old_schema.remove(old_schema.get_field_index("rules_json")))
     # reopen via the driver -> should migrate
     store = LanceDbEmbeddedStore(uri=uri, dimensions=DIMENSION)
     assert "rules_json" in store._table.schema.names
@@ -194,13 +185,13 @@ def test_origin_agent_column_migrates_and_legacy_rows_stay_null(tmp_path: Path) 
     db = connect(str(uri))
     probe = LanceDbEmbeddedStore(uri=tmp_path / "probe.lance", dimensions=DIMENSION)
     embedder = SyntheticEmbedder(dimension=DIMENSION)
-    old_schema = probe._storage_schema().remove(probe._storage_schema().get_field_index("origin_agent"))
-    db.create_table("chunks", schema=old_schema)
+    old_schema = legacy_schema(probe)
+    db.create_table("chunks", schema=old_schema.remove(old_schema.get_field_index("origin_agent")))
     legacy = make_stamp("legacy-1", "pre-attribution turn")
     emb = embedder.embed(legacy.text)
     row = {
         key: value
-        for key, value in probe._to_row(legacy, list(emb.dense), None).items()
+        for key, value in legacy_row(probe, legacy, list(emb.dense), None).items()
         if key != "origin_agent"
     }
     db.open_table("chunks").add([row])

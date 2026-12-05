@@ -410,10 +410,13 @@ class StampWriter:
         never rewritten for a score change)."""
         if self._scores is None:
             logger.warning(
-                "no score store wired to the stamp writer: %d reinforcement write(s) fall back "
-                "to the vector table",
+                "no score store wired to the stamp writer: %d reinforcement write(s) have nowhere"
+                " to land — only a dataset that still carries its score columns can take them",
                 len(updates),
             )
+            # The port's weight update serves a pre-migration dataset; on the
+            # shipped shape it refuses with its own message, which is the loud
+            # outcome a wiring fault needs.
             self._store.update_weights(updates)
             return
         self._scores.apply([ScoreUpdate.from_weight_update(update, at=self._clock()) for update in updates])

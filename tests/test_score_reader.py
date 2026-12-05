@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, get_args, get_type_hints
 
 import pytest
+from score_support import make_legacy_dataset
 
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.decay import Reinforcer
@@ -153,8 +154,8 @@ def test_a_reinforcement_round_leaves_the_vector_table_untouched(
         assert resolved is not None
         assert resolved.decay_weight == pytest.approx(0.7)
         assert resolved.last_reinforced == pytest.approx(_NOW)
-    # the frozen vector column never moved
-    assert stores.vector.inner.get_chunk(ids[0]).decay_weight == pytest.approx(0.6)  # type: ignore[union-attr]
+    # the row has no frozen copy of the weight to keep in step
+    assert stores.vector.inner.score_columns_present == ()  # type: ignore[union-attr]
 
 
 def test_a_sweep_writes_the_score_store_not_the_vector_row(
@@ -174,7 +175,7 @@ def test_a_sweep_writes_the_score_store_not_the_vector_row(
     swept = stores.vector.get_chunk("aged")
     assert swept is not None
     assert swept.decay_weight < 0.9
-    assert stores.vector.inner.get_chunk("aged").decay_weight == pytest.approx(0.9)  # type: ignore[union-attr]
+    assert stores.vector.inner.score_columns_present == ()  # type: ignore[union-attr]
 
 
 def test_a_capture_rebound_lands_in_the_score_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -507,25 +508,43 @@ def test_missing_row_scene_after_consolidation(tmp_path: Path) -> None:
 def test_seeding_copies_the_five_columns_through_a_projection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Seeding never pages full rows: the driver's list_chunks is never called."""
-    _config, stores = _stack(tmp_path, monkeypatch)
+    """Seeding never pages full rows: the driver's list_chunks is never called.
+
+    Only a dataset that still carries its score columns is ever copied, so the
+    fixture builds that shape: this release creates the other one.
+    """
+    uri = tmp_path / "chunks.lance"
+    embedder = SyntheticEmbedder(dimension=64)
+    writer = lancedb_embedded.LanceDbEmbeddedStore(uri=uri, dimensions=64)
     for index in range(3):
-        _upsert(stores, _stamp(f"c{index}", decay_weight=0.25 + index / 10))
+        stamp = _stamp(f"c{index}")
+        vector = embedder.embed(stamp.text)
+        writer.upsert_chunk(stamp, vector.dense, vector.sparse)
+    make_legacy_dataset(writer)
     frozen = {f"c{index}": 0.25 + index / 10 for index in range(3)}
+    for chunk_id, decay in frozen.items():
+        writer._table.update(  # noqa: SLF001 - fixture surgery
+            where=f"chunk_id = '{chunk_id}'",
+            values={"decay_weight": decay, "last_reinforced": 1_700_000_000.0},
+        )
 
     def forbidden(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("seeding must not page full rows through list_chunks")
 
     monkeypatch.setattr(lancedb_embedded.LanceDbEmbeddedStore, "list_chunks", forbidden)
+    legacy = lancedb_embedded.LanceDbEmbeddedStore(uri=uri, dimensions=64)
+    scores = ScoreStore(tmp_path / "scores.db")
+    try:
+        thread = scores.start_seed(legacy)
+        assert thread is not None
+        thread.join(timeout=60)
+        assert not thread.is_alive()
 
-    thread = stores.start_score_seed()
-    assert thread is not None
-    thread.join(timeout=60)
-    assert not thread.is_alive()
-
-    assert stores.scores.seed_state == "complete"
-    assert stores.scores.seeded_rows == 3
-    seeded = stores.scores.get_many(list(frozen))
-    for chunk_id, decay in frozen.items():
-        assert seeded[chunk_id].decay_weight == pytest.approx(decay)
-        assert seeded[chunk_id].last_reinforced == pytest.approx(1_700_000_000.0)
+        assert scores.seed_state == "complete"
+        assert scores.seeded_rows == 3
+        seeded = scores.get_many(list(frozen))
+        for chunk_id, decay in frozen.items():
+            assert seeded[chunk_id].decay_weight == pytest.approx(decay)
+            assert seeded[chunk_id].last_reinforced == pytest.approx(1_700_000_000.0)
+    finally:
+        scores.close()

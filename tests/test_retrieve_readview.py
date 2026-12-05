@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from score_support import seed_score
 
 from mnemoseed_local.config import load_config
 from mnemoseed_local.daemon.memory import MemoryService
@@ -39,6 +40,7 @@ from mnemoseed_local.storage.registry import (
     VECTOR_DRIVERS,
     register,
 )
+from mnemoseed_local.storage.score_store import ScoreStore
 
 _DIM = 64
 _PROFILE = "alice"
@@ -91,12 +93,18 @@ def _chunk(
 
 
 def _store(tmp_path: Path) -> LanceDbEmbeddedStore:
-    return LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    """A driver with the score store its reads resolve from."""
+    driver = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    driver.attach_scores(ScoreStore(tmp_path / "scores.db"))
+    return driver
 
 
 def _upsert(store: LanceDbEmbeddedStore, embedder: SyntheticEmbedder, stamp: ChunkStamp) -> None:
     embedding = embedder.embed(stamp.text)
     store.upsert_chunk(stamp, embedding.dense, embedding.sparse)
+    scores = getattr(store, "_scores", None)
+    if scores is not None:
+        seed_score(scores, stamp)
 
 
 class _SpyStore:

@@ -20,7 +20,7 @@ import mnemoseed_local.config as config_module
 from mnemoseed_local.config import (
     DEFAULT_INSTANCE,
     LAYER_TYPES,
-    RECALL_PATH_LEGACY,
+    RECALL_PATH_SPLIT,
     Config,
 )
 from mnemoseed_local.retrieve.readview import ScoreReader
@@ -78,29 +78,40 @@ class Stores:
 
     @property
     def recall_path(self) -> str:
-        """The read path the vector store actually serves.
+        """The read path the vector store serves.
 
-        Never the configured one: a selection that could not engage (a face that
-        will not build) serves the direct scan and must be reported as such.
+        There is one: the exact scan, which ranks against the score store.
         """
         served = getattr(self.instances["vector"].get(DEFAULT_INSTANCE), "recall_path", None)
-        return served if isinstance(served, str) else RECALL_PATH_LEGACY
+        return served if isinstance(served, str) else RECALL_PATH_SPLIT
 
     @property
     def recall_state(self) -> dict[str, Any]:
         """The read path and the exact-scan face, as the status surface reports them."""
         store = self.instances["vector"].get(DEFAULT_INSTANCE)
         driver = getattr(store, "inner", store)
-        path = getattr(driver, "recall_path", RECALL_PATH_LEGACY)
-        state = getattr(driver, "face_state", "off")
+        path = getattr(driver, "recall_path", RECALL_PATH_SPLIT)
+        state = getattr(driver, "face_state", "degraded")
         return {
-            "path": path if isinstance(path, str) else RECALL_PATH_LEGACY,
+            "path": path if isinstance(path, str) else RECALL_PATH_SPLIT,
             "face": {
-                "state": state if isinstance(state, str) else "off",
+                "state": state if isinstance(state, str) else "degraded",
                 "failures": int(getattr(driver, "face_failures", 0)),
                 "retry_in_s": float(getattr(driver, "face_retry_in_s", 0.0)),
             },
         }
+
+    @property
+    def score_coverage(self) -> dict[str, int] | None:
+        """Vector rows against score rows, as ``/healthz`` reports them.
+
+        The driver computes it from the store it actually serves; a driver that
+        does not expose it reports nothing rather than a number nobody measured.
+        """
+        store = self.instances["vector"].get(DEFAULT_INSTANCE)
+        driver = getattr(store, "inner", store)
+        coverage = getattr(driver, "score_coverage", None)
+        return dict(coverage) if isinstance(coverage, dict) else None
 
     @property
     def meta(self) -> MetaStore:
@@ -136,11 +147,18 @@ class Stores:
     def start_score_seed(self) -> threading.Thread | None:
         """Copy the vector table's score columns into the score store.
 
-        Runs as a bounded background task: the boot path never waits on it and
-        nothing is gated on it in this slice, but the store reports progress
-        (``seeded_rows``) and completion (``seed_state``).
+        Runs as a bounded background task: the boot path never waits on it. A
+        dataset that has been rebuilt has no columns left to copy — its score
+        store is the only copy — so there is nothing to stage and no thread.
         """
         if self.score_store is None or self.score_source is None:
+            return None
+        present = getattr(self.score_source, "score_columns_present", None)
+        if present is not None and not tuple(present):
+            logger.debug(
+                "score seed skipped: the vector table carries no score columns to copy"
+                " (rebuilt or freshly created), so scores.db is the only copy"
+            )
             return None
         return self.score_store.start_seed(self.score_source)
 
@@ -181,27 +199,15 @@ def build_stores(config: Config, *, clock: Callable[[], float] | None = None) ->
         attach(score_store)
     select = getattr(vector, "select_recall_path", None)
     if select is None:
-        if config.recall.path != RECALL_PATH_LEGACY:
-            # A store that cannot serve the requested path must say so: silently
-            # ranking differently from the configuration is the failure mode the
-            # dual-path discipline exists to prevent.
-            logger.warning(
-                "recall path %r requested but vector driver %r cannot serve it; serving %r",
-                config.recall.path,
-                cast(Store, vector).info.name,
-                RECALL_PATH_LEGACY,
-            )
+        # A store that cannot select a read path cannot rank against the score
+        # store, and there is no other path to fall back to.
+        logger.warning(
+            "vector driver %r cannot select a read path: recall ranks against the score store,"
+            " which this driver does not serve",
+            cast(Store, vector).info.name,
+        )
     else:
         select(config.recall.path)
-        # The log states what is served, not what was asked for: a split
-        # selection whose face could not be built serves the direct scan.
-        served = getattr(vector, "recall_path", config.recall.path)
-        if served != config.recall.path:
-            logger.warning(
-                "recall path %r configured, %r served (the requested path could not engage)",
-                config.recall.path,
-                served,
-            )
     logger.info("recall read path: %s", getattr(vector, "recall_path", config.recall.path))
     resolved["vector"][DEFAULT_INSTANCE] = cast(
         Store,

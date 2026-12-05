@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -256,6 +257,16 @@ def test_the_credential_reaches_neither_the_log_nor_the_audit_nor_a_refusal(
     assert credential not in caplog.text
 
 
+#: One request-log line: the middleware's ``method path -> status`` shape.
+_REQUEST_LINE = re.compile(r"^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S+ -> \d{3}$")
+
+
+def _request_line(record: logging.LogRecord) -> str:
+    """The record's message when it is a request line, else an empty string."""
+    message = record.getMessage()
+    return message if _REQUEST_LINE.match(message) else ""
+
+
 def test_the_request_log_records_method_path_and_status_only(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -264,7 +275,7 @@ def test_the_request_log_records_method_path_and_status_only(
     with auth_support.boot(tmp_path) as client, caplog.at_level(logging.INFO):
         assert client.get("/api/v1/observability", headers=marker).status_code == 200
 
-    lines = [record.getMessage() for record in caplog.records if "->" in record.getMessage()]
+    lines = [_request_line(record) for record in caplog.records if _request_line(record)]
     assert lines == ["GET /api/v1/observability -> 200"]
 
 
@@ -274,7 +285,7 @@ def test_a_refusal_produces_no_log_line_at_all(tmp_path: Path, caplog: pytest.Lo
         assert client.get("/api/v1/audit").status_code == 401
         assert client.post("/ingest", json={}).status_code == 401
 
-    assert not [record for record in caplog.records if "->" in record.getMessage()]
+    assert not [record for record in caplog.records if _request_line(record)]
 
 
 def test_the_credential_sources_open_no_logging_channel() -> None:
