@@ -777,7 +777,7 @@ def _print_migration_fields(fields: tuple[tuple[str, str], ...]) -> None:
 
 def cmd_status(args: argparse.Namespace) -> int:
     from mnemoseed_local.rest_client import resolve_client
-    from mnemoseed_local.storage.score_coverage import gap_sentence
+    from mnemoseed_local.storage.score_coverage import gap_sentence, measured_coverage
 
     client = resolve_client(args)
     try:
@@ -814,8 +814,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     recall_path = health.get("recall", {}).get("path")
     if recall_path:
         print(f"recall: {recall_path}")
-    coverage = health.get("score_coverage")
-    if isinstance(coverage, dict) and coverage.get("missing", 0) > 0:
+    coverage = measured_coverage(health.get("score_coverage"))
+    if coverage is not None and coverage["missing"] > 0:
         print(f"score coverage: {gap_sentence(coverage)}")
     if refinement is None:
         print("refinement: unknown (the config could not be loaded)")
@@ -866,14 +866,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from mnemoseed_local.llm import LLMError, RoleRouter
     from mnemoseed_local.storage.factory import build_stores
     from mnemoseed_local.storage.ports import StorageError
+    from mnemoseed_local.storage.score_coverage import measured_coverage
 
     unregistered_profiles: list[str] = []
     coverage: dict[str, int] | None = None
+    coverage_error: str | None = None
     try:
         stores = build_stores(config)
         checks.append(("storage", True, "all layers resolved; capability gate passed"))
         unregistered_profiles = _unregistered_profile_ids(stores)
-        coverage = getattr(stores, "score_coverage", None)
+        try:
+            coverage = measured_coverage(getattr(stores, "score_coverage", None))
+        except Exception as exc:
+            coverage_error = str(exc) or type(exc).__name__
     except StorageError as exc:
         checks.append(("storage", False, str(exc)))
         return _doctor_report(checks)
@@ -884,7 +889,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
-    if coverage is not None:
+    if coverage_error is not None:
+        checks.append(("score coverage", False, f"could not be read: {coverage_error}"))
+    elif coverage is not None:
         checks.append(_score_coverage_check(coverage))
 
     router = RoleRouter(routes=config.llm, audit=None)

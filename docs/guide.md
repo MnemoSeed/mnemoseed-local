@@ -404,11 +404,32 @@ weight a rebuilt chunk row no longer carries, so those rows serve at their
 decay-curve default instead of their recorded weight: recall keeps working and
 ranks them by the fallback, and `doctor` fails that row until the counts match.
 
-Nothing in the product removes a score row without its vector row, so a gap
-means `scores.db` was replaced or edited out of band. To recover the weights,
-restore the pre-migration snapshot that `mnemoseed-local migrate` keeps as
-`migration-snapshot` beside the dataset: stop the daemon and put its copy of
-the dataset back in place.
+The gap arrives two ways. `scores.db` was replaced or edited out of band, or a
+capture was interrupted between writing its vector row and its score row: those
+are separate transactions, nothing back-fills one without the other, and a
+rebuilt dataset has no score columns left to copy from.
+
+Recovery rebuilds the dataset from the pre-migration snapshot, in this order:
+
+1. Stop the daemon.
+2. Put the snapshot's dataset back: delete the vector dataset directory that
+   `[storage.vector] uri` names (by default `<home>/chunks.lance`) and copy
+   `migration-snapshot/chunks.lance` into its place.
+3. Delete the score store's files beside the dataset: `scores.db`,
+   `scores.db-wal`, and `scores.db-shm`. `mnemoseed-local migrate` trusts a store
+   whose seed state is `complete` and skips the seed, which leaves the gap in
+   place — a deleted store re-seeds from the restored dataset's own score
+   columns.
+4. Run `mnemoseed-local migrate --replace-snapshot`. It seeds every score row,
+   verifies the copy, rebuilds the table without the score columns, and prints
+   its verification counts. The snapshot it found is replaced.
+
+This is a rollback, not a repair: the dataset returns to the state it had when
+the snapshot was taken, the restored rows' weights are the ones those columns
+recorded, and everything captured after that moment is discarded. If the gap
+came from an interrupted capture, that discard is the price of a dataset whose
+every row is weighable again. When no snapshot was kept there is nothing to roll
+back to, and the gaps keep serving at their decay-curve default.
 
 ### Recent recall work
 

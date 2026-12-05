@@ -13,6 +13,7 @@ from mnemoseed_local.cli import _opencode_mcp_registered, build_parser, main, mo
 from mnemoseed_local.config import default_config_toml, load_config
 from mnemoseed_local.hardware import recommended_tier
 from mnemoseed_local.llm.types import HealthReport
+from mnemoseed_local.storage.score_coverage import gap_sentence
 
 
 @pytest.fixture
@@ -556,14 +557,13 @@ def _run_status(
 
 
 def test_status_names_a_score_coverage_gap(monkeypatch, capsys) -> None:
-    """The operator's own verb names the gap, the fallback, and the recovery."""
-    code, out = _run_status(monkeypatch, capsys, _status_health({"rows": 2, "score_rows": 1, "missing": 1}))
+    """The operator's own verb prints the shared sentence, not a paraphrase of it."""
+    coverage = {"rows": 2, "score_rows": 1, "missing": 1}
+    code, out = _run_status(monkeypatch, capsys, _status_health(coverage))
 
     assert code == 0
     line = next(line for line in out.splitlines() if line.startswith("score coverage:"))
-    assert "1 of 2" in line
-    assert "decay-curve default" in line
-    assert "mnemoseed-local migrate" in line
+    assert line == f"score coverage: {gap_sentence(coverage)}"
     assert out.index("recall: split") < out.index("score coverage:")
 
 
@@ -577,6 +577,16 @@ def test_status_is_silent_when_every_row_has_a_score_row(monkeypatch, capsys) ->
 def test_status_is_silent_without_a_coverage_block(monkeypatch, capsys) -> None:
     """A daemon that reports no coverage leaves the line with nothing to say."""
     code, out = _run_status(monkeypatch, capsys, _status_health(None))
+
+    assert code == 0
+    assert "score coverage" not in out
+
+
+def test_status_is_silent_on_a_partial_coverage_block(monkeypatch, capsys) -> None:
+    """A block carrying only ``missing`` says nothing about the row counts."""
+    health = _status_health(None)
+    health["score_coverage"] = {"missing": 1}
+    code, out = _run_status(monkeypatch, capsys, health)
 
     assert code == 0
     assert "score coverage" not in out
@@ -598,6 +608,17 @@ class _CoverageDoctorStores:
         self._open = False
 
 
+class _UnreadableCoverageStores:
+    """A stores object whose coverage read fails."""
+
+    @property
+    def score_coverage(self) -> dict[str, int]:
+        raise RuntimeError("the vector layer is unreadable")
+
+    async def close(self) -> None:
+        pass
+
+
 def _doctor_with_coverage(cli_home: Path, monkeypatch: pytest.MonkeyPatch, coverage: dict[str, int]) -> None:
     _write_doctor_config(cli_home)
     _mock_doctor_backend(cli_home, monkeypatch)
@@ -609,14 +630,28 @@ def _doctor_with_coverage(cli_home: Path, monkeypatch: pytest.MonkeyPatch, cover
 
 def test_doctor_fails_a_score_coverage_gap(cli_home: Path, monkeypatch, capsys) -> None:
     """A gap fails the checklist row, right after the storage it qualifies."""
-    _doctor_with_coverage(cli_home, monkeypatch, {"rows": 2, "score_rows": 1, "missing": 1})
+    coverage = {"rows": 2, "score_rows": 1, "missing": 1}
+    _doctor_with_coverage(cli_home, monkeypatch, coverage)
 
     assert main(["doctor"]) == 1
     out = capsys.readouterr().out
     row = next(line for line in out.splitlines() if line.startswith("[FAIL] score coverage"))
-    assert "1 of 2" in row
-    assert "mnemoseed-local migrate" in row
+    assert row == f"[FAIL] score coverage: {gap_sentence(coverage)}"
     assert out.index("] storage:") < out.index("] score coverage:") < out.index("] dream llm:")
+
+
+def test_doctor_reports_a_coverage_read_that_raises(cli_home: Path, monkeypatch, capsys) -> None:
+    """A store that cannot be read fails the row with the error, not a traceback."""
+    _write_doctor_config(cli_home)
+    _mock_doctor_backend(cli_home, monkeypatch)
+    monkeypatch.setattr(
+        "mnemoseed_local.storage.factory.build_stores", lambda config: _UnreadableCoverageStores()
+    )
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("[FAIL] score coverage"))
+    assert "the vector layer is unreadable" in row
 
 
 def test_doctor_passes_complete_score_coverage(cli_home: Path, monkeypatch, capsys) -> None:
