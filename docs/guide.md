@@ -424,6 +424,10 @@ Recovery rebuilds the dataset from the pre-migration snapshot, in this order:
    verifies the copy, rebuilds the table without the score columns, and prints
    its verification counts. The snapshot it found is replaced.
 
+A restored dataset still carries its score columns, so `status` and `doctor`
+report no coverage for it at all until step 4 rebuilds it: a quiet report there
+means the sequence is unfinished, not that the weights came back.
+
 This is a rollback, not a repair: the dataset returns to the state it had when
 the snapshot was taken, the restored rows' weights are the ones those columns
 recorded, and everything captured after that moment is discarded. If the gap

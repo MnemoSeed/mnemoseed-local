@@ -209,6 +209,7 @@ def test_guide_documents_the_score_coverage_troubleshooting_entry() -> None:
     assert "scores.db-wal" in section
     assert "mnemoseed-local migrate --replace-snapshot" in section
     assert "discard" in section.lower()
+    assert "report no coverage" in section
     assert "restore the weights" not in section
 
 
