@@ -47,7 +47,7 @@ from mnemoseed_local.storage.migrate import (
     plan_migration,
     run_migration,
 )
-from mnemoseed_local.storage.ports import ChunkFilter, WeightUpdate
+from mnemoseed_local.storage.ports import ChunkFilter, Page, WeightUpdate
 from mnemoseed_local.storage.score_store import ScoreStore, ScoreUpdate
 from mnemoseed_local.storage.version_gate import (
     STORAGE_MARKER_NAME,
@@ -672,6 +672,34 @@ def test_a_snapshot_copy_that_cannot_be_verified_never_replaces_the_old_one(work
 
     assert "could not be verified" in str(refused.value)
     assert _tree_digest(home.targets().snapshot_dir) == snapshot_before
+
+
+def test_list_and_snapshot_read_keep_each_rows_own_weight(work: Path) -> None:
+    """A page join must not smear one row's score across the page.
+
+    The rebuilt rows carry no weight, so every stamp's value comes from the
+    batched score read that pairs ids with rows. A pairing that keyed them all
+    on one id would still return the right *shape* — three stamps, three
+    numbers — so the oracle is per-row values, and the fixture's three weights
+    differ for exactly that reason.
+    """
+    home = _legacy_home(work)
+    run_migration(home.targets())
+    migrated = home.open()
+    scores = ScoreStore(home.score_db)
+    expected = {f"c{index}": _DECAY + index * 0.01 for index in range(_ROWS)}
+    try:
+        migrated.attach_scores(scores)
+        page = migrated.list_chunks(_filter(), Page(offset=0, limit=10))
+        listed = {chunk.chunk_id: chunk.decay_weight for chunk in page.items}
+
+        snapshot = {chunk.chunk_id: chunk.decay_weight for chunk in migrated.snapshot_read(_filter())}
+    finally:
+        scores.close()
+
+    assert len(set(expected.values())) == _ROWS, "the fixture must give each row its own weight"
+    assert listed == pytest.approx(expected)
+    assert snapshot == pytest.approx(expected)
 
 
 def test_a_rebuilt_dataset_serves_a_row_whose_score_was_lost(work: Path) -> None:

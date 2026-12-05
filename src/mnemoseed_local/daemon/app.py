@@ -1389,9 +1389,11 @@ def create_app(
                 "hard_missing": snap.hard_missing,
             },
             "dream_route": readiness.status() if readiness is not None else None,
-            # Served, not configured: a split selection whose face failed to
-            # build serves the direct scan, and this reports what is served.
+            # Served, not configured: the read path and the face that backs it,
+            # plus the score coverage that says how many rows the ranking cannot
+            # weigh.
             "recall": stores.recall_state,
+            "score_coverage": stores.score_coverage,
             "capabilities": _capabilities_payload(snap, readiness),
             "process_commit_mb": process_commit_mb(),
         }

@@ -1,5 +1,7 @@
 # 设计 472-fragment-compaction-slices v4 — 分片 / 依赖 / allowlist / stop 规则 / 验收闸
 
+> **supersede（2026-12-05，issue #481 S4）：碎片常量的推导归 #481。** 本文件的分片结构、变异表与验收闸仍按原文有效；但碎片触发条件与 `hard_fragments` / `cooldown_s` 的推导改由 `481-storage-kernel-v2.md` §3.6 负责（`FRAGMENT_INTERVAL_S` 删除，重推导不得低于 `MIN_CYCLE_SPACING_S`）。主设计的 supersede 横幅见 `472-fragment-compaction-v1.md` 顶部。
+
 > 状态：**PROPOSAL / DESIGN ONLY / 无门权**。配套主设计：`472-fragment-compaction-v1.md`（v4，裁决 SHIP-WITH-ADJUSTMENTS + v3→v4 的 15 条见其 §0.3/§16.4）。
 > 声明：本席 solution-architect（只读席位）；源码、安装版 docstring 与探针 access 2026-12-02。
 > **修订：v3, 2026-12-02。** 相对 v2 的切片结构，五处实质改动：①**M1 增加三件事**——`snapshot_read` 重试（B-1）、`_write_guard()` 统一取锁闸门（B-2 的 G3/G4）、租约校验与 `version_files` 判据（B-3/I-5）；②**M2 的 teardown 改为「出循环 + deadline」**并把首迁移交给 `first_migration` 键（B-2/I-7）；③**allowlist 新增 `eval/realcorpus_recall/isolation.py`（+1 行 R2 生产者）**（I-6）；④**B-6/B-7 的 substrate 从真 daemon 改为进程内 `TestClient`**，端到端只留 B-6b/B-5b-ii（I-2）；⑤**每个合成 bar 必须钉住并断言 `MNEMOSEED_LOCAL_HOME`**，并新增通则变异 M-env（I-8）。文件名保持 v1（overwrite in place）。

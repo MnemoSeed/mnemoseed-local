@@ -221,6 +221,9 @@ class _RecordingScores:
     def delete_scores(self, chunk_ids: Any) -> None:
         self.inner.delete_scores(list(chunk_ids))
 
+    def count(self) -> int:
+        return self.inner.count()
+
     @property
     def seed_state(self) -> str | None:
         return self.inner.seed_state

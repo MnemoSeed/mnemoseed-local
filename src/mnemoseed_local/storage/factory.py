@@ -102,6 +102,18 @@ class Stores:
         }
 
     @property
+    def score_coverage(self) -> dict[str, int] | None:
+        """Vector rows against score rows, as ``/healthz`` reports them.
+
+        The driver computes it from the store it actually serves; a driver that
+        does not expose it reports nothing rather than a number nobody measured.
+        """
+        store = self.instances["vector"].get(DEFAULT_INSTANCE)
+        driver = getattr(store, "inner", store)
+        coverage = getattr(driver, "score_coverage", None)
+        return dict(coverage) if isinstance(coverage, dict) else None
+
+    @property
     def meta(self) -> MetaStore:
         return cast(MetaStore, self._primary("meta"))
 
@@ -143,6 +155,10 @@ class Stores:
             return None
         present = getattr(self.score_source, "score_columns_present", None)
         if present is not None and not tuple(present):
+            logger.debug(
+                "score seed skipped: the vector table carries no score columns to copy"
+                " (rebuilt or freshly created), so scores.db is the only copy"
+            )
             return None
         return self.score_store.start_seed(self.score_source)
 

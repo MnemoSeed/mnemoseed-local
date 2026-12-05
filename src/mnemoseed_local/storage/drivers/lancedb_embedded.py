@@ -203,7 +203,6 @@ class LanceDbEmbeddedStore:
         # The exact-scan face and the score link are wired by the factory, never
         # by the driver's own params. A stack without the score link cannot rank
         # at all; the row-removal paths simply have no score rows to drop.
-        self._recall_path = RECALL_PATH_SPLIT
         self._scores: ChunkScores | None = None
         self._face: VectorFace | None = None
         self._face_version = 0
@@ -744,7 +743,21 @@ class LanceDbEmbeddedStore:
     @property
     def recall_path(self) -> str:
         """The read path this store serves: the exact scan, and nothing else."""
-        return self._recall_path
+        return RECALL_PATH_SPLIT
+
+    @property
+    def score_coverage(self) -> dict[str, int]:
+        """Vector rows against score rows: the weights the ranking cannot weigh.
+
+        A rebuilt row carries no weight of its own, so a score row the store no
+        longer holds is a weight nobody recorded. Nothing in the product removes
+        one without its vector row, so a gap here means ``scores.db`` was
+        replaced or edited out of band.
+        """
+        rows = int(self._table.count_rows())
+        scores = self._scores
+        score_rows = int(scores.count()) if scores is not None else 0
+        return {"rows": rows, "score_rows": score_rows, "missing": max(0, rows - score_rows)}
 
     @property
     def face(self) -> VectorFace | None:
@@ -777,8 +790,35 @@ class LanceDbEmbeddedStore:
                 " rebuilt by 'mnemoseed-local migrate'"
             )
         self._require_complete_scores()
-        self._recall_path = path
         self._face = self._rebuild_face("startup")
+        self._report_score_coverage()
+
+    def _report_score_coverage(self) -> None:
+        """Name a gap between vector rows and score rows, once per boot.
+
+        A rebuilt row has no weight to fall back on, so its score row is the only
+        copy: the migration seeds and verifies before it drops the columns, which
+        makes a gap a replaced or hand-edited store rather than a state any
+        supported operation produces.
+
+        It is reported, not refused: every row the store still holds serves at
+        its recorded weight, the rest serve at the decay curve, and refusing
+        would cost the operator the service *and* the in-process path that shows
+        which rows are affected.
+        """
+        if self._vector_schema_version < VECTOR_SCHEMA_SCORE_SPLIT:
+            return
+        coverage = self.score_coverage
+        if coverage["missing"] == 0:
+            return
+        logger.error(
+            "score coverage: %d of %d vector rows have no score row: those rows serve at their"
+            " decay-curve default. Nothing deletes a score row together with its vector row, so"
+            " scores.db was replaced or edited out of band; %s",
+            coverage["missing"],
+            coverage["rows"],
+            "restore the pre-migration snapshot 'mnemoseed-local migrate' keeps beside the dataset",
+        )
 
     def _require_complete_scores(self) -> None:
         """Refuse a dataset whose score copy has not finished.
