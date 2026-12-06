@@ -63,6 +63,28 @@ def test_warm_rig_boots_off_a_spare_port_and_an_isolated_home(rig_root: Path) ->
     assert os.environ.get("MNEMOSEED_LOCAL_HOME") == caller_home
 
 
+def test_warm_rig_config_disables_the_decay_sweep(rig_root: Path) -> None:
+    """The rig measures the weights it seeds, so no sweep may run under it."""
+    WarmRig(rig_root)
+
+    assert load_config(rig_root / "config.toml").decay.enabled is False
+
+
+def test_a_sweep_under_the_warm_rig_leaves_the_seeded_weights_untouched(
+    rig_root: Path, no_similarity_floor: None
+) -> None:
+    """The boot tick is on-demand here: the same pass cannot decay the needle."""
+    material = warm_materials()[0]
+
+    with WarmRig(rig_root) as rig:
+        rig.seed_material(material)
+        sweeper = rig.client.app.state.decay
+        stats = sweeper.run_once()
+
+    assert sweeper.enabled is False, "the boot loop reads this flag on every tick"
+    assert stats == [], "a rig that measures seeded weights must sweep nothing"
+
+
 def test_warm_baseline_point_metric_can_move(rig_root: Path, no_similarity_floor: None) -> None:
     """One warm-needle point on the REAL daemon surface, with a competing
     same-band decoy seeded alongside the needle. The instrument's metric must
