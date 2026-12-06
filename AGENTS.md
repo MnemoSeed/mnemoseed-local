@@ -79,7 +79,7 @@ listing captured earlier in the session.
   every test pins its own temp home, so setting it for a suite run is neither
   required nor effective; the variable remains the isolation mechanism for
   product, daemon and eval runs (temp home / profile). The installed runtime at
-  `~/.mnemoseed-local` is never touched by development or testing.
+  `~/.mnemoseed-local` is never written by development or testing.
 
 ## Work queue & capture discipline
 

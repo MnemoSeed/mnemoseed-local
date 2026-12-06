@@ -14,11 +14,15 @@ from __future__ import annotations
 import os
 import sys
 
+_taken: str | None = None
+
 
 def clear_live_home() -> str | None:
     """Remove the home override and re-resolve a config module already imported.
 
-    Returns the value the session took out. The module's bindings are
+    Returns the value taken out and leaves the session record alone: the session
+    records what it took through :func:`remember_live_home`, so a direct caller
+    never leaves a trace in another caller's summary. The module's bindings are
     re-resolved rather than reloaded: every reader holds a reference to the
     module, never to the value, so the new resolution reaches all of them.
     """
@@ -32,12 +36,25 @@ def clear_live_home() -> str | None:
     return previous
 
 
-def restore_live_home(value: str | None) -> None:
-    """Hand the variable back exactly as it was found."""
-    if value is None:
+def remember_live_home(value: str | None) -> None:
+    """Record what the session took out: the summary names it, the hand-back restores it."""
+    global _taken
+    _taken = value
+
+
+def taken_live_home() -> str | None:
+    """The override this session took out, None when it took none."""
+    return _taken
+
+
+def restore_live_home() -> None:
+    """Hand the recorded override back exactly as it was found, and forget it."""
+    global _taken
+    if _taken is None:
         os.environ.pop("MNEMOSEED_LOCAL_HOME", None)
     else:
-        os.environ["MNEMOSEED_LOCAL_HOME"] = value
+        os.environ["MNEMOSEED_LOCAL_HOME"] = _taken
+    _taken = None
 
 
 def summary_line(taken: str | None) -> str | None:

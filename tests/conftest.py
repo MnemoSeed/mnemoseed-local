@@ -36,26 +36,28 @@ from typing import Any
 import pytest
 import reload_guard
 import session_sweeper
-from _live_home import clear_live_home, restore_live_home, summary_line
+from _live_home import (
+    clear_live_home,
+    remember_live_home,
+    restore_live_home,
+    summary_line,
+    taken_live_home,
+)
 from _ports import reserved_port_occupancy
 
 reload_guard.activate()
 
 logger = logging.getLogger("mnemoseed_local.tests.isolation")
 
-#: The variable this session took out, so it can be handed back unchanged.
-_live_home_taken: str | None = None
-
 
 def pytest_configure(config: pytest.Config) -> None:
     """Make the process hermetic before any test module resolves the home."""
-    global _live_home_taken
-    _live_home_taken = clear_live_home()
+    remember_live_home(clear_live_home())
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     """Leave the caller's environment as it was found."""
-    restore_live_home(_live_home_taken)
+    restore_live_home()
 
 
 @pytest.fixture(autouse=True)
@@ -114,7 +116,7 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
     for port in sorted(_OCCUPANCY_AT_SESSION_START):
         state = "occupied" if _OCCUPANCY_AT_SESSION_START[port] else "free"
         terminalreporter.write_line(f"reserved port {port}: {state}")
-    line = summary_line(_live_home_taken)
+    line = summary_line(taken_live_home())
     if line is not None:
         terminalreporter.write_line(line)
 
