@@ -1,0 +1,68 @@
+"""The documented isolation variable must never turn the suite red.
+
+``MNEMOSEED_LOCAL_HOME`` is the documented way to point a run at a spare home.
+A suite whose own per-test redirect only fires while the home is still the
+default reads that habit as a defect: the process resolves the override at
+import, every test that then expects its own home sees the override instead,
+and an operator following the documentation gets failures about their change.
+
+The session therefore owns the variable: it is removed before collection, so
+every test starts from the default home the per-test pin expects, and it is
+handed back when the session ends. These two oracles pin that: the step
+itself, and a real child run under the variable that must stay green.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from _live_home import clear_live_home
+
+import mnemoseed_local.config as config_module
+
+TESTS = Path(__file__).resolve().parent
+REPO_ROOT = TESTS.parent
+
+#: A cheap test that resolves the config home through the session, so an
+#: externally set variable is the whole difference between green and red.
+AFFECTED_NODE = "tests/test_prd409_endpoint_plugin.py::test_plugin_sends_no_authorization_on_stale_instance"
+
+
+def test_the_session_clears_the_live_home_and_the_config_module_follows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session step: the variable goes and a loaded module re-resolves."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "user")
+    spare = tmp_path / "spare-home"
+    monkeypatch.setenv("MNEMOSEED_LOCAL_HOME", str(spare))
+    monkeypatch.setattr(config_module, "CONFIG_DIR", spare)
+    monkeypatch.setattr(config_module, "CONFIG_PATH", spare / "config.toml")
+
+    previous = clear_live_home()
+
+    assert previous == str(spare), "the session must report what it took out"
+    assert "MNEMOSEED_LOCAL_HOME" not in os.environ
+    assert config_module.CONFIG_DIR == tmp_path / "user" / ".mnemoseed-local"
+    assert config_module.CONFIG_PATH == tmp_path / "user" / ".mnemoseed-local" / "config.toml"
+
+
+def test_a_child_run_with_the_isolation_variable_set_stays_green(tmp_path: Path) -> None:
+    """The documented habit, exercised for real: one node, variable set."""
+    spare = tmp_path / "spare-home"
+    spare.mkdir()
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", AFFECTED_NODE, "-q", "--no-header", "-p", "no:cacheprovider"],
+        cwd=REPO_ROOT,
+        env={**os.environ, "MNEMOSEED_LOCAL_HOME": str(spare)},
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    report = completed.stdout + completed.stderr
+
+    assert completed.returncode == 0, report

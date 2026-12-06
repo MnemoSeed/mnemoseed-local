@@ -7,8 +7,8 @@ partial failure names the owned resources that remain instead of claiming
 completion, and the package itself is never uninstalled by the CLI — the exact
 package-removal command is printed as the final step.
 
-Every test runs on a hermetic home (``Path.home`` plus both ``CONFIG_DIR``
-namespaces) with the daemon reachability probe stubbed at the shared seam, so
+Every test runs on a hermetic home (``Path.home`` plus ``CONFIG_DIR`` in the
+config module) with the daemon reachability probe stubbed at the shared seam, so
 no test touches a real host config or the network.
 """
 
@@ -25,6 +25,7 @@ import httpx
 import pytest
 
 import mnemoseed_local.cli as cli
+import mnemoseed_local.config as config_module
 import mnemoseed_local.unix_autostart as unix_autostart
 from mnemoseed_local.cli import main
 from mnemoseed_local.hosts import install as opencode_install
@@ -67,8 +68,6 @@ def lifecycle_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".mnemoseed-local"
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("mnemoseed_local.cli.sys.platform", "linux")
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", home)
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", home / "config.toml")
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
     for var in HOME_ENV_VARS:
@@ -119,7 +118,7 @@ def _install_all_adapters() -> None:
 
 
 def _install_data_home() -> Path:
-    home = cli.CONFIG_DIR
+    home = config_module.CONFIG_DIR
     home.mkdir(parents=True, exist_ok=True)
     (home / "config.toml").write_text('preset = "embedded"\n', encoding="utf-8")
     (home / "project-bindings.json").write_text(
@@ -376,7 +375,6 @@ def test_non_default_data_home_defers_adapter_removal(
     isolated = tmp_path / "isolated-home"
     isolated.mkdir()
     (isolated / "config.toml").write_text('preset = "embedded"\n', encoding="utf-8")
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", isolated)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", isolated)
 
     assert main(["uninstall", "--purge", "--yes"]) == 0

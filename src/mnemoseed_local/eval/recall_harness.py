@@ -191,16 +191,14 @@ def _restore_home_env(previous: str | None) -> None:
 def _point_config(root: Path, config_path: Path) -> Iterator[None]:
     """Point the config globals at the rig's files for the app's lifespan."""
     import mnemoseed_local.config as config_module
-    import mnemoseed_local.dream.snapshot as snapshot_module
 
-    saved = (config_module.CONFIG_PATH, config_module.CONFIG_DIR, snapshot_module.CONFIG_DIR)
+    saved = (config_module.CONFIG_PATH, config_module.CONFIG_DIR)
     config_module.CONFIG_PATH = config_path
     config_module.CONFIG_DIR = root
-    snapshot_module.CONFIG_DIR = root
     try:
         yield
     finally:
-        config_module.CONFIG_PATH, config_module.CONFIG_DIR, snapshot_module.CONFIG_DIR = saved
+        config_module.CONFIG_PATH, config_module.CONFIG_DIR = saved
 
 
 def _config_toml(root: Path, base_url: str, focal_floor: float, budget_chars: int) -> str:

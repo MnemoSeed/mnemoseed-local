@@ -323,7 +323,6 @@ def test_create_app_wires_one_store_to_write_and_read(
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr(config_mod, "CONFIG_PATH", cfg)
     monkeypatch.setattr(config_mod, "CONFIG_DIR", tmp_path)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", tmp_path)
 
     credential = auth_support.seed_credential(tmp_path)
     # Restart shape (O-v4-1): the injected store already holds the value the

@@ -19,12 +19,8 @@ from mnemoseed_local.storage.score_coverage import gap_sentence
 @pytest.fixture
 def cli_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".mnemoseed-local"
-    # Both namespaces are patched here, not in per-test helpers: cli.py binds
-    # CONFIG_DIR/CONFIG_PATH at import time (its own module-level names) while
-    # load_config()/cmd_doctor read the config-module names, so a doctor run
-    # needs both patched to the same hermetic home.
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", home)
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", home / "config.toml")
+    # One namespace: the CLI resolves the home from the config module when a
+    # verb runs, so pinning it here reaches both the CLI and load_config().
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
     monkeypatch.delenv("STORAGE_MODE", raising=False)

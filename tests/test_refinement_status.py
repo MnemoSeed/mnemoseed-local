@@ -52,11 +52,8 @@ def _dream_routes(base_url: str = "http://127.0.0.1:11434") -> dict[str, RoleLLM
 def cli_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".mnemoseed-local"
     home.mkdir(parents=True)
-    # cli.py binds its own CONFIG_DIR/CONFIG_PATH at import time while
-    # load_config() reads the config-module bindings, so both namespaces
-    # must point at the same hermetic home.
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", home)
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", home / "config.toml")
+    # load_config() reads the config-module bindings and the CLI resolves the
+    # same module, so one pin covers the whole run.
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
     monkeypatch.delenv("STORAGE_MODE", raising=False)

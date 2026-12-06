@@ -80,7 +80,6 @@ def config_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", cfg)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", tmp_path)
     yield cfg
     _detach_daemon_log_handler()
 
@@ -730,7 +729,6 @@ def log_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("MNEMOSEED_LOCAL_HOME", str(tmp_path))
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", tmp_path / "config.toml")
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", tmp_path)
     yield tmp_path
     _detach_daemon_log_handler()
 
@@ -927,7 +925,6 @@ def test_daemon_log_handler_follows_patched_config_dir(
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", tmp_path / "config.toml")
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", tmp_path)
     try:
         with auth_support.boot(tmp_path) as client:
             assert client.get("/healthz").json()["status"] == "ok"

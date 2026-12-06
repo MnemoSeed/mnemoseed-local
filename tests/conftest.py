@@ -1,5 +1,15 @@
-"""Session-wide isolation: the reserved-port report, the sweeper drain, and the
-reload guard.
+"""Session-wide isolation: the hermetic home, the reserved-port report, the
+sweeper drain, and the reload guard.
+
+``MNEMOSEED_LOCAL_HOME`` is the documented way to point a run at a spare home,
+and the process reads it once, when ``mnemoseed_local.config`` is imported. A
+session that inherited the variable therefore started on a home the per-test
+redirect below deliberately leaves alone, so every test that expects its own
+home instead saw the operator's spare one and failed about a change it did not
+make. The session now owns the variable: ``pytest_configure`` takes it out
+before collection (re-resolving the config module if it is already imported)
+and ``pytest_unconfigure`` hands it back, so the documented habit can never
+produce a false red and no development run can reach the installed home.
 
 Nothing here intercepts a socket. The reserved ports are watched by a static
 scan of the test sources (``test_port_isolation``); the session precondition
@@ -23,11 +33,26 @@ from typing import Any
 import pytest
 import reload_guard
 import session_sweeper
+from _live_home import clear_live_home, restore_live_home
 from _ports import reserved_port_occupancy
 
 reload_guard.activate()
 
 logger = logging.getLogger("mnemoseed_local.tests.isolation")
+
+#: The variable this session took out, so it can be handed back unchanged.
+_live_home_taken: str | None = None
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Make the process hermetic before any test module resolves the home."""
+    global _live_home_taken
+    _live_home_taken = clear_live_home()
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Leave the caller's environment as it was found."""
+    restore_live_home(_live_home_taken)
 
 
 @pytest.fixture(autouse=True)

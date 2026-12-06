@@ -44,8 +44,8 @@ from dataclasses import fields as dc_fields
 from pathlib import Path
 from typing import Any, Protocol
 
+import mnemoseed_local.config as config_module
 from mnemoseed_local.config import (
-    CONFIG_PATH,
     DREAM_ENSEMBLE_MODES,
     DREAM_HARDWARE_TIERS,
     LAMBDA_TARGETS,
@@ -1562,7 +1562,7 @@ class ConfigWriteService:
 
     def _config_path(self) -> Path:
         source = self._config.source
-        return source if source is not None else CONFIG_PATH
+        return source if source is not None else config_module.CONFIG_PATH
 
     def _record(self, key_path: str, value: Any) -> int | None:
         if self._meta is None:

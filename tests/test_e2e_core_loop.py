@@ -64,7 +64,7 @@ def stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Stores, Con
     )
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", cfg)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", tmp_path)
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
     from mnemoseed_local.config import load_config
 
     config = load_config(cfg)
