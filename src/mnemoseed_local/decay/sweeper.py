@@ -102,7 +102,13 @@ class DecaySweeper:
         self._executor = (
             executor
             if executor is not None
-            else DaemonExecutor(max_workers=1, thread_name_prefix="mnemoseed-decay")
+            else DaemonExecutor(
+                max_workers=1,
+                thread_name_prefix="mnemoseed-decay",
+                # The pass writes through handles its own thread claimed: a
+                # teardown thread can never close one it is executing on.
+                scope=stores.claim_private,
+            )
         )
         self._owns_executor = executor is None
 

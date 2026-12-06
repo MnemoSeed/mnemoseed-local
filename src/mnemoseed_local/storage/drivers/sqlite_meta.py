@@ -124,6 +124,14 @@ class SqliteMetaDriver:
         """The calling thread's connection (one handle per thread)."""
         return self._pool.get()
 
+    def claim_thread(self) -> None:
+        """Declare the calling thread the owner of the handles it opens."""
+        self._pool.claim_thread()
+
+    def release_thread_claim(self) -> None:
+        """Release the calling thread's own handle, if it opened one."""
+        self._pool.release_thread_claim()
+
     async def close(self) -> None:
         self._pool.close_all()
 

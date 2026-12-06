@@ -367,6 +367,14 @@ class ScoreStore:
     def _conn(self) -> sqlite3.Connection:
         return self._conns.get()
 
+    def claim_thread(self) -> None:
+        """Declare the calling thread the owner of the handles it opens."""
+        self._conns.claim_thread()
+
+    def release_thread_claim(self) -> None:
+        """Release the calling thread's own handle, if it opened one."""
+        self._conns.release_thread_claim()
+
     def _ensure_schema(self) -> None:
         conn = self._conn()
         for statement in _SCHEMA:
@@ -592,9 +600,16 @@ class ScoreStore:
     def close(self) -> None:
         """Stop the background copy and close every pooled connection.
 
-        The seeding thread's connection is not in the pool, so it is asked to
-        stop here and released by that thread afterwards; both orders are safe
-        and repeating a close closes nothing twice.
+        This is the pool gate the daemon teardown and the tests share. A handle
+        a writer thread claimed is not in the pool, so it is not closed here:
+        that thread releases its own, and a store call it makes after this point
+        is refused. The seeding thread's connection is likewise outside the pool
+        — it is asked to stop here and released by that thread afterwards; both
+        orders are safe and repeating a close closes nothing twice.
+
+        The guarantee made is that no store operation *starts* after this
+        returns, never that none completes: a write already inside a writer's
+        own handle may still land, all or nothing under WAL.
         """
         self._seed_stop.set()
         self._conns.close_all()

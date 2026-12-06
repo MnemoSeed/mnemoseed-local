@@ -13,13 +13,17 @@ the fallout).
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -38,11 +42,22 @@ class DaemonExecutor:
     ``RuntimeError`` once the executor is closed (ThreadPoolExecutor-compatible
     contract). ``close`` is terminal: no restart after close, no join of
     wedged workers.
+
+    ``scope`` is opened on each worker thread for that thread's whole life: a
+    writer that must own its resources (a storage handle claim) hands its
+    factory over here, so the claim is created on the thread that uses it.
     """
 
-    def __init__(self, max_workers: int, thread_name_prefix: str) -> None:
+    def __init__(
+        self,
+        max_workers: int,
+        thread_name_prefix: str,
+        *,
+        scope: Callable[[], AbstractContextManager[Any]] | None = None,
+    ) -> None:
         self._max_workers = max_workers
         self._thread_name_prefix = thread_name_prefix
+        self._scope = scope
         self._queue: queue.Queue[_WorkItem | None] = queue.Queue()
         self._threads: list[threading.Thread] = []
         self._inflight: set[Future[Any]] = set()
@@ -66,23 +81,45 @@ class DaemonExecutor:
         return work.future
 
     def _run(self) -> None:
-        while True:
-            item = self._queue.get()
-            if item is None:
-                return  # sentinel: an idle worker exits
-            if not item.future.set_running_or_notify_cancel():
-                continue  # cancelled while queued: drop silently (TPE semantics)
-            with self._lock:
-                self._inflight.add(item.future)
-            try:
-                result = item.fn(*item.args, **item.kwargs)
-            except BaseException as exc:
-                item.future.set_exception(exc)
-            else:
-                item.future.set_result(result)
-            finally:
+        with self._worker_scope():
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    return  # sentinel: an idle worker exits
+                if not item.future.set_running_or_notify_cancel():
+                    continue  # cancelled while queued: drop silently (TPE semantics)
                 with self._lock:
-                    self._inflight.discard(item.future)
+                    self._inflight.add(item.future)
+                try:
+                    result = item.fn(*item.args, **item.kwargs)
+                except BaseException as exc:
+                    item.future.set_exception(exc)
+                else:
+                    item.future.set_result(result)
+                finally:
+                    with self._lock:
+                        self._inflight.discard(item.future)
+
+    @contextmanager
+    def _worker_scope(self) -> Iterator[None]:
+        """Run this worker's whole life inside the caller's scope, if any."""
+        if self._scope is None:
+            yield
+            return
+        try:
+            scope = self._scope()
+        except Exception:
+            # A claim that cannot open means the resources are already gone;
+            # the work then fails per operation instead of never running.
+            logger.warning(
+                "worker %s could not open its scope; it runs unclaimed",
+                self._thread_name_prefix,
+                exc_info=True,
+            )
+            yield
+            return
+        with scope:
+            yield
 
     def close(self, timeout: float) -> None:
         """Close the executor: queued work is drained into the wait set,

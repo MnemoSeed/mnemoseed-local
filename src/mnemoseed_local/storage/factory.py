@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import mnemoseed_local.config as config_module
 from mnemoseed_local.config import (
@@ -44,6 +44,39 @@ logger = logging.getLogger(__name__)
 #: The score database lives beside the vector layer's directory, so a relocated
 #: home (or an isolated test home) keeps the two stores together.
 SCORE_DB_NAME = "scores.db"
+
+
+class ClaimedStore(Protocol):
+    """A store whose handles a writer thread can own itself."""
+
+    def claim_thread(self) -> None: ...
+
+    def release_thread_claim(self) -> None: ...
+
+
+class WriterHandles:
+    """The stores one writer thread has declared itself the owner of.
+
+    The handles themselves open on the thread's first read and stay that
+    thread's own until it releases the claim, so a teardown on another thread
+    can never close one the writer is executing on. Releasing twice releases
+    nothing twice.
+    """
+
+    def __init__(self, stores: Sequence[ClaimedStore]) -> None:
+        self._stores: list[ClaimedStore] = list(stores)
+
+    def release(self) -> None:
+        """Release every claimed handle, on the thread that claimed it."""
+        stores, self._stores = self._stores, []
+        for store in reversed(stores):
+            store.release_thread_claim()
+
+    def __enter__(self) -> WriterHandles:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
 
 
 @dataclass
@@ -143,6 +176,13 @@ class Stores:
             ) from exc
 
     async def close(self) -> None:
+        """Close the stack: pooled handles only, owner handles never.
+
+        A writer thread that claimed its handles still holds them, so a store
+        operation already inside one may finish (all or nothing under WAL). What
+        this guarantees is that no further operation starts: a claimed thread's
+        next store call is refused and releases its own handle.
+        """
         for named in self.instances.values():
             for store in named.values():
                 closer = getattr(store, "close", None)
@@ -150,6 +190,33 @@ class Stores:
                     await closer()
         if self.score_store is not None:
             self.score_store.close()
+
+    def claim_private(self) -> WriterHandles:
+        """Claim owner-private handles on every sqlite pool this stack owns.
+
+        A long-lived writer thread runs inside this claim for its whole life:
+        one store call can reach any pool, so the claim covers them all instead
+        of a per-writer guess. The pools never track the handles this thread
+        then opens, so ``close`` cannot release them and only the claiming
+        thread can.
+        """
+        claimed: list[ClaimedStore] = []
+        try:
+            for named in self.instances.values():
+                for store in named.values():
+                    claim = getattr(store, "claim_thread", None)
+                    if claim is not None:
+                        claim()
+                        claimed.append(cast(ClaimedStore, store))
+            if self.score_store is not None:
+                self.score_store.claim_thread()
+                claimed.append(self.score_store)
+        except BaseException:
+            # Half a claim would leave a thread owning a pool nobody releases.
+            for claimed_store in reversed(claimed):
+                claimed_store.release_thread_claim()
+            raise
+        return WriterHandles(claimed)
 
     def start_score_seed(self) -> threading.Thread | None:
         """Copy the vector table's score columns into the score store.

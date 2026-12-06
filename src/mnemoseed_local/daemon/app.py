@@ -29,7 +29,7 @@ import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Future as ConcurrentFuture
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, ClassVar, cast
@@ -452,13 +452,16 @@ class DreamWorker:
         ready: Callable[[], bool] | None = None,
         provider_status: Callable[[], str] | None = None,
         stop_timeout: float = DREAM_STOP_TIMEOUT_S,
+        scope: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._trigger = trigger
         self._config = config
         self._ready = ready
         self._provider_status = provider_status
         self._stop_timeout = stop_timeout
-        self._executor = DaemonExecutor(max_workers=1, thread_name_prefix="mnemoseed-dream")
+        # The chain writes through handles its own thread claimed, so a teardown
+        # thread can never close one it is executing on.
+        self._executor = DaemonExecutor(max_workers=1, thread_name_prefix="mnemoseed-dream", scope=scope)
         self._queue: asyncio.Queue[_DreamJob] = asyncio.Queue()
         self._resume_backlog: deque[_DreamJob] = deque()
         self._resume_backlog_wakeup = asyncio.Event()
@@ -662,9 +665,12 @@ class DrainLane:
         self,
         *,
         stop_timeout: float = DRAIN_STOP_TIMEOUT_S,
+        scope: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._stop_timeout = stop_timeout
-        self._executor = DaemonExecutor(max_workers=1, thread_name_prefix="mnemoseed-drain")
+        # The lane's drains write through handles its own thread claimed, so a
+        # teardown thread can never close one a drain is executing on.
+        self._executor = DaemonExecutor(max_workers=1, thread_name_prefix="mnemoseed-drain", scope=scope)
         self._pending: dict[str, ConcurrentFuture[Any]] = {}
         self._lock = threading.Lock()
 
@@ -978,6 +984,7 @@ def _build_capture(
         config=config,
         ready=readiness.refresh,
         provider_status=lambda: str(readiness.status()["detail"]),
+        scope=stores.claim_private,
     )
     relay = _DreamRelay(worker)
     snapshotter.on_ready = pipeline.on_snapshot_ready
@@ -1164,7 +1171,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # one dedicated daemon thread. Per-lifespan (drains are recoverable-critical,
     # unlike the never-closed scan singleton); teardown stops it before the
     # stores close.
-    app.state.drain_lane = DrainLane()
+    app.state.drain_lane = DrainLane(scope=stores.claim_private)
     # Idle-session flush sweeper: the periodic durability net that drains
     # sessions whose open turn went idle past capture.idle_flush_sec (flush
     # semantics, no settle). The segmenter flush runs on the event loop; the
@@ -1264,7 +1271,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             pass
     logger.info("teardown: close memory")
-    app.state.memory.close()
+    # Off the loop: the flush and join are bounded but they are still waits, and
+    # the listener must never queue behind them.
+    await asyncio.to_thread(app.state.memory.close)
     # Stop the dream worker before the drain lane: its in-flight chain releases
     # the shared storage stack earlier, shrinking the drain-abandon risk (B6 W-C).
     # New event submissions stopped with the cancelled scheduler above.

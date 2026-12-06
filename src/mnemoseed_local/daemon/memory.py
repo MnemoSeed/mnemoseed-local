@@ -49,6 +49,7 @@ import logging
 import os
 import queue
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -99,7 +100,7 @@ from mnemoseed_local.schema.stamp import (
 )
 from mnemoseed_local.schema.turn import ProfileRef
 from mnemoseed_local.storage.drivers._time import iso8601_utc
-from mnemoseed_local.storage.factory import Stores
+from mnemoseed_local.storage.factory import Stores, WriterHandles
 from mnemoseed_local.storage.ports import (
     AuditEntry,
     AuditFilter,
@@ -722,7 +723,9 @@ class MemoryService:
             HybridConfig(
                 rescue_min_decay=config.recall.rescue_floor,
                 rescue_cue_min=config.recall.rescue_cue_min,
-            )
+            ),
+            # The tracks read through handles their own threads claimed.
+            scope=stores.claim_private,
         )
         self._assembler = Assembler()
         # prd-448: the recall path reads the vector store through the
@@ -813,15 +816,21 @@ class MemoryService:
     def retriever(self) -> HybridRetriever:
         return self._retriever
 
-    def close(self) -> None:
+    def close(self, *, flush_timeout: float = 15.0, join_timeout: float = 10.0) -> None:
         """Release the retrieval engine (T4 lifecycle fix): the daemon owns the
         HybridRetriever and shuts its track executor down on teardown so worker
         threads never outlive the process. Flushes the reinforcement queue
-        first so pending usage writes land while the stores are still open."""
+        first so pending usage writes land while the stores are still open.
+
+        Both waits are bounded: a writer still inside a store call at the
+        deadline is abandoned, never joined. It keeps the handles it claimed
+        until it lets go of them itself, and its next store call is refused —
+        no new operation starts on a torn-down pool.
+        """
         self._reinforce_closing = True
-        self._flush_reinforcement()
+        self._flush_reinforcement(timeout=flush_timeout)
         self._reinforce_queue.put(None)
-        self._reinforce_thread.join(timeout=10.0)
+        self._reinforce_thread.join(timeout=join_timeout)
         # Drain whatever raced past the closing check (or outlived the join):
         # count real items as dropped, swallow the sentinels.
         while True:
@@ -992,29 +1001,49 @@ class MemoryService:
             logger.warning("reinforcement queue overflow; dropping oldest hits (best-effort)")
 
     def _reinforce_loop(self) -> None:
-        while True:
-            item = self._reinforce_queue.get()
-            if item is None:
-                self._reinforce_queue.task_done()
-                return
-            with self._reinforce_state_lock:
-                self._reinforce_inflight += 1
-            self._reinforce_idle.clear()
-            try:
-                self._reinforcer.record_hits(
-                    item["chunk_ids"],
-                    item["node_ids"],
-                    rescued_chunk_ids=item["rescued"],
-                    stamps=item.get("stamps"),
-                )
-            except Exception:  # pragma: no cover - usage accounting must not fail recall
-                logger.warning("reinforcement write failed; dropped", exc_info=True)
-            finally:
+        """Consume queued hits on handles this thread claimed for its own life.
+
+        The claim is taken before the first write and released in ``finally``:
+        a teardown thread can never close a handle this worker is writing on,
+        and a write it is refused after that close releases the handle instead
+        of landing in a torn-down pool.
+        """
+        handles = self._claim_writer_handles()
+        try:
+            while True:
+                item = self._reinforce_queue.get()
+                if item is None:
+                    self._reinforce_queue.task_done()
+                    return
                 with self._reinforce_state_lock:
-                    self._reinforce_inflight -= 1
-                    if self._reinforce_inflight == 0:
-                        self._reinforce_idle.set()
-                self._reinforce_queue.task_done()
+                    self._reinforce_inflight += 1
+                self._reinforce_idle.clear()
+                try:
+                    self._reinforcer.record_hits(
+                        item["chunk_ids"],
+                        item["node_ids"],
+                        rescued_chunk_ids=item["rescued"],
+                        stamps=item.get("stamps"),
+                    )
+                except Exception:  # pragma: no cover - usage accounting must not fail recall
+                    logger.warning("reinforcement write failed; dropped", exc_info=True)
+                finally:
+                    with self._reinforce_state_lock:
+                        self._reinforce_inflight -= 1
+                        if self._reinforce_inflight == 0:
+                            self._reinforce_idle.set()
+                    self._reinforce_queue.task_done()
+        finally:
+            if handles is not None:
+                handles.release()
+
+    def _claim_writer_handles(self) -> WriterHandles | None:
+        """Claim this worker's handles; ``None`` when the stores are already closed."""
+        try:
+            return self._stores.claim_private()
+        except sqlite3.ProgrammingError:
+            logger.warning("reinforcement worker stopped: the stores are closed")
+            return None
 
     def _flush_reinforcement(self, timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout
