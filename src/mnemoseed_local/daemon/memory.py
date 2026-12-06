@@ -826,22 +826,62 @@ class MemoryService:
         deadline is abandoned, never joined. It keeps the handles it claimed
         until it lets go of them itself, and its next store call is refused —
         no new operation starts on a torn-down pool.
+
+        The sentinel goes through the same bounded queue as the hits, so the
+        close makes room for it by dropping what is queued (counted as dropped)
+        instead of waiting for the worker to consume one: a blocked put here
+        would never return while that worker is parked mid-write.
         """
         self._reinforce_closing = True
         self._flush_reinforcement(timeout=flush_timeout)
-        self._reinforce_queue.put(None)
+        self._retire_reinforcement_worker()
         self._reinforce_thread.join(timeout=join_timeout)
-        # Drain whatever raced past the closing check (or outlived the join):
-        # count real items as dropped, swallow the sentinels.
+        # Whatever raced the closing check (or outlived the join) is dropped and
+        # counted, never waited for — and the sentinel is put back, so a worker
+        # that unwedges later still has a way out and releases its own handles.
+        self._drop_queued_reinforcements(keep_sentinel=True)
+        self._retriever.close()
+
+    def _retire_reinforcement_worker(self) -> None:
+        """Put the worker's sentinel in without ever blocking on a full queue."""
+        for _ in range(3):
+            self._drop_queued_reinforcements()
+            if self._queue_sentinel():
+                return
+        logger.warning("reinforcement worker never received its sentinel; abandoned")
+
+    def _queue_sentinel(self) -> bool:
+        """Put one sentinel in the queue if there is room; False when full."""
+        try:
+            self._reinforce_queue.put_nowait(None)
+        except queue.Full:  # pragma: no cover - a racing enqueue refilled it
+            return False
+        return True
+
+    def _drop_queued_reinforcements(self, *, keep_sentinel: bool = False) -> int:
+        """Drop every queued hit, counting them; returns the count.
+
+        ``keep_sentinel`` restores the worker's sentinel after the drain: a
+        worker parked at the close takes it later and exits, which is what
+        releases the handles it claimed.
+        """
+        dropped = 0
+        sentinel = False
         while True:
             try:
                 leftover = self._reinforce_queue.get_nowait()
             except queue.Empty:
                 break
-            if leftover is not None:
-                with self._reinforce_state_lock:
-                    self._reinforce_dropped += 1
-        self._retriever.close()
+            if leftover is None:
+                sentinel = True
+            else:
+                dropped += 1
+        if dropped:
+            with self._reinforce_state_lock:
+                self._reinforce_dropped += dropped
+        if sentinel and keep_sentinel and not self._queue_sentinel():
+            logger.warning("reinforcement sentinel could not be restored; the worker stays abandoned")
+        return dropped
 
     # ------------------------------------------------------------ recall
 

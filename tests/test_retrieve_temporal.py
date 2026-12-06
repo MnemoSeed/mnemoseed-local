@@ -13,11 +13,12 @@ expired window (before the rescue tier per D04), are never excluded, and age
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import pytest
 from score_support import seed_score
+from track_support import TrackRetrievers
 
 from mnemoseed_local.retrieve.assemble import AssembleConfig, Assembler
 from mnemoseed_local.retrieve.cues import ExtractedCues, Intent
@@ -25,7 +26,6 @@ from mnemoseed_local.retrieve.hybrid import (
     Candidate,
     HybridConfig,
     HybridRecall,
-    HybridRetriever,
     ScoreBreakdown,
 )
 from mnemoseed_local.retrieve.temporal import TemporalVerdict, evaluate_temporal
@@ -54,6 +54,7 @@ class _Stack:
     meta: SqliteMetaDriver
     embed: SyntheticEmbedder
     scores: ScoreStore
+    retrievers: TrackRetrievers = field(default_factory=TrackRetrievers)
 
 
 @pytest.fixture(autouse=True)
@@ -79,7 +80,12 @@ def stack(tmp_path):
         embed=SyntheticEmbedder(dimension=_DIM),
         scores=scores,
     )
+    db.retrievers.bind_stores(db.graph, db.scores)
     yield db
+    # The tracks go before the stores: a track thread still holding a handle
+    # would meet a teardown that closes it from outside, and close_all proves
+    # none survived the retrievers it just closed.
+    db.retrievers.close_all()
     scores.close()
     asyncio.run(db.vector.close())
     asyncio.run(db.graph.close())
@@ -129,7 +135,7 @@ def _query_cues(entities: tuple[str, ...] = ("Ops",)) -> ExtractedCues:
 
 
 def _recall(stack: _Stack, text: str, cues: ExtractedCues) -> HybridRecall:
-    return HybridRetriever(HybridConfig(min_similarity=-1e9)).recall(
+    return stack.retrievers.build(HybridConfig(min_similarity=-1e9)).recall(
         text,
         cues,
         profile_id=_PROFILE,

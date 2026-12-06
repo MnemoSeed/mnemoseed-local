@@ -168,6 +168,26 @@ def test_releasing_a_claim_pins_nothing_for_the_next_call(tmp_path: Path) -> Non
     assert pooled is not owned
 
 
+def test_releasing_a_claim_closes_the_handle_it_owned(tmp_path: Path) -> None:
+    """The release lets go of the handle, not just of the bookkeeping.
+
+    A claiming thread holds its own handle for its whole life; leaving it open
+    after the release keeps a Windows file lock nobody would ever drop, so the
+    file has to be deletable once the release returns.
+    """
+    db = tmp_path / "graph.db"
+    pool = ThreadLocalConnections(db)
+    pool.claim_thread()
+    owned = pool.get()
+    owned.execute("CREATE TABLE IF NOT EXISTS probe (x INTEGER)")
+    owned.execute("INSERT INTO probe VALUES (1)")
+
+    pool.release_thread_claim()
+
+    db.unlink()  # Windows: fails while any handle still holds the file
+    assert not db.exists()
+
+
 # ---------------------------------------------------------- existing behaviour
 
 
@@ -178,6 +198,30 @@ def test_open_private_still_refuses_once_the_pool_is_closed(tmp_path: Path) -> N
 
     with pytest.raises(sqlite3.ProgrammingError):
         pool.open_private()
+
+
+def test_claim_thread_refuses_once_the_pool_is_closed(tmp_path: Path) -> None:
+    """A closed pool has no owners: nothing starts on it, a claim least of all."""
+    pool = _pool(tmp_path)
+    pool.close_all()
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        pool.claim_thread()
+
+
+def test_a_claiming_thread_cannot_open_a_private_handle(tmp_path: Path) -> None:
+    """A claim already gives the thread a handle; a second one would be orphaned."""
+    pool = _pool(tmp_path)
+    pool.claim_thread()
+    owned = pool.get()
+
+    with pytest.raises(RuntimeError):
+        pool.open_private()
+
+    # The claim's handle is untouched and still the thread's own.
+    assert pool.get() is owned
+    assert owned.execute("SELECT 1").fetchone()[0] == 1
+    assert owned not in pool._open
 
 
 def test_closing_an_already_closed_connection_is_a_noop(tmp_path: Path) -> None:

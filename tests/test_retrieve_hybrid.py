@@ -11,18 +11,18 @@ score breakdown. Determinism is contractual: no clocks, no randomness, no networ
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 import pytest
 from score_support import seed_score
+from track_support import TrackRetrievers
 
 from mnemoseed_local.retrieve.cues import ExtractedCues, Intent, extract_cues
 from mnemoseed_local.retrieve.hybrid import (
     Candidate,
     HybridConfig,
     HybridRecall,
-    HybridRetriever,
     ScoreBreakdown,
     _merge,
 )
@@ -48,6 +48,7 @@ class _Stack:
     graph: SqliteGraphDriver
     embed: SyntheticEmbedder
     scores: ScoreStore
+    retrievers: TrackRetrievers = field(default_factory=TrackRetrievers)
 
 
 @pytest.fixture(autouse=True)
@@ -70,7 +71,12 @@ def stack(tmp_path):
         embed=SyntheticEmbedder(dimension=_DIM),
         scores=scores,
     )
+    db.retrievers.bind_stores(db.graph, db.scores)
     yield db
+    # The tracks go before the stores: a track thread still holding a handle
+    # would meet a teardown that closes it from outside, and close_all proves
+    # none survived the retrievers it just closed.
+    db.retrievers.close_all()
     scores.close()
     asyncio.run(db.vector.close())
     asyncio.run(db.graph.close())
@@ -205,7 +211,7 @@ def _recall(
     now: float | None = None,
 ) -> HybridRecall:
     effective = replace(config if config is not None else HybridConfig(), min_similarity=-1e9)
-    return HybridRetriever(effective).recall(
+    return stack.retrievers.build(effective).recall(
         text,
         cues,
         profile_id=_PROFILE,
@@ -222,7 +228,7 @@ def _recall_at_floor(
     cues: ExtractedCues,
     config: HybridConfig | None = None,
 ) -> HybridRecall:
-    return HybridRetriever(config if config is not None else HybridConfig()).recall(
+    return stack.retrievers.build(config if config is not None else HybridConfig()).recall(
         text,
         cues,
         profile_id=_PROFILE,
@@ -350,7 +356,7 @@ def test_prefilter_expresses_relax_pins_only_in_storage(stack) -> None:
     )
     _write(stack, _chunk("healthy", "LanceDb loader", decay=0.9, entities=("LanceDb",)))
 
-    result = HybridRetriever(config).recall(
+    result = stack.retrievers.build(config).recall(
         "lancedb loader",
         _query_cues(("LanceDb",)),
         profile_id=_PROFILE,

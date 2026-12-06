@@ -128,11 +128,16 @@ class ThreadLocalConnections:
         never close a connection that thread is executing on. The handle also
         becomes the calling thread's own connection, so a later ``get`` on that
         thread resolves to this handle instead of opening a pooled one.
+
+        A claiming thread already owns its handle: a second one opened here
+        would replace the pin and leave the first open with nobody to release
+        it, so the call is refused.
         """
         with self._lock:
             if self._closed:
                 raise sqlite3.ProgrammingError("cannot operate on a closed database")
-            self._local.claimed = False
+            if self._claimed():
+                raise RuntimeError("a claiming thread cannot open a private handle")
             return self._open_own()
 
     def _open_own(self) -> sqlite3.Connection:

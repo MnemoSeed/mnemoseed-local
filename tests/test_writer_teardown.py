@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from track_support import BARRIER_TIMEOUT_S, HeldHandlePort
 
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.daemon.app import DrainLane, DreamWorker
@@ -31,14 +32,16 @@ from mnemoseed_local.retrieve.cues import ExtractedCues, Intent
 from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRetriever
 from mnemoseed_local.schema.graph import GraphNode, NodeType
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
-from mnemoseed_local.storage.drivers._threadlocal import ThreadLocalConnections
-from mnemoseed_local.storage.factory import Stores, build_stores
+from mnemoseed_local.storage.factory import Stores, build_stores, claim_writer_handles
 from mnemoseed_local.storage.ports import StoredProfile
 from mnemoseed_local.storage.score_store import ScoreUpdate
 
 _PROFILE = "alice"
-_BARRIER_TIMEOUT = 10.0
+_BARRIER_TIMEOUT = BARRIER_TIMEOUT_S
 _NO_FLOOR = HybridConfig(min_similarity=-1e9)
+#: A bounded close lands under flush + join; the slack is for the scheduling
+#: between the two, never for a wait.
+_CLOSE_BOUND_S = 2.0
 
 
 # ------------------------------------------------------------------ fixtures
@@ -156,59 +159,6 @@ def _seed_chunk(stores: Stores, stamp: ChunkStamp) -> None:
     stores.scores.record_new([ScoreUpdate(chunk_id=stamp.chunk_id, decay_weight=0.9, last_reinforced=1.0)])
 
 
-class _HeldHandlePort:
-    """Test-only seam: park a writer between resolving its handle and using it.
-
-    The park sits inside the store call — the handle is already in hand and the
-    statement has not run — which is exactly the window a teardown would have to
-    hit to close a handle out from under its owner. ``pass_through_gets`` lets
-    the reads before the one under test run unparked.
-    """
-
-    def __init__(
-        self,
-        pool: ThreadLocalConnections,
-        *,
-        entered: threading.Event,
-        gate: threading.Event,
-        pass_through_gets: int = 0,
-    ) -> None:
-        self._pool = pool
-        self._entered = entered
-        self._gate = gate
-        self._owner = threading.get_ident()
-        self._remaining = pass_through_gets
-        self._lock = threading.Lock()
-        self.refused = threading.Event()
-
-    @property
-    def closed(self) -> bool:
-        return self._pool.closed
-
-    def __getattr__(self, name: str) -> Any:
-        # Everything but the parked read passes through: the seam only delays
-        # the statement, it never changes who owns the handle.
-        return getattr(self._pool, name)
-
-    def get(self) -> sqlite3.Connection:
-        try:
-            conn = self._pool.get()
-        except sqlite3.ProgrammingError:
-            self.refused.set()
-            raise
-        if threading.get_ident() == self._owner:
-            return conn
-        with self._lock:
-            if self._remaining > 0:
-                self._remaining -= 1
-                return conn
-            park = not self._entered.is_set()
-            self._entered.set()
-        if park and not self._gate.wait(_BARRIER_TIMEOUT):
-            raise AssertionError("the test never released the parked store call")
-        return conn
-
-
 # --------------------------------------------- S1/S2: the claim surface
 
 
@@ -221,6 +171,32 @@ def test_a_claim_opens_one_private_handle_per_sqlite_pool(stores: Stores) -> Non
             "a claimed handle was tracked by its pool"
         )
     assert not any(_new_handles(before, _registries(stores)).values())
+
+
+def test_a_refused_claim_releases_what_it_already_claimed(stores: Stores) -> None:
+    """A claim that fails half way must not leave a handle nobody releases.
+
+    The claim covers every pool in turn: a later pool that refuses (it is
+    already closed) unwinds the ones already claimed, so the thread cannot be
+    left owning a handle that no owner will ever release.
+    """
+
+    class _ClosedStore:
+        def claim_thread(self) -> None:
+            raise sqlite3.ProgrammingError("cannot operate on a closed database")
+
+        def release_thread_claim(self) -> None:  # pragma: no cover - nothing claimed here
+            raise AssertionError("a store that refused the claim was asked to release it")
+
+    pool = stores.graph._pool
+    assert pool.get() in pool._open
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        claim_writer_handles([stores.graph, _ClosedStore()])
+
+    # The graph pool's thread is not left claiming: its next read is a pooled
+    # handle again, which is only true if the half claim was released.
+    assert pool.get() in pool._open
 
 
 def test_a_closed_pool_refuses_a_claiming_writer(stores: Stores) -> None:
@@ -377,7 +353,7 @@ def test_the_sweeper_close_is_bounded_while_a_pass_is_parked(stores: Stores, con
     """A parked sweep is abandoned at the deadline, never joined."""
     entered = threading.Event()
     gate = threading.Event()
-    stores.meta._pool = _HeldHandlePort(stores.meta._pool, entered=entered, gate=gate)
+    stores.meta._pool = HeldHandlePort(stores.meta._pool, entered=entered, gate=gate)
     sweeper = DecaySweeper(stores, config)
     sweeper._executor.submit(sweeper.run_once)
     assert entered.wait(_BARRIER_TIMEOUT), "the sweep never reached the parked read"
@@ -398,7 +374,7 @@ def test_the_reinforcement_close_is_bounded_while_a_write_is_parked(stores: Stor
     """A parked reinforcement write is abandoned at the deadline, never joined."""
     entered = threading.Event()
     gate = threading.Event()
-    stores.scores._conns = _HeldHandlePort(stores.scores._conns, entered=entered, gate=gate)
+    stores.scores._conns = HeldHandlePort(stores.scores._conns, entered=entered, gate=gate)
     service = MemoryService(stores, config)
     service._enqueue_reinforce(["parked-chunk"], [], [], {"parked-chunk": _chunk("parked-chunk", "parked")})
     assert entered.wait(_BARRIER_TIMEOUT), "the worker never reached the parked write"
@@ -426,6 +402,50 @@ def test_the_reinforcement_close_is_bounded_while_a_write_is_parked(stores: Stor
     assert _count(stores.scores.path, "chunk_score") == 1, "the parked write never landed"
 
 
+def test_the_reinforcement_close_is_bounded_on_a_full_queue(stores: Stores, config: Config) -> None:
+    """A full queue must not make the close wait for the parked worker.
+
+    The sentinel goes through the same bounded queue as the hits, so a close that
+    puts it while the queue is full waits for the worker to drain one — forever,
+    if that worker is parked mid-write. This is the abandoned-writer state the
+    mechanism exists for, so the queue is filled to its bound first and the close
+    is timed: dropping what is queued (counted) is what makes room.
+    """
+    entered = threading.Event()
+    gate = threading.Event()
+    stores.scores._conns = HeldHandlePort(stores.scores._conns, entered=entered, gate=gate)
+    service = MemoryService(stores, config)
+    service._enqueue_reinforce(["parked-chunk"], [], [], {"parked-chunk": _chunk("parked-chunk", "parked")})
+    assert entered.wait(_BARRIER_TIMEOUT), "the worker never reached the parked write"
+    capacity = service._reinforce_queue.maxsize
+    for index in range(capacity):
+        service._reinforce_queue.put_nowait(
+            {"chunk_ids": [f"queued-{index}"], "node_ids": [], "rescued": [], "stamps": {}}
+        )
+    assert service._reinforce_queue.full(), "the queue never reached its bound"
+
+    started = time.monotonic()
+    close_thread = threading.Thread(
+        target=service.close, kwargs={"flush_timeout": 0.2, "join_timeout": 0.2}, daemon=True
+    )
+    close_thread.start()
+    close_thread.join(timeout=_CLOSE_BOUND_S)
+    elapsed = time.monotonic() - started
+    try:
+        assert not close_thread.is_alive(), "close() blocked putting the worker's sentinel"
+        assert elapsed < _CLOSE_BOUND_S, f"close() was not bounded: {elapsed:.3f}s"
+        assert service._reinforce_dropped >= capacity, "the dropped queue was not counted"
+    finally:
+        gate.set()
+    # The abandoned worker takes the sentinel once it unwedges, exits, and
+    # releases the handles it claimed: the file is deletable only then.
+    service._reinforce_thread.join(_BARRIER_TIMEOUT)
+    assert not service._reinforce_thread.is_alive(), "the worker never took its sentinel"
+    stores.scores.close()
+    stores.scores.path.unlink()
+    assert not stores.scores.path.exists()
+
+
 # ------------------------------ AC5: the write that is already inside its handle
 
 
@@ -433,7 +453,7 @@ def test_a_parked_write_completes_and_the_next_one_is_refused(stores: Stores) ->
     """The residual, exactly: the in-flight write lands, the next call raises."""
     entered = threading.Event()
     gate = threading.Event()
-    stores.scores._conns = _HeldHandlePort(stores.scores._conns, entered=entered, gate=gate)
+    stores.scores._conns = HeldHandlePort(stores.scores._conns, entered=entered, gate=gate)
     outcome: dict[str, str] = {}
 
     def writer() -> None:
@@ -499,7 +519,7 @@ def test_a_parked_track_read_survives_the_stores_close(stores: Stores) -> None:
     before = {t for t in threading.enumerate() if t.name.startswith("mnemoseed-track-")}
     entered = threading.Event()
     gate = threading.Event()
-    stores.graph._pool = _HeldHandlePort(
+    stores.graph._pool = HeldHandlePort(
         stores.graph._pool,
         entered=entered,
         gate=gate,

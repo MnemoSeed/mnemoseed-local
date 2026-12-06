@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -77,6 +77,25 @@ class WriterHandles:
 
     def __exit__(self, *exc_info: object) -> None:
         self.release()
+
+
+def claim_writer_handles(stores: Iterable[ClaimedStore]) -> WriterHandles:
+    """Claim the calling thread's own handles on these stores, all or none.
+
+    A store that refuses the claim (its pool is already closed) leaves no half
+    claim behind: whatever was claimed before it is released again, so a thread
+    never keeps an owner handle nobody would release.
+    """
+    claimed: list[ClaimedStore] = []
+    try:
+        for store in stores:
+            store.claim_thread()
+            claimed.append(store)
+    except BaseException:
+        for claimed_store in reversed(claimed):
+            claimed_store.release_thread_claim()
+        raise
+    return WriterHandles(claimed)
 
 
 @dataclass
@@ -200,23 +219,18 @@ class Stores:
         then opens, so ``close`` cannot release them and only the claiming
         thread can.
         """
-        claimed: list[ClaimedStore] = []
-        try:
-            for named in self.instances.values():
-                for store in named.values():
-                    claim = getattr(store, "claim_thread", None)
-                    if claim is not None:
-                        claim()
-                        claimed.append(cast(ClaimedStore, store))
-            if self.score_store is not None:
-                self.score_store.claim_thread()
-                claimed.append(self.score_store)
-        except BaseException:
-            # Half a claim would leave a thread owning a pool nobody releases.
-            for claimed_store in reversed(claimed):
-                claimed_store.release_thread_claim()
-            raise
-        return WriterHandles(claimed)
+        return claim_writer_handles(self.claimable_stores())
+
+    def claimable_stores(self) -> list[ClaimedStore]:
+        """Every store in this stack whose handles a writer thread can own."""
+        claimable: list[ClaimedStore] = []
+        for named in self.instances.values():
+            for store in named.values():
+                if getattr(store, "claim_thread", None) is not None:
+                    claimable.append(cast(ClaimedStore, store))
+        if self.score_store is not None:
+            claimable.append(self.score_store)
+        return claimable
 
     def start_score_seed(self) -> threading.Thread | None:
         """Copy the vector table's score columns into the score store.

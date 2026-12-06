@@ -12,13 +12,14 @@ from pathlib import Path
 
 import pytest
 from score_support import seed_score
+from track_support import TrackRetrievers
 
 from mnemoseed_local.config import load_config
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.daemon.observability import Observability
 from mnemoseed_local.retrieve import readview
 from mnemoseed_local.retrieve.cues import extract_cues, lexical_shadow_tokens
-from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRetriever, _chunk_cue_overlap
+from mnemoseed_local.retrieve.hybrid import HybridConfig, _chunk_cue_overlap
 from mnemoseed_local.retrieve.readview import RecallVectorView
 from mnemoseed_local.schema.stamp import (
     EXPLICIT_PIN_SOURCE,
@@ -259,7 +260,9 @@ def test_rescue_band_shadow_pushes_pin_over_cue_min(tmp_path: Path) -> None:
     embedder = SyntheticEmbedder(dimension=_DIM)
     pin = _chunk("pin", _PIN_TEXT, decay=0.3, source=EXPLICIT_PIN_SOURCE)
     _upsert(store, embedder, pin)
-    retriever = HybridRetriever(HybridConfig())
+    retrievers = TrackRetrievers()
+    retrievers.bind_stores(graph)
+    retriever = retrievers.build(HybridConfig())
     cues = extract_cues(_QUERY)
 
     raw = retriever.recall(
@@ -281,6 +284,9 @@ def test_rescue_band_shadow_pushes_pin_over_cue_min(tmp_path: Path) -> None:
         embedder=embedder,
     )
     assert any(candidate.id == "pin" for candidate in viewed.candidates)
+    # The tracks go before the stores they read: a track thread still holding a
+    # handle would meet a close that lands inside it.
+    retrievers.close_all()
     asyncio.run(store.close())
     asyncio.run(graph.close())
 
