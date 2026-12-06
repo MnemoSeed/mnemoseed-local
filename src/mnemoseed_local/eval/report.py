@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mnemoseed_local.config import CONFIG_DIR
+import mnemoseed_local.config as config_module
 from mnemoseed_local.eval.metrics import CanaryMetrics, CostMetrics, VerifyMetrics, VoteMetrics
 
 REPORT_SCHEMA_VERSION = "v1.2"
@@ -90,7 +90,7 @@ class EvalReport:
 
 def default_out_dir() -> Path:
     """The accumulation dir: ``<CONFIG_DIR>/eval`` (data dir, never the repo)."""
-    return CONFIG_DIR / "eval"
+    return config_module.CONFIG_DIR / "eval"
 
 
 # ---------------------------------------------------------------- serialization

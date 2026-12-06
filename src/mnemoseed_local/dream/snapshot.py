@@ -27,7 +27,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from mnemoseed_local.config import CONFIG_DIR
+import mnemoseed_local.config as config_module
 from mnemoseed_local.schema.stamp import ChunkStamp
 from mnemoseed_local.storage.ports import (
     ChunkFilter,
@@ -207,7 +207,9 @@ class FileSnapshotter:
     ) -> None:
         self._store = store
         self._meta = meta
-        self._directory = Path(directory) if directory is not None else CONFIG_DIR / "dreams"
+        # Resolved here, not at import: the config home is process state a caller
+        # may pin (tests, an isolated runtime) after this module was imported.
+        self._directory = Path(directory) if directory is not None else config_module.CONFIG_DIR / "dreams"
         self._clock = clock
         self.on_ready = on_ready
         self._active: dict[str, Snapshot] = {}

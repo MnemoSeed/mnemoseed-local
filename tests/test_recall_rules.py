@@ -77,7 +77,6 @@ def config_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", cfg)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", tmp_path)
     return cfg
 
 
@@ -535,7 +534,6 @@ def test_session_recent_on_pre_b27_table_succeeds(tmp_path: Path, monkeypatch: p
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", cfg)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", tmp_path)
     with auth_support.boot(tmp_path) as client:
         body = client.post("/session/recent", json={"profile_id": PROFILE})
         assert body.status_code == 200, body.text

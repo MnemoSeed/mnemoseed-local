@@ -117,7 +117,6 @@ def _bootable_home(home: Path, monkeypatch: pytest.MonkeyPatch, *, auto_recall: 
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", home)
 
 
 # ---------------------------------------------------------------- AC-1: schema

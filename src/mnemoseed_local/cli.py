@@ -25,10 +25,9 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import mnemoseed_local.config as config_module
 from mnemoseed_local import __version__, endpoint
 from mnemoseed_local.config import (
-    CONFIG_DIR,
-    CONFIG_PATH,
     ROLE_ROUTE_REQUIRED_MESSAGE,
     Config,
     ConfigError,
@@ -134,12 +133,12 @@ _REFINEMENT_STATUS = (
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    if CONFIG_PATH.exists():
+    if config_module.CONFIG_PATH.exists():
         if args.mode is None:
             if not args.force:
-                print(f"config already exists: {CONFIG_PATH} (use --force to overwrite)")
+                print(f"config already exists: {config_module.CONFIG_PATH} (use --force to overwrite)")
                 return 1
-            CONFIG_PATH.write_text(default_config_toml(), encoding="utf-8")
+            config_module.CONFIG_PATH.write_text(default_config_toml(), encoding="utf-8")
             _print_init_done()
             _print_legacy_next_steps()
             return 0
@@ -151,8 +150,8 @@ def cmd_init(args: argparse.Namespace) -> int:
             return 1
         return _init_mode_on_existing(args.mode)
     if args.mode is None:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(default_config_toml(), encoding="utf-8")
+        config_module.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        config_module.CONFIG_PATH.write_text(default_config_toml(), encoding="utf-8")
         _print_init_done()
         _print_legacy_next_steps()
         return 0
@@ -160,8 +159,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def _print_init_done() -> None:
-    print(f"initialized {CONFIG_DIR}")
-    print(f"config: {CONFIG_PATH}")
+    print(f"initialized {config_module.CONFIG_DIR}")
+    print(f"config: {config_module.CONFIG_PATH}")
 
 
 def _print_legacy_next_steps() -> None:
@@ -174,8 +173,8 @@ def _print_legacy_next_steps() -> None:
 
 
 def _init_mode_fresh(mode: str) -> int:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(default_config_toml() + _SETUP_MODE_BLOCK, encoding="utf-8")
+    config_module.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    config_module.CONFIG_PATH.write_text(default_config_toml() + _SETUP_MODE_BLOCK, encoding="utf-8")
     _print_init_done()
     print(f"mode: {mode}")
     if mode == SETUP_REFINEMENT:
@@ -200,7 +199,7 @@ def _init_mode_on_existing(mode: str) -> int:
             print(hint)
         print("the setup changed nothing; fix the file and re-run")
         return 1
-    print(f"config: {CONFIG_PATH}")
+    print(f"config: {config_module.CONFIG_PATH}")
     print(f"current posture: {_posture(config)}")
     if mode == SETUP_REFINEMENT:
         print(f"note: {_REFINEMENT_STATUS}")
@@ -378,7 +377,7 @@ def _up_locked(args: argparse.Namespace, ready_callback: Any = None) -> int:
                 "dream work defers until the configured model is available"
             )
 
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    config_module.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     print(f"daemon on http://{host}:{port}")
     if ready_callback is not None and "ready_callback" in inspect.signature(run_server).parameters:
         return run_server(host, port, ready_callback=ready_callback)
@@ -1570,7 +1569,7 @@ def cmd_credential(args: argparse.Namespace) -> int:
     except (DaemonCredentialError, SecretsError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(f"daemon credential rotated: {credential_path(CONFIG_DIR)}")
+    print(f"daemon credential rotated: {credential_path(config_module.CONFIG_DIR)}")
     print("every client holding the previous credential is refused until it restarts")
     return 0
 
@@ -1650,11 +1649,11 @@ def _uninstall_keep_data(detected: tuple[str, ...]) -> int:
             print(f"  {uninstall_command(host)}")
     else:
         print("no host adapters detected")
-    if not CONFIG_DIR.exists():
+    if not config_module.CONFIG_DIR.exists():
         print("no mnemoseed-local data directory; nothing to uninstall")
         print(_PACKAGE_HANDOFF)
         return 0
-    print(f"data dir: {CONFIG_DIR}")
+    print(f"data dir: {config_module.CONFIG_DIR}")
     print("run `mnemoseed-local uninstall --purge` to also delete the data files")
     print(_PACKAGE_HANDOFF)
     return 0
@@ -1664,7 +1663,7 @@ def _uninstall_purge(args: argparse.Namespace, detected: tuple[str, ...]) -> int
     """Confirmed removal of the detected host adapters, then the data home.
     The path is validated to live exactly under the config home before
     anything is removed."""
-    resolved = _purge_target(CONFIG_DIR)
+    resolved = _purge_target(config_module.CONFIG_DIR)
     removable, deferred = _adapters_serving_this_install(detected)
     if not removable and not deferred and not resolved.exists():
         print("no mnemoseed-local data directory; nothing to uninstall")
@@ -1695,7 +1694,7 @@ def _adapters_serving_this_install(
     other data home (an isolated or MNEMOSEED_LOCAL_HOME override) gets the
     exact removal commands printed instead of a rewrite of wiring that may
     belong to a different install."""
-    if CONFIG_DIR == Path.home() / ".mnemoseed-local":
+    if config_module.CONFIG_DIR == Path.home() / ".mnemoseed-local":
         return detected, ()
     return (), detected
 
@@ -1736,7 +1735,7 @@ def _remove_host_adapters(hosts: tuple[str, ...]) -> list[tuple[str, str]]:
 
 def _purge_target(target: Path) -> Path:
     resolved = target.resolve()
-    if not str(resolved).startswith(str(CONFIG_DIR.resolve())):
+    if not str(resolved).startswith(str(config_module.CONFIG_DIR.resolve())):
         print(f"error: refusing to delete {resolved} (outside the config home)", file=sys.stderr)
         sys.exit(1)
     return resolved
@@ -1811,7 +1810,7 @@ def cmd_repair_dream_route(args: argparse.Namespace) -> int:
     from mnemoseed_local.storage.factory import build_stores
     from mnemoseed_local.storage.ports import StorageError
 
-    real_path = CONFIG_PATH
+    real_path = config_module.CONFIG_PATH
     try:
         text = real_path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -2029,7 +2028,7 @@ def _project_bind(args: argparse.Namespace) -> int:
             DEFAULT_PROFILE
         }
         result = pb.bind(
-            CONFIG_DIR,
+            config_module.CONFIG_DIR,
             Path(args.root),
             args.profile,
             replace=args.replace,
@@ -2085,7 +2084,7 @@ def _project_run(args: argparse.Namespace) -> int:
         return 2
     try:
         canonical = pb.canonical_root(args.root)
-        bindings = pb.load_bindings(pb.bindings_path(CONFIG_DIR))
+        bindings = pb.load_bindings(pb.bindings_path(config_module.CONFIG_DIR))
         profile = pb.resolve_profile(canonical, bindings)
         if profile is None:
             raise pb.BindingError(

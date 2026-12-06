@@ -50,7 +50,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
-from mnemoseed_local.config import CONFIG_DIR
+import mnemoseed_local.config as config_module
 from mnemoseed_local.dream.delta import DeltaPacker, DeltaReport, DeltaRequest
 from mnemoseed_local.dream.ledger import TokenLedger
 from mnemoseed_local.dream.prompts import (
@@ -535,7 +535,9 @@ class ReflectOrchestrator:
         # the RESOLVED instance's model, so the caller can record
         # dream_runs.model for the run. Never a raise into the pipeline.
         self._on_run_started = on_run_started
-        self._directory = directory if directory is not None else CONFIG_DIR / "dreams"
+        # Resolved here, not at import: the config home is process state a caller
+        # may pin (tests, an isolated runtime) after this module was imported.
+        self._directory = directory if directory is not None else config_module.CONFIG_DIR / "dreams"
         self._on_done = on_done
         self._on_unavailable = on_unavailable
         self._sleep = sleep

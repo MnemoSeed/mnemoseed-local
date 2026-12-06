@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from mnemoseed_local.config import load_config
 from mnemoseed_local.eval.rescue_harness import (
     RescueRig,
     RigRootNotFresh,
@@ -182,6 +183,30 @@ def test_rig_refuses_a_dirty_root(rig_root: Path) -> None:
 
     with pytest.raises(RigRootNotFresh):
         RescueRig(rig_root, rescue_floor=0.25, rescue_cue_min=0.30)
+
+
+def test_rig_config_disables_the_decay_sweep(rig_root: Path) -> None:
+    """The rig measures the weights it seeds, so no sweep may run under it."""
+    RescueRig(rig_root, rescue_floor=0.25, rescue_cue_min=0.30)
+
+    assert load_config(rig_root / "config.toml").decay.enabled is False
+
+
+def test_a_sweep_under_the_rig_leaves_the_seeded_weights_untouched(
+    rig_root: Path, no_similarity_floor: None
+) -> None:
+    """The boot tick is on-demand here: the same pass cannot decay the band."""
+    material = next(m for m in rescue_materials() if m.cue_class == "full" and m.pin_decay >= 0.3)
+
+    with RescueRig(rig_root, rescue_floor=0.25, rescue_cue_min=0.30) as rig:
+        rig.seed_material(material)
+        before = rig.chunk_weights()
+        stats = rig.client.app.state.decay.run_once()
+        after = rig.chunk_weights()
+
+    assert stats == [], "a rig that measures seeded weights must sweep nothing"
+    assert after == before, "the pinned band was decayed between seeding and recall"
+    assert before[material.pin_id] >= 0.25, "the seeded pin left the band it is measured in"
 
 
 def test_calibration_point_end_to_end(rig_root: Path, no_similarity_floor: None) -> None:

@@ -395,8 +395,6 @@ def test_launch_env_conflict_is_a_documented_error() -> None:
 def cli_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".mnemoseed-local"
     home.mkdir()
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", home)
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", home / "config.toml")
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
     return home

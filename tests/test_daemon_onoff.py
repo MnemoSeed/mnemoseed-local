@@ -32,10 +32,8 @@ from mnemoseed_local.rest_client import DaemonClient, DaemonRestError, DaemonUna
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Hermetic home: the cli and config module namespaces both point at
-    tmp_path; the marker helpers read config.CONFIG_DIR at call time."""
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", tmp_path)
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", tmp_path / "config.toml")
+    """Hermetic home: the CLI and the marker helpers both read
+    config.CONFIG_DIR at call time."""
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.delenv("STORAGE_MODE", raising=False)

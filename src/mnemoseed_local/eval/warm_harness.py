@@ -92,6 +92,8 @@ def _config_toml(root: Path, base_url: str) -> str:
         "[dream.llm.dream]\n"
         'driver = "stub"\n'
         'model = "stub"\n'
+        # The rig measures the weights it seeds, so a sweep would decay them mid-run.
+        "[decay]\nenabled = false\n"
     )
 
 

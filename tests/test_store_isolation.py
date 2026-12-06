@@ -1,4 +1,5 @@
-"""No test may build its stores outside the test's own temp home.
+"""No module may bind the config home at import, and no test may build its
+stores outside the test's own temp home.
 
 The factory resolves a layer's storage from the config: a ``uri`` when the layer
 has one, and the config home when it does not. A test config written without a
@@ -7,8 +8,8 @@ whatever home the process resolved — which, in a suite that never pins it, is 
 installed runtime. Pinning that home only works if the resolution happens when a
 store is built, never when a module is imported, so both are pinned here: once by
 building every defaulting driver under a pinned home, and once statically, over
-the driver sources, because a module-level ``CONFIG_DIR`` binding is exactly the
-import-time copy that no pin can reach.
+every module of the package, because a module-level ``CONFIG_DIR`` binding is
+exactly the import-time copy that no pin can reach.
 """
 
 from __future__ import annotations
@@ -29,7 +30,11 @@ from mnemoseed_local.storage.factory import score_db_path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _TESTS = _REPO_ROOT / "tests"
-_DRIVERS = _REPO_ROOT / "src" / "mnemoseed_local" / "storage" / "drivers"
+_PACKAGE = _REPO_ROOT / "src" / "mnemoseed_local"
+
+#: The one module that owns the home: it defines the bindings every other
+#: module must read live.
+_HOME_DEFINER = _PACKAGE / "config.py"
 
 #: Paths of the resolved config home. A module-level binding of either freezes
 #: the home at import, so a home pinned later never reaches the driver.
@@ -98,24 +103,27 @@ def _module_level_home_names(tree: ast.Module) -> list[tuple[int, str]]:
     return found
 
 
-def test_no_driver_binds_the_config_home_at_import() -> None:
+def test_no_module_binds_the_config_home_at_import() -> None:
     """The mechanism: a module-level home copy cannot follow a pinned home.
 
     The behavioural pin above only covers drivers a test constructs; this one
-    covers every driver source, so a new driver that copies the home at import
-    fails here even if nothing in the suite builds it.
+    covers every module of the package, so a module that copies the home at
+    import fails here even if nothing in the suite exercises it. Only
+    module-body statements are read: a call-time import inside a function is the
+    fix, not the defect.
     """
     offenders: list[str] = []
-    sources = sorted(_DRIVERS.glob("*.py"))
-    assert sources, "the driver package must be where this guard looks"
+    sources = sorted(path for path in _PACKAGE.rglob("*.py") if path != _HOME_DEFINER)
+    assert sources, "the package sources must be where this guard looks"
     for path in sources:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         offenders.extend(
-            f"{path.name}:{lineno} binds {name}" for lineno, name in _module_level_home_names(tree)
+            f"{path.relative_to(_REPO_ROOT)}:{lineno} binds {name}"
+            for lineno, name in _module_level_home_names(tree)
         )
 
     assert offenders == [], (
-        "these driver modules copy the config home at import, so a pinned home never reaches "
+        "these modules copy the config home at import, so a pinned home never reaches "
         "them: " + ", ".join(offenders)
     )
 

@@ -74,9 +74,12 @@ listing captured earlier in the session.
 - Never commit secrets; `opencode.json` lives outside this repo (global user
   config) and must not leak into git.
 - **Test/live isolation (user directive 2026-08-31)**: tests, evals, sweeps,
-  debug runs and console/Playwright checks must use a spare port (never 7788)
-  and an isolated data dir (temp `MNEMOSEED_LOCAL_HOME` / profile). The installed
-  runtime at `~/.mnemoseed-local` is never touched by development or testing.
+  debug runs and console/Playwright checks must use a spare port (never 7788).
+  For pytest the session removes `MNEMOSEED_LOCAL_HOME` before collection and
+  every test pins its own temp home, so setting it for a suite run is neither
+  required nor effective; the variable remains the isolation mechanism for
+  product, daemon and eval runs (temp home / profile). The installed runtime at
+  `~/.mnemoseed-local` is never written by development or testing.
 
 ## Work queue & capture discipline
 

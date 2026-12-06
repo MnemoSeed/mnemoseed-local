@@ -120,8 +120,6 @@ def test_token_usage_and_duration_recorded(rig: EvalRig) -> None:
 def test_zero_write_outside_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     forbidden = tmp_path / "forbidden-config-home"
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", forbidden)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", forbidden)
-    monkeypatch.setattr("mnemoseed_local.dream.reflect.CONFIG_DIR", forbidden)
     rig = EvalRig(RigPaths(root=tmp_path / "rig"), _stub_cell())
     try:
         rig.run_canary(canary_session(26, facts=4, noise=2))

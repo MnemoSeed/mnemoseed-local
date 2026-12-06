@@ -134,7 +134,6 @@ def _bootable_home(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
-    monkeypatch.setattr("mnemoseed_local.dream.snapshot.CONFIG_DIR", home)
 
 
 def _feedback(client: TestClient, *, kind: str = "not_useful", observed_at: str = OBSERVED_AT) -> Any:

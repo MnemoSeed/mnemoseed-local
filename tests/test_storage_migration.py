@@ -1059,8 +1059,6 @@ def _cli_home(work: Path, monkeypatch: pytest.MonkeyPatch, *, service_on: bool =
     )
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", work)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", cfg)
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_DIR", work)
-    monkeypatch.setattr("mnemoseed_local.cli.CONFIG_PATH", cfg)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     if service_on:
         from mnemoseed_local.daemon_state import set_enabled

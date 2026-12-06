@@ -54,6 +54,8 @@ def _config_toml(root: Path, rescue_floor: float, rescue_cue_min: float) -> str:
         "[dream.llm.dream]\n"
         'driver = "stub"\n'
         'model = "stub"\n'
+        # The rig measures the weights it seeds, so a sweep would decay them mid-run.
+        "[decay]\nenabled = false\n"
         "[recall]\n"
         f"rescue_floor = {rescue_floor}\n"
         f"rescue_cue_min = {rescue_cue_min}\n"
