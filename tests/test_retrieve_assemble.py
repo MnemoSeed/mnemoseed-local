@@ -13,10 +13,11 @@ Determinism is contractual: identical inputs produce identical packages.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import pytest
 from score_support import seed_score
+from track_support import TrackRetrievers
 
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.dream.delta import estimate_tokens
@@ -33,7 +34,6 @@ from mnemoseed_local.retrieve.hybrid import (
     Candidate,
     HybridConfig,
     HybridRecall,
-    HybridRetriever,
     ScoreBreakdown,
 )
 from mnemoseed_local.schema.graph import Edge, GraphNode, NodeType, RelType
@@ -57,6 +57,7 @@ class _Stack:
     meta: SqliteMetaDriver
     embed: SyntheticEmbedder
     scores: ScoreStore
+    retrievers: TrackRetrievers = field(default_factory=TrackRetrievers)
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +83,12 @@ def stack(tmp_path):
         embed=SyntheticEmbedder(dimension=_DIM),
         scores=scores,
     )
+    db.retrievers.bind_stores(db.graph, db.scores)
     yield db
+    # The tracks go before the stores: a track thread still holding a handle
+    # would meet a teardown that closes it from outside, and close_all proves
+    # none survived the retrievers it just closed.
+    db.retrievers.close_all()
     scores.close()
     asyncio.run(db.vector.close())
     asyncio.run(db.graph.close())
@@ -200,7 +206,7 @@ def _recall(
     config: HybridConfig | None = None,
 ) -> HybridRecall:
     effective = replace(config if config is not None else HybridConfig(), min_similarity=-1e9)
-    return HybridRetriever(effective).recall(
+    return stack.retrievers.build(effective).recall(
         text,
         cues,
         profile_id=_PROFILE,

@@ -855,6 +855,21 @@ def test_settle_and_flush_drain_on_dedicated_daemon_thread(config_path: Path) ->
         )
 
 
+def test_the_teardown_writers_are_wired_to_the_claim(config_path: Path) -> None:
+    """The daemon's own drain and dream workers claim the handles they use.
+
+    Both write through the shared stack from their own threads and are only
+    waited for with a bound at teardown, so the production wiring is what keeps
+    a close from landing inside their writes. A lane built by a test can claim
+    without the daemon doing it, which is what this pins.
+    """
+    with _boot(config_path) as client:
+        app = client.app
+        stores = app.state.stores
+        assert app.state.drain_lane._executor._scope == stores.claim_private
+        assert app.state.dream_worker._executor._scope == stores.claim_private
+
+
 def test_drain_exception_propagates_to_the_ack(config_path: Path) -> None:
     """B6 (W-C): the ack is the drain's completion — a failing drain surfaces
     its exception into the response path exactly like the pre-fix synchronous

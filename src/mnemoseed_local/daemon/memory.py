@@ -49,6 +49,7 @@ import logging
 import os
 import queue
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -99,7 +100,7 @@ from mnemoseed_local.schema.stamp import (
 )
 from mnemoseed_local.schema.turn import ProfileRef
 from mnemoseed_local.storage.drivers._time import iso8601_utc
-from mnemoseed_local.storage.factory import Stores
+from mnemoseed_local.storage.factory import Stores, WriterHandles
 from mnemoseed_local.storage.ports import (
     AuditEntry,
     AuditFilter,
@@ -722,7 +723,9 @@ class MemoryService:
             HybridConfig(
                 rescue_min_decay=config.recall.rescue_floor,
                 rescue_cue_min=config.recall.rescue_cue_min,
-            )
+            ),
+            # The tracks read through handles their own threads claimed.
+            scope=stores.claim_private,
         )
         self._assembler = Assembler()
         # prd-448: the recall path reads the vector store through the
@@ -813,26 +816,72 @@ class MemoryService:
     def retriever(self) -> HybridRetriever:
         return self._retriever
 
-    def close(self) -> None:
+    def close(self, *, flush_timeout: float = 15.0, join_timeout: float = 10.0) -> None:
         """Release the retrieval engine (T4 lifecycle fix): the daemon owns the
         HybridRetriever and shuts its track executor down on teardown so worker
         threads never outlive the process. Flushes the reinforcement queue
-        first so pending usage writes land while the stores are still open."""
+        first so pending usage writes land while the stores are still open.
+
+        Both waits are bounded: a writer still inside a store call at the
+        deadline is abandoned, never joined. It keeps the handles it claimed
+        until it lets go of them itself, and its next store call is refused —
+        no new operation starts on a torn-down pool.
+
+        The sentinel goes through the same bounded queue as the hits, so the
+        close makes room for it by dropping what is queued (counted as dropped)
+        instead of waiting for the worker to consume one: a blocked put here
+        would never return while that worker is parked mid-write.
+        """
         self._reinforce_closing = True
-        self._flush_reinforcement()
-        self._reinforce_queue.put(None)
-        self._reinforce_thread.join(timeout=10.0)
-        # Drain whatever raced past the closing check (or outlived the join):
-        # count real items as dropped, swallow the sentinels.
+        self._flush_reinforcement(timeout=flush_timeout)
+        self._retire_reinforcement_worker()
+        self._reinforce_thread.join(timeout=join_timeout)
+        # Whatever raced the closing check (or outlived the join) is dropped and
+        # counted, never waited for — and the sentinel is put back, so a worker
+        # that unwedges later still has a way out and releases its own handles.
+        self._drop_queued_reinforcements(keep_sentinel=True)
+        self._retriever.close()
+
+    def _retire_reinforcement_worker(self) -> None:
+        """Put the worker's sentinel in without ever blocking on a full queue."""
+        for _ in range(3):
+            self._drop_queued_reinforcements()
+            if self._queue_sentinel():
+                return
+        logger.warning("reinforcement worker never received its sentinel; abandoned")
+
+    def _queue_sentinel(self) -> bool:
+        """Put one sentinel in the queue if there is room; False when full."""
+        try:
+            self._reinforce_queue.put_nowait(None)
+        except queue.Full:  # pragma: no cover - a racing enqueue refilled it
+            return False
+        return True
+
+    def _drop_queued_reinforcements(self, *, keep_sentinel: bool = False) -> int:
+        """Drop every queued hit, counting them; returns the count.
+
+        ``keep_sentinel`` restores the worker's sentinel after the drain: a
+        worker parked at the close takes it later and exits, which is what
+        releases the handles it claimed.
+        """
+        dropped = 0
+        sentinel = False
         while True:
             try:
                 leftover = self._reinforce_queue.get_nowait()
             except queue.Empty:
                 break
-            if leftover is not None:
-                with self._reinforce_state_lock:
-                    self._reinforce_dropped += 1
-        self._retriever.close()
+            if leftover is None:
+                sentinel = True
+            else:
+                dropped += 1
+        if dropped:
+            with self._reinforce_state_lock:
+                self._reinforce_dropped += dropped
+        if sentinel and keep_sentinel and not self._queue_sentinel():
+            logger.warning("reinforcement sentinel could not be restored; the worker stays abandoned")
+        return dropped
 
     # ------------------------------------------------------------ recall
 
@@ -992,29 +1041,49 @@ class MemoryService:
             logger.warning("reinforcement queue overflow; dropping oldest hits (best-effort)")
 
     def _reinforce_loop(self) -> None:
-        while True:
-            item = self._reinforce_queue.get()
-            if item is None:
-                self._reinforce_queue.task_done()
-                return
-            with self._reinforce_state_lock:
-                self._reinforce_inflight += 1
-            self._reinforce_idle.clear()
-            try:
-                self._reinforcer.record_hits(
-                    item["chunk_ids"],
-                    item["node_ids"],
-                    rescued_chunk_ids=item["rescued"],
-                    stamps=item.get("stamps"),
-                )
-            except Exception:  # pragma: no cover - usage accounting must not fail recall
-                logger.warning("reinforcement write failed; dropped", exc_info=True)
-            finally:
+        """Consume queued hits on handles this thread claimed for its own life.
+
+        The claim is taken before the first write and released in ``finally``:
+        a teardown thread can never close a handle this worker is writing on,
+        and a write it is refused after that close releases the handle instead
+        of landing in a torn-down pool.
+        """
+        handles = self._claim_writer_handles()
+        try:
+            while True:
+                item = self._reinforce_queue.get()
+                if item is None:
+                    self._reinforce_queue.task_done()
+                    return
                 with self._reinforce_state_lock:
-                    self._reinforce_inflight -= 1
-                    if self._reinforce_inflight == 0:
-                        self._reinforce_idle.set()
-                self._reinforce_queue.task_done()
+                    self._reinforce_inflight += 1
+                self._reinforce_idle.clear()
+                try:
+                    self._reinforcer.record_hits(
+                        item["chunk_ids"],
+                        item["node_ids"],
+                        rescued_chunk_ids=item["rescued"],
+                        stamps=item.get("stamps"),
+                    )
+                except Exception:  # pragma: no cover - usage accounting must not fail recall
+                    logger.warning("reinforcement write failed; dropped", exc_info=True)
+                finally:
+                    with self._reinforce_state_lock:
+                        self._reinforce_inflight -= 1
+                        if self._reinforce_inflight == 0:
+                            self._reinforce_idle.set()
+                    self._reinforce_queue.task_done()
+        finally:
+            if handles is not None:
+                handles.release()
+
+    def _claim_writer_handles(self) -> WriterHandles | None:
+        """Claim this worker's handles; ``None`` when the stores are already closed."""
+        try:
+            return self._stores.claim_private()
+        except sqlite3.ProgrammingError:
+            logger.warning("reinforcement worker stopped: the stores are closed")
+            return None
 
     def _flush_reinforcement(self, timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout

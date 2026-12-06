@@ -44,8 +44,10 @@ cues never exclude a chunk from the vector pool.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from typing import Any
 
 from mnemoseed_local.config import DEFAULT_RECALL_RESCUE_CUE_MIN, DEFAULT_RECALL_RESCUE_FLOOR
 from mnemoseed_local.retrieve.activation import ActivationSnapshot
@@ -163,13 +165,16 @@ class HybridRetriever:
         config: HybridConfig | None = None,
         *,
         close_timeout: float = RETRIEVER_CLOSE_TIMEOUT_S,
+        scope: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self._config = config if config is not None else HybridConfig()
         self._close_timeout = close_timeout
         # Cached two-worker executor: threads spawn lazily on the first recall
         # and stay for the retriever's lifetime (bounded sqlite handles) as
         # daemon threads — never registered with the interpreter's exit join.
-        self._executor = DaemonExecutor(max_workers=2, thread_name_prefix="mnemoseed-track")
+        # The scope lets a track thread claim its own store handles, so a
+        # teardown thread can never close one a track is reading through.
+        self._executor = DaemonExecutor(max_workers=2, thread_name_prefix="mnemoseed-track", scope=scope)
 
     @property
     def config(self) -> HybridConfig:

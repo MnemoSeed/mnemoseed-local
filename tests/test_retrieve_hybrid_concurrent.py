@@ -13,14 +13,16 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from score_support import seed_score
+from track_support import BARRIER_TIMEOUT_S, HeldHandlePort, TrackRetrievers, track_threads
 
 from mnemoseed_local.retrieve.cues import ExtractedCues, Intent
-from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRecall, HybridRetriever
+from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRecall
 from mnemoseed_local.schema.graph import Edge, GraphNode, NodeType, RelType
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
@@ -43,6 +45,7 @@ class _Stack:
     graph: SqliteGraphDriver
     embed: SyntheticEmbedder
     scores: ScoreStore
+    retrievers: TrackRetrievers = field(default_factory=TrackRetrievers)
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +68,12 @@ def stack(tmp_path):
         embed=SyntheticEmbedder(dimension=_DIM),
         scores=scores,
     )
+    db.retrievers.bind_stores(db.graph, db.scores)
     yield db
+    # The tracks go before the stores: a track thread still holding a handle
+    # would meet a teardown that closes it from outside, and close_all proves
+    # none survived the retrievers it just closed.
+    db.retrievers.close_all()
     scores.close()
     asyncio.run(db.vector.close())
     asyncio.run(db.graph.close())
@@ -182,7 +190,7 @@ def _canonical(result: HybridRecall) -> bytes:
 
 
 def _recall(stack: _Stack, text: str, cues: ExtractedCues) -> HybridRecall:
-    return HybridRetriever(_NO_FLOOR_CONFIG).recall(
+    return stack.retrievers.build(_NO_FLOOR_CONFIG).recall(
         text,
         cues,
         profile_id=_PROFILE,
@@ -206,7 +214,7 @@ def test_concurrent_recall_byte_identical_to_sequential_reference(stack) -> None
     _seed(stack)
     text = "lancedb loader"
     cues = _query_cues(("LanceDb",), host="cursor")
-    retriever = HybridRetriever(_NO_FLOOR_CONFIG)
+    retriever = stack.retrievers.build(_NO_FLOOR_CONFIG)
     concurrent = retriever.recall(
         text,
         cues,
@@ -234,7 +242,7 @@ def test_floor_accounting_byte_identical_on_concurrent_and_sequential_paths(stac
         _write(stack, _chunk(f"noise-{i}", f"unrelated topic number {i}", entities=("LanceDb",)))
     text = "lancedb loader"
     cues = _query_cues(("LanceDb",))
-    retriever = HybridRetriever(HybridConfig())
+    retriever = stack.retrievers.build(HybridConfig())
     concurrent = retriever.recall(
         text,
         cues,
@@ -275,7 +283,7 @@ def test_expired_window_flag_identical_on_concurrent_and_sequential_paths(stack)
     now = datetime(2026, 10, 31, tzinfo=UTC).timestamp()
     text = "lancedb loader"
     cues = _query_cues(("LanceDb",), host="cursor")
-    retriever = HybridRetriever(_NO_FLOOR_CONFIG)
+    retriever = stack.retrievers.build(_NO_FLOOR_CONFIG)
     concurrent = retriever.recall(
         text,
         cues,
@@ -371,7 +379,7 @@ def test_concurrent_tracks_overlap_in_wall_time(stack) -> None:
     vector_probe = _TrackProbe(stack.vector, "vector", barrier, events, lock)
     graph_probe = _TrackProbe(stack.graph, "graph", barrier, events, lock)
 
-    HybridRetriever(_NO_FLOOR_CONFIG).recall(
+    stack.retrievers.build(_NO_FLOOR_CONFIG).recall(
         "lancedb loader",
         _query_cues(("LanceDb",)),
         profile_id=_PROFILE,
@@ -430,7 +438,7 @@ def test_retriever_close_bounded_when_track_wedged(stack) -> None:
     _seed(stack)
     block = threading.Event()
     blocking = _BlockingSearchStore(stack.vector, block)
-    retriever = HybridRetriever(_NO_FLOOR_CONFIG, close_timeout=0.2)
+    retriever = stack.retrievers.build(_NO_FLOOR_CONFIG, close_timeout=0.2)
     recall_thread = threading.Thread(
         target=retriever.recall,
         kwargs={
@@ -455,6 +463,9 @@ def test_retriever_close_bounded_when_track_wedged(stack) -> None:
     # the wedged worker is abandoned, never joined: the recall thread stays
     # blocked on its result and the worker thread remains alive
     assert recall_thread.is_alive(), "the wedged track was joined, not abandoned"
+    # release the wedge so the abandoned track leaves instead of outliving the run
+    block.set()
+    recall_thread.join(BARRIER_TIMEOUT_S)
 
 
 def test_recall_after_close_raises_runtime_error(stack) -> None:
@@ -462,7 +473,7 @@ def test_recall_after_close_raises_runtime_error(stack) -> None:
     raises the executor's RuntimeError instead of deadlocking — the retriever
     never serves after teardown."""
     _seed(stack)
-    retriever = HybridRetriever(_NO_FLOOR_CONFIG)
+    retriever = stack.retrievers.build(_NO_FLOOR_CONFIG)
     retriever.close()
     with pytest.raises(RuntimeError):
         retriever.recall(
@@ -479,7 +490,7 @@ def test_recalls_from_eight_threads_do_not_corrupt_state(stack) -> None:
     _seed(stack)
     text = "lancedb loader"
     cues = _query_cues(("LanceDb",), host="cursor")
-    retriever = HybridRetriever(_NO_FLOOR_CONFIG)
+    retriever = stack.retrievers.build(_NO_FLOOR_CONFIG)
     baseline = _canonical(_recall(stack, text, cues))
 
     barrier = threading.Barrier(_WORKER_COUNT)
@@ -520,3 +531,60 @@ def test_recalls_from_eight_threads_do_not_corrupt_state(stack) -> None:
     assert _canonical(_recall(stack, text, cues)) == baseline
     assert stack.graph.list_nodes(NodeFilter(profile_id=_PROFILE), Page(0, 1_000)).total == 14
     assert stack.vector.list_chunks(ChunkFilter(profile_id=_PROFILE), Page(0, 1_000)).total == 10
+
+
+# ------------------------------------------------- teardown race on this rig
+
+
+def test_the_fixture_teardown_never_lands_in_a_track_read(stack) -> None:
+    """The shared rig's own configuration: a parked track read survives a close.
+
+    This is the shape that aborted a full-suite run — a recall parked inside its
+    graph read while the retriever and then the graph store are closed. On its
+    own claimed handle the read still returns; on a pooled one the close lands
+    inside it, and an abandoned track can outlive the fixture.
+    """
+    _write(stack, _chunk("c1", "the parked track probe", entities=("probe",)))
+    stack.graph.upsert_node(_node("n1", ("probe",)))
+    before = track_threads()
+    entered = threading.Event()
+    gate = threading.Event()
+    stack.graph._pool = HeldHandlePort(
+        stack.graph._pool,
+        entered=entered,
+        gate=gate,
+        # the seed page, the two-hop traversal, then the one-hop centrality read
+        pass_through_gets=5,
+    )
+    retriever = stack.retrievers.build(_NO_FLOOR_CONFIG, close_timeout=0.2)
+    outcome: dict[str, Any] = {}
+
+    def recall() -> None:
+        try:
+            outcome["result"] = retriever.recall(
+                "the parked track probe",
+                _query_cues(("probe",)),
+                profile_id=_PROFILE,
+                vector_store=stack.vector,
+                graph_store=stack.graph,
+                embedder=stack.embed,
+            )
+        except Exception as exc:  # pragma: no cover - the crash class under test
+            outcome["error"] = exc
+
+    caller = threading.Thread(target=recall, name="track-caller", daemon=True)
+    caller.start()
+    assert entered.wait(BARRIER_TIMEOUT_S), "the track never reached the parked read"
+    during = track_threads() - before
+    assert during, "no track worker thread was running"
+
+    retriever.close()
+    asyncio.run(stack.graph.close())
+    gate.set()
+    caller.join(BARRIER_TIMEOUT_S)
+    for thread in during:
+        thread.join(BARRIER_TIMEOUT_S)
+
+    assert "error" not in outcome, f"the parked read crashed: {outcome.get('error')!r}"
+    assert outcome["result"].graph_hits >= 1, "the parked read did not return its rows"
+    assert not [thread for thread in during if thread.is_alive()], "a track outlived the close"

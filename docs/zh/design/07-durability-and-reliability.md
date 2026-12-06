@@ -178,6 +178,26 @@ flowchart TD
 - **哨兵文件非 config**：`config get` 不可见、无版本化、无 DB 镜像——设计使然（必须在 daemon 缺席时存活）。
 - **不开关即"遗忘"/"显著性"的禁令**：off/on 是工程控制面，绝不入记忆衰退 / 注意力旋钮语义（见 2.3 理论锚）。
 
+### 4.1 有界放弃写者的句柄所有权（残余）
+
+有界等待意味着被放弃的线程可能仍停在 store 写内部，而收尾会从**另一个线程**关闭它正在用的句柄——症状是原生访问冲突（`0xC0000005`），不是可捕获异常。结构上的修法是：每个长寿命写者线程为它读写的每个 sqlite 池**声明属主**（`ThreadLocalConnections.claim_thread`），句柄在该线程首次读写时打开、不再进池的登记表、随线程存续，由线程自己在 `finally` 中释放；`close_all()` 因此按构造只关闭非属主句柄。池关闭后，属主线程的下一次 store 调用被拒：先在**调用线程内**清空 pin、再关闭自己的句柄，然后抛 `sqlite3.ProgrammingError`，所以被拒的写者不会把 Windows 文件锁拖过 teardown。禁止把「放弃」改成无界等待、禁止为通过测试抬高任何 close 宿限。
+
+> `close()` 保证 `close()` 返回后不再**开始**任何 store 操作，但不保证没有操作**完成**：已经在写者属主私有句柄上在途的那一次写入可能随后落地，要么整体提交、要么不提交（WAL）。逐写者的影响有界且已记录——sweep：单调衰减在下一轮重算；drain：评分播种退化为读侧默认值；dream：journaled snapshot 重启后重新恢复；reinforcement：丢失一次回弹步；track：被放弃的读在其线程退出前持有 Windows 锁。
+
+| 写者线程 | 声明面 | 释放 | 残余 |
+|---|---|---|---|
+| `mnemoseed-decay-*`（sweeper） | `DaemonExecutor(scope=stores.claim_private)` | 线程退出时 scope 退出 | 一批写可能在 close 后提交：单调衰减、下一轮重算；丢失的游标写使该 profile 下次启动重扫（幂等） |
+| `mnemoseed-drain-*`（capture drain） | 同上 | 同上 | 在途批次整体提交（WAL）；`seed_new_scores` 可能错过 → 该 chunk 在下次 sweep 前用读侧默认值；未 drain 的轮次由 B2.2 宿主侧重放吸收 |
+| `mnemoseed-dream-*`（dream chain） | 同上 | 同上 | journaled snapshot 重启后重新恢复；lancedb 的 `close()` 是 no-op，无需 sqlite 属主句柄 |
+| `reinforce-worker`（每次召回都写） | 线程入口 `stores.claim_private()` | 线程 `finally` | 丢失一次回弹 = 下一次 sweep 前权重偏低一步；`close` 丢弃的队列项计入 `_reinforce_dropped`，close 之后**被拒**的在途写只记日志、不计入该计数 |
+| `mnemoseed-track-*`（两条检索轨） | `DaemonExecutor(scope=stores.claim_private)` | 线程退出 | 被放弃的读在其线程退出前持有 Windows 锁；测试 fixture 必须先关 retriever 再关 graph/stores |
+
+`close` 自身的收尾也必须在有界之内：reinforcement 的哨兵走的是同一条**有界**队列，队列满而写者被停住时阻塞式 `put` 永不返回——已改为「先把排队项丢弃并计入 `_reinforce_dropped`，再用 `put_nowait` 放入哨兵」，因此 `close` 返回时间上界是 `flush_timeout + join_timeout`，再加 `retriever.close()` 自身的 `RETRIEVER_CLOSE_TIMEOUT_S = 2.0`；被放弃的写者稍后解冻会取走哨兵退出并释放自己的句柄。
+
+**未纳入属主集合的长寿命线程（残余，如实记录）**：`daemon/ingest.py` 的 `scan_executor`（`mnemoseed-scan-*`，`DaemonExecutor(max_workers=2)`）是模块级单例，随进程亡、从 `up` 到进程结束都**不关闭**，也不带 scope——它在模块导入时创建，早于任何 store 栈，无法取得 per-thread 属主。它执行 `MemoryService.note_user_prompt` 的只读 store I/O（实测读向量与评分池，评分经 `ScoreReader` 覆盖层；图/元数据池 0 次调用），因此：`close_all()` 可能在这个只读语句在飞时等它（QA 实测约 20 s 的一次等待），或在放弃它之后仍被它短暂持有该池的 pooled 句柄。**写者集合不因本条而完整**：本条是已知残余，不是已覆盖。
+
+实现期核对（不得假设的部分）：`sqlite3.Connection.close()` 的重复关闭已由 `tests/test_threadlocal.py` 钉为 no-op，但拒绝路径不依赖它（先清 pin，再关一次）；lancedb 的 `close()` 是空实现（`lancedb_embedded.py` 的 `async def close` 只留 docstring，库侧无客户端句柄），并发提交下无可关闭对象；uvicorn 关停顺序（先关监听、等连接结束，再跑 lifespan teardown）来自库行为，本批未用测试证明「收尾时没有在途请求线程」——按上句残余处理，不作已证明；chunk 重放幂等性由既有 `test_crash_replay_of_host_history_is_absorbed_and_never_duplicated` 覆盖（近重复吸收，零新增行）。
+
 ## 5. 本篇引用
 
 本文锚定仓库实现与 PRD，不引入外部学术文献；唯一援引的"工程性事实"（OpenCode 宿主自身持久化完整会话史，`client.session.messages` 可读回）是本文所述的宿主行为，非文献条目，注明于下。
