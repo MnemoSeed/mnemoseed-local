@@ -192,9 +192,9 @@ flowchart TD
 | `reinforce-worker`（每次召回都写） | 线程入口 `stores.claim_private()` | 线程 `finally` | 丢失一次回弹 = 下一次 sweep 前权重偏低一步；`close` 丢弃的队列项计入 `_reinforce_dropped`，close 之后**被拒**的在途写只记日志、不计入该计数 |
 | `mnemoseed-track-*`（两条检索轨） | `DaemonExecutor(scope=stores.claim_private)` | 线程退出 | 被放弃的读在其线程退出前持有 Windows 锁；测试 fixture 必须先关 retriever 再关 graph/stores |
 
-`close` 自身的收尾也必须在有界之内：reinforcement 的哨兵走的是同一条**有界**队列，队列满而写者被停住时阻塞式 `put` 永不返回——已改为「先把排队项丢弃并计入 `_reinforce_dropped`，再用 `put_nowait` 放入哨兵」，因此 `close` 返回时间上界是 `flush_timeout + join_timeout`；被放弃的写者稍后解冻会取走哨兵退出并释放自己的句柄。
+`close` 自身的收尾也必须在有界之内：reinforcement 的哨兵走的是同一条**有界**队列，队列满而写者被停住时阻塞式 `put` 永不返回——已改为「先把排队项丢弃并计入 `_reinforce_dropped`，再用 `put_nowait` 放入哨兵」，因此 `close` 返回时间上界是 `flush_timeout + join_timeout`，再加 `retriever.close()` 自身的 `RETRIEVER_CLOSE_TIMEOUT_S = 2.0`；被放弃的写者稍后解冻会取走哨兵退出并释放自己的句柄。
 
-**未纳入属主集合的长寿命线程（残余，如实记录）**：`daemon/ingest.py` 的 `scan_executor`（`mnemoseed-scan-*`，`DaemonExecutor(max_workers=2)`）是模块级单例，随进程亡、从 `up` 到进程结束都**不关闭**，也不带 scope——它在模块导入时创建，早于任何 store 栈，无法取得 per-thread 属主。它执行 `MemoryService.note_user_prompt` 的只读 store I/O（读向量/图/评分），因此：`close_all()` 可能在这个只读语句在飞时等它（QA 实测约 20 s 的一次等待），或在放弃它之后仍被它短暂持有该池的 pooled 句柄。**写者集合不因本条而完整**：本条是已知残余，不是已覆盖。
+**未纳入属主集合的长寿命线程（残余，如实记录）**：`daemon/ingest.py` 的 `scan_executor`（`mnemoseed-scan-*`，`DaemonExecutor(max_workers=2)`）是模块级单例，随进程亡、从 `up` 到进程结束都**不关闭**，也不带 scope——它在模块导入时创建，早于任何 store 栈，无法取得 per-thread 属主。它执行 `MemoryService.note_user_prompt` 的只读 store I/O（实测读向量与评分池，评分经 `ScoreReader` 覆盖层；图/元数据池 0 次调用），因此：`close_all()` 可能在这个只读语句在飞时等它（QA 实测约 20 s 的一次等待），或在放弃它之后仍被它短暂持有该池的 pooled 句柄。**写者集合不因本条而完整**：本条是已知残余，不是已覆盖。
 
 实现期核对（不得假设的部分）：`sqlite3.Connection.close()` 的重复关闭已由 `tests/test_threadlocal.py` 钉为 no-op，但拒绝路径不依赖它（先清 pin，再关一次）；lancedb 的 `close()` 是空实现（`lancedb_embedded.py` 的 `async def close` 只留 docstring，库侧无客户端句柄），并发提交下无可关闭对象；uvicorn 关停顺序（先关监听、等连接结束，再跑 lifespan teardown）来自库行为，本批未用测试证明「收尾时没有在途请求线程」——按上句残余处理，不作已证明；chunk 重放幂等性由既有 `test_crash_replay_of_host_history_is_absorbed_and_never_duplicated` 覆盖（近重复吸收，零新增行）。
 
