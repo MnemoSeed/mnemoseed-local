@@ -1,4 +1,4 @@
-"""The documented isolation variable must never turn the suite red.
+"""The documented isolation variable must never turn the suite red or silent.
 
 ``MNEMOSEED_LOCAL_HOME`` is the documented way to point a run at a spare home.
 A suite whose own per-test redirect only fires while the home is still the
@@ -7,9 +7,10 @@ import, every test that then expects its own home sees the override instead,
 and an operator following the documentation gets failures about their change.
 
 The session therefore owns the variable: it is removed before collection, so
-every test starts from the default home the per-test pin expects, and it is
-handed back when the session ends. These two oracles pin that: the step
-itself, and a real child run under the variable that must stay green.
+every test starts from the default home the per-test pin expects, the run says
+which value it removed, and the variable is handed back when the session ends.
+These oracles pin that: the step itself, the one summary line it owes the
+caller, and a real child run under the variable that must stay green.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from _live_home import clear_live_home
+from _live_home import clear_live_home, summary_line
 
 import mnemoseed_local.config as config_module
 
@@ -50,6 +51,17 @@ def test_the_session_clears_the_live_home_and_the_config_module_follows(
     assert config_module.CONFIG_PATH == tmp_path / "user" / ".mnemoseed-local" / "config.toml"
 
 
+def test_the_summary_names_the_removed_value_and_nothing_else(tmp_path: Path) -> None:
+    """A caller who set a home is told it went; a caller who did not hears nothing."""
+    spare = tmp_path / "spare-home"
+
+    assert summary_line(str(spare)) == (
+        f"MNEMOSEED_LOCAL_HOME={spare} removed for this session; the per-test pins own the home"
+    )
+    assert summary_line(None) is None, "nothing was removed, so there is nothing to report"
+    assert summary_line("  ") is None, "a blank override never reached a home"
+
+
 def test_a_child_run_with_the_isolation_variable_set_stays_green(tmp_path: Path) -> None:
     """The documented habit, exercised for real: one node, variable set."""
     spare = tmp_path / "spare-home"
@@ -66,3 +78,4 @@ def test_a_child_run_with_the_isolation_variable_set_stays_green(tmp_path: Path)
     report = completed.stdout + completed.stderr
 
     assert completed.returncode == 0, report
+    assert summary_line(str(spare)) in report, report

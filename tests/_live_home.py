@@ -5,9 +5,8 @@ reads it once, when ``mnemoseed_local.config`` is imported. A session that
 inherited the variable therefore started on a home the per-test redirect
 deliberately leaves alone, so a test expecting its own home saw the caller's
 spare one instead and failed about a change it did not make. The session takes
-the variable out before collection and hands it back at the end, so the
-documented habit can never produce a false red and no development run can
-reach the installed home.
+the variable out before collection, reports the value it took, and hands it back
+at the end, so a caller's override cannot leak into a test's home.
 """
 
 from __future__ import annotations
@@ -39,3 +38,14 @@ def restore_live_home(value: str | None) -> None:
         os.environ.pop("MNEMOSEED_LOCAL_HOME", None)
     else:
         os.environ["MNEMOSEED_LOCAL_HOME"] = value
+
+
+def summary_line(taken: str | None) -> str | None:
+    """The one line a session owes a caller whose override it removed.
+
+    None when no override was taken or the taken value was blank: a blank
+    value never resolved a home, so there is nothing to report.
+    """
+    if taken is None or not taken.strip():
+        return None
+    return f"MNEMOSEED_LOCAL_HOME={taken} removed for this session; the per-test pins own the home"

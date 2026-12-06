@@ -7,9 +7,12 @@ session that inherited the variable therefore started on a home the per-test
 redirect below deliberately leaves alone, so every test that expects its own
 home instead saw the operator's spare one and failed about a change it did not
 make. The session now owns the variable: ``pytest_configure`` takes it out
-before collection (re-resolving the config module if it is already imported)
-and ``pytest_unconfigure`` hands it back, so the documented habit can never
-produce a false red and no development run can reach the installed home.
+before collection (re-resolving the config module if it is already imported),
+``pytest_unconfigure`` hands it back, and the terminal summary names the value
+it took. What that guarantees is narrow: an operator's override cannot leak
+into a test's home, and a test that pins nothing keeps the per-test temp home
+below. Keeping the installed runtime out of reach is the per-test pins' work,
+not this hook's.
 
 Nothing here intercepts a socket. The reserved ports are watched by a static
 scan of the test sources (``test_port_isolation``); the session precondition
@@ -33,7 +36,7 @@ from typing import Any
 import pytest
 import reload_guard
 import session_sweeper
-from _live_home import clear_live_home, restore_live_home
+from _live_home import clear_live_home, restore_live_home, summary_line
 from _ports import reserved_port_occupancy
 
 reload_guard.activate()
@@ -107,10 +110,13 @@ def reserved_port_report() -> Iterator[dict[int, bool]]:
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
-    """Print the precondition's report where the developer running the suite sees it."""
+    """Print the session's reports where the developer running the suite sees them."""
     for port in sorted(_OCCUPANCY_AT_SESSION_START):
         state = "occupied" if _OCCUPANCY_AT_SESSION_START[port] else "free"
         terminalreporter.write_line(f"reserved port {port}: {state}")
+    line = summary_line(_live_home_taken)
+    if line is not None:
+        terminalreporter.write_line(line)
 
 
 @pytest.fixture(autouse=True, scope="session")
