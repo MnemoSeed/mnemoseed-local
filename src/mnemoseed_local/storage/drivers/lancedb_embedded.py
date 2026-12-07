@@ -28,6 +28,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 import numpy
@@ -46,6 +47,16 @@ from mnemoseed_local.schema.stamp import (
     Provenance,
     ProvenanceEvent,
     is_explicit_pin,
+)
+from mnemoseed_local.storage.maintenance import (
+    MaintenanceMeasure,
+    MaintenanceResult,
+    MaintenanceState,
+    MaintenanceStatus,
+    blocked_reason,
+    maintenance_path,
+    read_maintenance_state,
+    write_maintenance_state,
 )
 from mnemoseed_local.storage.ports import (
     Capability,
@@ -121,6 +132,15 @@ _SCAN_PAGE = 50_000
 _FACE_RETRY_BASE_S = 1.0
 _FACE_RETRY_CAP_S = 60.0
 
+#: Where the engine keeps one manifest per retained version and one file per
+#: row deletion, both under the table's own directory.
+_VERSIONS_DIR = "_versions"
+_DELETIONS_DIR = "_deletions"
+
+#: A row address carries its fragment in the high half and its offset in the low
+#: half, so a live row id identifies the fragment that serves it.
+_ROWID_FRAGMENT_SHIFT = 32
+
 
 def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
     """The store-level fused similarity with the gated dense floor (prd-448
@@ -161,6 +181,53 @@ def _escape(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _engine_stats(table: LanceTable) -> dict[str, Any]:
+    """The engine's table statistics as the mapping this release returns.
+
+    The call is annotated as a dataclass and returns a plain dict at run time,
+    so every read of it goes through a mapping instead of an attribute that only
+    fails on the machine that took the other branch.
+    """
+    try:
+        stats: Any = table.stats()
+    except Exception:
+        logger.debug("the engine reported no table statistics", exc_info=True)
+        return {}
+    return stats if isinstance(stats, dict) else {}
+
+
+def _engine_count(stats: object, *path: str) -> int | None:
+    """One integer out of the engine's statistics; ``None`` when it is absent."""
+    value: Any = stats
+    for key in path:
+        value = value.get(key) if isinstance(value, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+#: The engine's own label for a rewrite another writer preempted: it is safe to
+#: retry against the version that won, and nothing else is.
+_COMMIT_CONFLICT = "Retryable commit conflict"
+
+
+def _is_commit_conflict(exc: BaseException) -> bool:
+    """True for a preempted commit the engine says can be retried."""
+    return isinstance(exc, RuntimeError) and _COMMIT_CONFLICT in str(exc)
+
+
+def dataset_uri(uri: str | os.PathLike[str] | None = None) -> str:
+    """The dataset directory an instance resolves to, without opening the store.
+
+    Building the store creates a table when none exists, so a surface that only
+    wants to know whether a dataset is there asks this instead. The default is
+    read here, not at import, for the same reason the store reads it that way.
+    """
+    if uri is None:
+        return str(config_module.CONFIG_DIR / "chunks.lance")
+    return str(os.path.expanduser(str(uri)))
+
+
 @register(VECTOR_DRIVERS)
 class LanceDbEmbeddedStore:
     """Vector store over a local LanceDB directory."""
@@ -191,8 +258,7 @@ class LanceDbEmbeddedStore:
         self.table_name = table_name
         # Resolved here, not at import: the config home is process state a caller
         # may pin (tests, an isolated runtime) after this module was imported.
-        default_uri = config_module.CONFIG_DIR / "chunks.lance"
-        self._uri = str(os.path.expanduser(str(uri))) if uri is not None else str(default_uri)
+        self._uri = dataset_uri(uri)
         self._db = connect(self._uri)
         # One store-level lock serializes every mutation. LanceDB serializes
         # writers internally but concurrent commits still collide on the
@@ -560,6 +626,254 @@ class LanceDbEmbeddedStore:
             with self._write_lock:
                 self._table.update(where=where, values_sql=updates_sql)
                 self._note_face_version()
+
+    # ---------------------------------------------------------- maintenance
+
+    def maintenance_state(self) -> MaintenanceState:
+        """The cached compaction snapshot; reading it never measures the dataset.
+
+        The measurement walks the dataset's metadata and costs hundreds of
+        milliseconds on a fragmented home, so no request path may compute it:
+        the maintenance call writes the snapshot and this serves it.
+        """
+        return read_maintenance_state(self._uri) or MaintenanceState()
+
+    def refresh_maintenance_state(self) -> MaintenanceState:
+        """Measure the dataset's shape now and cache it; nothing is rewritten.
+
+        It records no outcome: reading the dataset is not a maintenance attempt,
+        so the reason the last one left behind stays as it was.
+        """
+        return self._record_maintenance(measure=self._measure())
+
+    def maintain(self, *, lock_timeout_s: float | None = None) -> MaintenanceResult:
+        """Compact the dataset in place, keeping every version it holds.
+
+        Non-destructive by construction: the engine rewrites small fragments
+        into fewer and its default retention removes no version, so a reader
+        pinned to an older one still opens it. The whole call runs under the
+        write lock and adopts its own commit before releasing it — otherwise the
+        next read finds a version the face was not built from and rebuilds the
+        face the compaction just preserved.
+
+        ``lock_timeout_s`` is ``None`` for a blocking acquire (the attended
+        path, which owns the store while it runs) and a bound for a caller that
+        must never wait on a busy store. ``None`` means no bound at all: a
+        caller that runs on a serving process has to pass ``0``, because waiting
+        on the write lock there stalls the writer it is waiting for.
+        """
+        started = time.perf_counter()
+        if not self._write_lock.acquire(timeout=-1 if lock_timeout_s is None else lock_timeout_s):
+            return MaintenanceResult(
+                MaintenanceStatus.BUSY,
+                self._record_maintenance(outcome=MaintenanceStatus.BUSY),
+            )
+        try:
+            before = self._measure()
+            try:
+                adopted = self._compact()
+            except NotImplementedError:
+                logger.warning("the engine at %s offers no compaction", self._uri)
+                return MaintenanceResult(
+                    MaintenanceStatus.UNSUPPORTED,
+                    self._record_maintenance(measure=before, outcome=MaintenanceStatus.UNSUPPORTED),
+                    before,
+                )
+            self._table.checkout_latest()
+            if adopted:
+                # The version this compaction started from was written by
+                # another process, so the face no longer describes the store:
+                # the next read re-checks it instead of trusting the throttle.
+                self._face_checked_at = 0.0
+            else:
+                self._note_face_version()
+            after = self._measure()
+        finally:
+            self._write_lock.release()
+        state = self._merge_maintenance(
+            measure=after,
+            compact=(before.live_fragments, after.live_fragments, time.perf_counter() - started),
+            outcome=MaintenanceStatus.DONE,
+        )
+        return MaintenanceResult(MaintenanceStatus.DONE, state, before, self._cache_maintenance(state))
+
+    def _compact(self) -> bool:
+        """Rewrite the fragments; ``True`` when a foreign commit had to be adopted.
+
+        A writer in another process can commit between this store opening the
+        dataset and the rewrite committing; the engine names that preemption a
+        retryable conflict. Retrying against the version that won keeps the one
+        call that compacts from failing, and the caller is told about the
+        adoption because the face it holds no longer describes the store.
+        """
+        try:
+            self._table.optimize()
+        except RuntimeError as exc:
+            if not _is_commit_conflict(exc):
+                raise
+            logger.warning("compaction preempted by another writer; adopting that version and retrying")
+            self._table.checkout_latest()
+            self._table.optimize()
+            return True
+        return False
+
+    def _measure(self) -> MaintenanceMeasure:
+        """The dataset's physical shape, from the engine's own metadata.
+
+        A field the engine cannot report stays unknown: the snapshot is an
+        observation, so a number nobody read is worse than no number.
+        """
+        stats = _engine_stats(self._table)
+        return MaintenanceMeasure(
+            live_fragments=_engine_count(stats, "fragment_stats", "num_fragments"),
+            retained_versions=self._retained_versions(),
+            live_bytes=_engine_count(stats, "total_bytes"),
+            live_deleted_rows=self._live_deleted_rows(),
+        )
+
+    def _retained_versions(self) -> int | None:
+        """How many version records the dataset still keeps.
+
+        The engine offers no count, and asking it to list the versions costs
+        hundreds of milliseconds even on a short history; one directory listing
+        answers it in well under one.
+        """
+        try:
+            names = os.listdir(os.path.join(self._table_dir(), _VERSIONS_DIR))
+        except OSError:
+            return None
+        return sum(1 for name in names if name.endswith(".manifest"))
+
+    def _live_deleted_rows(self) -> int | None:
+        """The tombstone rows the served dataset still carries.
+
+        A deletion file is written against one fragment. A compaction rewrites
+        its fragments and leaves their files on disk until a prune removes the
+        versions that owned them, so the files alone are not the answer: only
+        the ones whose fragment still serves a row describe the live dataset.
+        """
+        deletions = self._deletion_files()
+        if deletions is None:
+            return None
+        if not deletions:
+            return 0
+        live = self._live_fragment_ids()
+        if live is None:
+            return None
+        tombstones = 0
+        for fragment_id, path in deletions:
+            if fragment_id not in live:
+                continue
+            try:
+                tombstones += int(pa.ipc.open_file(path).read_all().num_rows)
+            except OSError, pa.ArrowException:
+                logger.debug("a deletion file at %s could not be read", path, exc_info=True)
+                return None
+        return tombstones
+
+    def _deletion_files(self) -> list[tuple[int, str]] | None:
+        """On-disk deletion files with the fragment each was written against.
+
+        ``None`` when the directory cannot be listed: no files and an unreadable
+        directory are different answers, and only one of them is a count.
+        """
+        directory = os.path.join(self._table_dir(), _DELETIONS_DIR)
+        try:
+            names = os.listdir(directory)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            logger.debug("the deletion directory at %s cannot be listed", directory, exc_info=True)
+            return None
+        found: list[tuple[int, str]] = []
+        for name in names:
+            fragment, _, _ = name.partition("-")
+            if not name.endswith(".arrow") or not fragment.isdigit():
+                continue
+            found.append((int(fragment), os.path.join(directory, name)))
+        return found
+
+    def _table_dir(self) -> str:
+        """The table's own directory: version records and deletion files live in it."""
+        path = getattr(self._table, "_dataset_path", None)
+        if isinstance(path, str) and path:
+            return path
+        return os.path.join(self._uri, f"{self.table_name}.lance")
+
+    def _live_fragment_ids(self) -> set[int] | None:
+        """The fragments the current version serves rows from."""
+        try:
+            total = int(self._table.count_rows())
+            rows = self._table.search().select(["_rowid"]).limit(max(total, 1)).to_list()
+            return {int(row["_rowid"]) >> _ROWID_FRAGMENT_SHIFT for row in rows}
+        except Exception:
+            # An unreadable row address leaves the tombstone count unknown
+            # instead of reporting deletion files that cannot be placed.
+            logger.debug("the store at %s could not read its live row addresses", self._uri, exc_info=True)
+            return None
+
+    def _record_maintenance(
+        self,
+        *,
+        measure: MaintenanceMeasure | None = None,
+        compact: tuple[int | None, int | None, float] | None = None,
+        outcome: MaintenanceStatus | None = None,
+    ) -> MaintenanceState:
+        """Merge what this call observed into the cache and persist it.
+
+        A caller that cannot lose its result keeps the failure: the snapshot is
+        the record it asked for.
+        """
+        return write_maintenance_state(
+            self._uri, self._merge_maintenance(measure=measure, compact=compact, outcome=outcome)
+        )
+
+    def _cache_maintenance(self, state: MaintenanceState) -> bool:
+        """Persist a snapshot best-effort; ``False`` when it could not be written.
+
+        The compaction is already done by the time this runs, and the snapshot
+        is a diagnostic: a reader holding the file must not turn a finished
+        rewrite into an error the operator reads as "nothing happened". The
+        previous snapshot stays in place, so no surface is served a half record.
+        """
+        try:
+            write_maintenance_state(self._uri, state)
+        except OSError as exc:
+            logger.warning(
+                "the maintenance snapshot %s was not written: %s", maintenance_path(self._uri), exc
+            )
+            return False
+        return True
+
+    def _merge_maintenance(
+        self,
+        *,
+        measure: MaintenanceMeasure | None = None,
+        compact: tuple[int | None, int | None, float] | None = None,
+        outcome: MaintenanceStatus | None = None,
+    ) -> MaintenanceState:
+        """Fold this call's observations into the cached snapshot.
+
+        An observation this call could not make keeps the one already cached:
+        the snapshot is the only copy of those numbers, so replacing a real
+        measurement with "unknown" would lose it. An outcome this call has none
+        of leaves the recorded reason for the last one in place.
+        """
+        cached = read_maintenance_state(self._uri) or MaintenanceState()
+        updated: dict[str, Any] = {"updated_at": time.time()}
+        if outcome is not None:
+            updated["blocked_reason"] = blocked_reason(outcome)
+        if measure is not None:
+            updated.update(measure.observed())
+        if compact is not None:
+            fragments_before, fragments_after, elapsed = compact
+            updated.update(
+                last_compact_at=updated["updated_at"],
+                last_compact_s=round(elapsed, 3),
+                fragments_before=fragments_before,
+                fragments_after=fragments_after,
+            )
+        return replace(cached, **updated)
 
     # ------------------------------------------------------------- reads
 

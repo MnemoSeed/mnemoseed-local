@@ -1403,6 +1403,9 @@ def create_app(
             # weigh.
             "recall": stores.recall_state,
             "score_coverage": stores.score_coverage,
+            # The cached compaction snapshot: this block is a cache read, so a
+            # fragmented dataset costs the handler nothing to report it.
+            "maintenance": stores.maintenance,
             "capabilities": _capabilities_payload(snap, readiness),
             "process_commit_mb": process_commit_mb(),
         }
