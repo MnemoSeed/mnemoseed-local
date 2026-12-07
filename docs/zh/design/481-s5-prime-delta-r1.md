@@ -17,11 +17,11 @@
 | fuse | 7.3 | 0.8% |
 | **总（search）** | **864.1** | 100% |
 
-main 独立复跑（30×2，只读副本）得 hydrate **55.3% mean**、score_join 9.8%，一致。
+复跑范围（同一只读副本，见 artifact）：60 样本（30×2）为 hydrate **56.0% mean** / score_join 9.9%、残差 p50 5.6 ms；360 样本（120×3）为 hydrate 55.7% / score_join 10.2%、残差 p50 0.34 ms；compacted 副本 60 样本残差 p50 8.6 ms。残差 p50 随样本数与热态在 **0.3–12 ms** 之间浮动（`eval/2026-12-07T12-27-01Z-read-path-stages.json`、`eval/2026-12-07T06-39-05Z-read-path-stages.json`、`eval/2026-12-07T12-27-51Z-read-path-stages.json`）。对照的是**完整 stamp + 融合分数 + 顺序**（当前仪器口径），不是只比 id。
 
 ## R2 — 形状更正：live fragments 1,661，不是 16,746
 
-S5b 首版把「保留版本的数据文件数」（16,746）当成 live 形状；真实 live 形状是 **1,661 fragments / 1.06 GiB / 129,194 tombstone 行**（与 #476 的 1,661 一致）。指标已在 `44755c7` 修正（`admission_walk` 同时报 live fragments/live deleted/live bytes 与磁盘历史计数），S5b 的「fragment-bound」结论不变。**取数口径**：任何「多少文件/碎片」的主张必须写 live，不写保留版本。
+S5b 首版把「保留版本的数据文件数」（16,746）当成 live 形状；真实 live 形状是 **1,661 fragments / 1,040.0 MiB（`stats().total_bytes`）/ 129,194 tombstone 行**（与 #476 的 1,661 一致）。指标已在 `44755c7` 修正（`admission_walk` 同时报 live fragments/live deleted/live bytes 与磁盘历史计数），S5b 的「fragment-bound」结论不变。**取数口径**：任何「多少文件/碎片」的主张必须写 live，不写保留版本。
 
 ## R3 — compaction 有界实验：一次 `optimize()` 去掉 73% 的 seam
 
@@ -31,14 +31,16 @@ S5b 首版把「保留版本的数据文件数」（16,746）当成 live 形状�
 |---|---|---|
 | live fragments | 1,661 | **1** |
 | tombstone 行 | 129,194 | **0** |
-| live bytes | 1,061.7 MiB | **152.9 MiB** |
+| live bytes（`stats().total_bytes`） | 1,040.0 MiB（1.016 GiB） | **152.9 MiB** |
 | **seam p50** | **948.5 ms** | **255.5 ms（−73.1%）** |
 | hydrate | 533.1 ms | **51.2 ms（−90.4%）** |
 | admit | 217.8 ms | **31.0 ms（−85.8%）** |
 | score_join | 87.9 ms | **84.4 ms（33.0%，最大段）** |
 | face_rank | 56.7 ms | 51.6 ms（20.2%） |
 
-磁盘历史未回收（4.68 → 4.84 GB）；回收需要破坏性的 `cleanup_old_versions`，**未做**。
+磁盘历史未回收（**4,684.8 → 4,838.6 MiB**，即 4.58 → 4.73 GiB；口径为全树文件大小，含保留版本的 data files 与 manifests）。版本元数据的 `total_files_size` 是另一个口径：1,113,281,761 B = 1,061.66 MiB = 1.037 GiB（live 数据文件含文件级开销）。回收需要破坏性的 `cleanup_old_versions`，**未做**。
+
+可复跑工件：`python -m mnemoseed_local.eval.compaction_probe --home <copy> --out eval`，唯一调用为 `optimize(cleanup_older_than=timedelta(days=3650))`（不复旧版本）；同语料复跑 44.3 s、1,661 → 1 fragments、129,194 → 0 tombstones、ids sha256 前后一致 `577ecc80…`（`eval/2026-12-07T12-34-36Z-compaction-probe.json`）。原 52.4 s 为另一次同参数运行，墙钟区间 44–52 s。
 
 ## R4 — 顺序改判（owner 核定）
 
@@ -46,7 +48,7 @@ compaction 是**前置维护动作**，不是 S5 的竞争者。顺序：**compa
 
 ## R5 — AC-5b 与触发值必须重测
 
-v1 §4 的 store p50 ≤850 ms 与触发输入 `band_us_per_row = 38.7` 都取自**未 compact** 的形状；compacted 后同一 seam 是 **255.5 ms / 11.67 µs/row**（3.7×）。在 compaction 维护未定义前，**不得发布任何触发值或 ANN 评估**；S5h 改为在「重建 + compacted」形状上重测，并同时报告 live fragments/tombstones。
+v1 §4 的 store p50 ≤850 ms 与触发输入 `band_us_per_row = 38.7` 都取自**未 compact** 的形状；compacted 后同一 seam 是 **255.5–278.4 ms / 11.67–12.72 µs/row**（两次复跑，3.7×）（`eval/2026-12-07T07-37-14Z-read-path-stages.json`、`eval/2026-12-07T12-27-51Z-read-path-stages.json`）。在 compaction 维护未定义前，**不得发布任何触发值或 ANN 评估**；S5h 改为在「重建 + compacted」形状上重测，并同时报告 live fragments/tombstones。
 
 ## R6 — 新切片与未决
 
