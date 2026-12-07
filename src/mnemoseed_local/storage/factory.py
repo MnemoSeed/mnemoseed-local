@@ -24,6 +24,7 @@ from mnemoseed_local.config import (
     Config,
 )
 from mnemoseed_local.retrieve.readview import ScoreReader
+from mnemoseed_local.storage.maintenance import MaintenanceState
 from mnemoseed_local.storage.ports import (
     CapabilityStartupError,
     Embedder,
@@ -171,6 +172,22 @@ class Stores:
             return None
         coverage = getattr(driver, "score_coverage", None)
         return dict(coverage) if isinstance(coverage, dict) else None
+
+    @property
+    def maintenance(self) -> dict[str, Any] | None:
+        """The cached compaction snapshot, as ``/healthz`` reports it.
+
+        Served from the cache the maintenance path wrote: a fragmented dataset
+        costs hundreds of milliseconds to measure, so a request handler never
+        computes it. A driver that does not maintain reports nothing.
+        """
+        store = self.instances["vector"].get(DEFAULT_INSTANCE)
+        driver = getattr(store, "inner", store)
+        read = getattr(driver, "maintenance_state", None)
+        if not callable(read):
+            return None
+        state = read()
+        return state.as_dict() if isinstance(state, MaintenanceState) else None
 
     @property
     def meta(self) -> MetaStore:

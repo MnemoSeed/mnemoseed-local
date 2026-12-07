@@ -1,0 +1,174 @@
+"""The dataset's maintenance snapshot: what the compaction last saw and did.
+
+Compaction is a physical-layout operation, so the numbers that say whether it is
+due (fragments, version depth, live bytes, tombstones) are only readable by
+walking the dataset's own metadata. That walk is expensive on a fragmented home
+(184.9 ms at 1,661 fragments), and the request path cannot pay it: the snapshot
+is measured by the maintenance path and cached as one atomic JSON beside the
+dataset's version record, and every reader — ``/healthz``, the CLI — serves the
+cache.
+
+A cached snapshot is an observation, never a verdict: a field this machine has
+never read is ``None``, and a cache that cannot be read is the same as one that
+was never written. Nothing here decides whether a compaction may run.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from mnemoseed_local.util.atomic_file import write_text_atomically
+
+__all__ = [
+    "MAINTENANCE_STATE_NAME",
+    "MaintenanceMeasure",
+    "MaintenanceResult",
+    "MaintenanceState",
+    "MaintenanceStatus",
+    "blocked_reason",
+    "maintenance_path",
+    "read_maintenance_state",
+    "write_maintenance_state",
+]
+
+logger = logging.getLogger(__name__)
+
+#: The snapshot sits beside the dataset's version record, inside the dataset
+#: directory, so moving the dataset moves its maintenance record with it.
+MAINTENANCE_STATE_NAME = "dataset.maintenance.json"
+
+#: The reason a call left the dataset alone: the store was mid-write, or the
+#: engine offers no compaction at all.
+BLOCKED_BUSY = "busy"
+BLOCKED_NOT_SUPPORTED = "not_supported"
+
+
+class MaintenanceStatus(StrEnum):
+    """How a maintenance call ended."""
+
+    DONE = "done"
+    BUSY = "busy"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True)
+class MaintenanceMeasure:
+    """The four numbers one measurement reads from the dataset."""
+
+    live_fragments: int | None = None
+    retained_versions: int | None = None
+    live_bytes: int | None = None
+    live_deleted_rows: int | None = None
+
+    def observed(self) -> dict[str, int]:
+        """The fields this measurement actually read, for merging into a cache."""
+        return {name: value for name, value in asdict(self).items() if value is not None}
+
+
+@dataclass(frozen=True)
+class MaintenanceState:
+    """The cached compaction snapshot: the dataset's shape and its last compact."""
+
+    live_fragments: int | None = None
+    retained_versions: int | None = None
+    live_bytes: int | None = None
+    live_deleted_rows: int | None = None
+    last_compact_at: float | None = None
+    last_compact_s: float | None = None
+    fragments_before: int | None = None
+    fragments_after: int | None = None
+    blocked_reason: str | None = None
+    updated_at: float | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> MaintenanceState:
+        """The snapshot a cache file holds; a field it cannot carry reads as unknown."""
+
+        def count(name: str) -> int | None:
+            value = _number(payload.get(name))
+            return None if value is None else int(value)
+
+        def at(name: str) -> float | None:
+            return _number(payload.get(name))
+
+        reason = payload.get("blocked_reason")
+        return cls(
+            live_fragments=count("live_fragments"),
+            retained_versions=count("retained_versions"),
+            live_bytes=count("live_bytes"),
+            live_deleted_rows=count("live_deleted_rows"),
+            last_compact_at=at("last_compact_at"),
+            last_compact_s=at("last_compact_s"),
+            fragments_before=count("fragments_before"),
+            fragments_after=count("fragments_after"),
+            blocked_reason=reason if isinstance(reason, str) else None,
+            updated_at=at("updated_at"),
+        )
+
+
+@dataclass(frozen=True)
+class MaintenanceResult:
+    """What a maintenance call did, and the dataset as it left it."""
+
+    status: MaintenanceStatus
+    state: MaintenanceState
+    before: MaintenanceMeasure | None = field(default=None)
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def maintenance_path(vector_uri: str | os.PathLike[str]) -> Path:
+    """Where the maintenance snapshot of the dataset at `vector_uri` lives."""
+    return Path(vector_uri) / MAINTENANCE_STATE_NAME
+
+
+def blocked_reason(status: MaintenanceStatus) -> str | None:
+    """What the snapshot records about a call that left the dataset alone.
+
+    A call that compacted records nothing: the line describes the last call that
+    could not, so the next successful one is what clears it.
+    """
+    if status is MaintenanceStatus.DONE:
+        return None
+    return BLOCKED_NOT_SUPPORTED if status is MaintenanceStatus.UNSUPPORTED else BLOCKED_BUSY
+
+
+def read_maintenance_state(vector_uri: str | os.PathLike[str]) -> MaintenanceState | None:
+    """The cached snapshot, or ``None`` when nothing valid is cached.
+
+    An unreadable cache is not an error to report upward: it is a measurement
+    nobody can serve yet, and the next refresh replaces it. Refusing a health
+    read over it would turn a diagnostic into an outage.
+    """
+    path = maintenance_path(vector_uri)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.debug("maintenance snapshot at %s is unreadable: %s", path, exc)
+        return None
+    if not isinstance(payload, dict):
+        logger.debug("maintenance snapshot at %s does not hold a record", path)
+        return None
+    return MaintenanceState.from_dict(payload)
+
+
+def write_maintenance_state(vector_uri: str | os.PathLike[str], state: MaintenanceState) -> MaintenanceState:
+    """Replace the cached snapshot atomically; returns what was written."""
+    write_text_atomically(maintenance_path(vector_uri), json.dumps(state.as_dict(), indent=2) + "\n")
+    return state

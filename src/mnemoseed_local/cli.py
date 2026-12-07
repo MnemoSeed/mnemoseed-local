@@ -4,7 +4,8 @@ Verbs: init / up / on / off / status / doctor / recall / remember / import /
 dream (--once, status) / forget / profile (create | list | archive | unarchive) /
 config (get | set | rollback | repair-dream-route) / credential (rotate) / uninstall (--purge) /
 hook (install | uninstall | status) / host (install | uninstall | status) /
-project (bind | run) / mcp (MCP stdio gateway) / instructions (--surface).
+project (bind | run) / migrate / maintain (--status | --compact) /
+mcp (MCP stdio gateway) / instructions (--surface).
 Local loopback by default;
 every state-changing verb talks to the daemon REST (FR-7.12); no
 identity/accounts in the local MVP.
@@ -67,6 +68,10 @@ from mnemoseed_local.rest_client import DaemonClient, DaemonRestError, DaemonUna
 
 if TYPE_CHECKING:
     from mnemoseed_local.daemon.observability import RefinementStatus
+    from mnemoseed_local.storage.maintenance import (
+        MaintenanceResult,
+        MaintenanceState,
+    )
     from mnemoseed_local.storage.migrate import MigrationPlan, MigrationReport
 
 #: The status the daemon answers a caller without a valid credential.
@@ -772,6 +777,163 @@ def _print_migration_report(report: MigrationReport) -> None:
 def _print_migration_fields(fields: tuple[tuple[str, str], ...]) -> None:
     for label, value in fields:
         print(f"  {label:<17}{value}")
+
+
+# ----------------------------------------------------------- the compaction verb
+
+#: How long the attended compaction waits for a store another writer holds.
+#: Long enough to outlast a capture drain, short enough to stay a foreground verb.
+_MAINTAIN_LOCK_TIMEOUT_S = 5.0
+
+
+def cmd_maintain(args: argparse.Namespace) -> int:
+    """Report or compact the dataset's physical shape.
+
+    ``--status`` refreshes the cached snapshot from the dataset and prints it: a
+    measurement is a read, so it needs neither the daemon nor a lock. ``--compact``
+    rewrites the dataset's fragments, so it takes the gate ``migrate`` takes —
+    it refuses while the daemon answers ``/healthz``, and holds the daemon
+    transition lock so no daemon can start underneath it.
+    """
+    return _maintain_status() if args.status else _maintain_compact(args)
+
+
+def _maintenance_store() -> Any | None:
+    """The vector driver this home is configured with, opened for maintenance."""
+    from mnemoseed_local.config import DEFAULT_INSTANCE
+    from mnemoseed_local.storage.ports import StorageError
+    from mnemoseed_local.storage.registry import DRIVER_REGISTRIES
+
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+    spec = config.layer_instances("vector").get(DEFAULT_INSTANCE)
+    if spec is None:
+        print("error: the config declares no vector instance named 'main'", file=sys.stderr)
+        return None
+    try:
+        return DRIVER_REGISTRIES["vector"].build(spec.driver, spec.params)
+    except StorageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+
+
+def _maintain_status() -> int:
+    store = _maintenance_store()
+    if store is None:
+        return 1
+    refresh = getattr(store, "refresh_maintenance_state", None)
+    if not callable(refresh):
+        print(
+            f"error: the vector driver {store.info.name!r} keeps no maintenance state",
+            file=sys.stderr,
+        )
+        return 1
+    state: MaintenanceState = refresh()
+    print(f"maintenance state: {store.uri}")
+    _print_migration_fields(_maintenance_fields(state))
+    return 0
+
+
+def _maintain_compact(args: argparse.Namespace) -> int:
+    from mnemoseed_local.daemon_state import CoordinationTimeout, acquire_daemon_coordination
+    from mnemoseed_local.storage.maintenance import MaintenanceMeasure
+
+    try:
+        lock = acquire_daemon_coordination()
+    except CoordinationTimeout as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        if _daemon_answering(args):
+            print(
+                "error: the daemon is running; run 'mnemoseed-local off' first"
+                " (the compaction rewrites the dataset under the daemon's own writer)",
+                file=sys.stderr,
+            )
+            return 1
+        store = _maintenance_store()
+        if store is None:
+            return 1
+        compact = getattr(store, "maintain", None)
+        if not callable(compact):
+            print(
+                f"error: the vector driver {store.info.name!r} cannot compact its dataset",
+                file=sys.stderr,
+            )
+            return 1
+        result: MaintenanceResult = compact(lock_timeout_s=_MAINTAIN_LOCK_TIMEOUT_S)
+        if result.status.value != "done":
+            print(
+                f"error: the dataset was not compacted ({result.state.blocked_reason})",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"compacted: {store.uri}")
+        measured = result.before or MaintenanceMeasure()
+        _print_migration_fields(
+            (
+                ("fragments:", _changed(measured.live_fragments, result.state.fragments_after, _count)),
+                ("live bytes:", _changed(measured.live_bytes, result.state.live_bytes, _bytes)),
+                ("tombstones:", _changed(measured.live_deleted_rows, result.state.live_deleted_rows, _count)),
+                ("versions:", f"{_count(result.state.retained_versions)} retained, none pruned"),
+                ("wall time:", f"{result.state.last_compact_s:.3f} s"),
+            )
+        )
+        return 0
+    finally:
+        lock.release()
+
+
+def _daemon_answering(args: argparse.Namespace) -> bool:
+    """True while a daemon answers ``/healthz`` — the running signal."""
+    from mnemoseed_local.rest_client import resolve_client
+
+    try:
+        client = resolve_client(args)
+    except Exception:
+        return False
+    return _daemon_reachable(_probe_client(client))
+
+
+def _changed(start: int | None, after: int | None, render: Callable[[int | None], str]) -> str:
+    """One before/after pair: what the call started from, and what it left."""
+    return f"{render(start)} -> {render(after)}"
+
+
+def _maintenance_fields(state: MaintenanceState) -> tuple[tuple[str, str], ...]:
+    return (
+        ("fragments:", _count(state.live_fragments)),
+        ("versions:", _count(state.retained_versions)),
+        ("live bytes:", _bytes(state.live_bytes)),
+        ("tombstones:", _count(state.live_deleted_rows)),
+        ("last compact:", _compact_line(state)),
+        ("blocked:", state.blocked_reason or "none"),
+        ("measured:", _utc(state.updated_at)),
+    )
+
+
+def _compact_line(state: MaintenanceState) -> str:
+    if state.last_compact_at is None:
+        return "never"
+    seconds = "unknown" if state.last_compact_s is None else f"{state.last_compact_s:.3f} s"
+    return f"{_utc(state.last_compact_at)} in {seconds}"
+
+
+def _count(value: int | None) -> str:
+    return "unknown" if value is None else f"{value:,}"
+
+
+def _bytes(value: int | None) -> str:
+    if value is None:
+        return "unknown"
+    return f"{value:,} B ({value / (1024.0 * 1024.0):.1f} MiB)"
+
+
+def _utc(value: float | None) -> str:
+    return "never" if value is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(value))
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -2775,6 +2937,23 @@ def build_parser() -> argparse.ArgumentParser:
         " never implicit)",
     )
 
+    p_maintain = sub.add_parser(
+        "maintain",
+        help="compaction: report the dataset's shape, or compact it with the daemon off",
+    )
+    maintain_verbs = p_maintain.add_mutually_exclusive_group(required=True)
+    maintain_verbs.add_argument(
+        "--status",
+        action="store_true",
+        help="print the cached shape, refreshed from the dataset (no daemon needed)",
+    )
+    maintain_verbs.add_argument(
+        "--compact",
+        action="store_true",
+        help="compact the dataset's fragments (daemon off; keeps every version)",
+    )
+    p_maintain.add_argument("--baseurl", default=None)
+
     p_recall = sub.add_parser("recall", help='recall memories: mnemoseed-local recall "<query>"')
     p_recall.add_argument("query")
     p_recall.add_argument("--top-k", type=int, default=None)
@@ -2986,6 +3165,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_doctor(args)
     if args.command == "migrate":
         return cmd_migrate(args)
+    if args.command == "maintain":
+        return cmd_maintain(args)
     if args.command == "recall":
         return cmd_recall(args)
     if args.command == "remember":
