@@ -31,6 +31,7 @@ import json
 import statistics
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,6 +46,7 @@ from mnemoseed_local.eval.read_path_parity import (
     _stats,
     _write_config,
     pin_config_home,
+    refuse_installed_home,
     require_isolated,
     restore_config_home,
     select_probes,
@@ -52,6 +54,7 @@ from mnemoseed_local.eval.read_path_parity import (
 from mnemoseed_local.eval.record_files import write_record
 
 if TYPE_CHECKING:
+    from mnemoseed_local.schema.stamp import ChunkStamp
     from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
     from mnemoseed_local.storage.factory import Stores
     from mnemoseed_local.storage.ports import SearchHit
@@ -75,9 +78,9 @@ STAGES: tuple[str, ...] = (
 
 #: The stage sum is allowed this much slack against the measured ``search``:
 #: the tolerance is the larger of a share of the total and a small floor, so a
-#: sub-millisecond home does not fail on timer resolution alone.
+#: sub-millisecond home does not pass on a timer's noise alone.
 _SUM_TOLERANCE_SHARE = 0.05
-_SUM_TOLERANCE_FLOOR_MS = 5.0
+_SUM_TOLERANCE_FLOOR_MS = 1.0
 
 #: Forced face re-checks sampled per run (the diagnostic, not a stage sample).
 _FACE_PROBE_SAMPLES = 7
@@ -182,6 +185,52 @@ def staged_search(
     )
 
 
+def _hit_signature(hits: Sequence[SearchHit]) -> list[tuple[ChunkStamp, float]]:
+    """The whole hit: the stamp's every field plus the fused score, in order."""
+    return [(hit.chunk, hit.similarity) for hit in hits]
+
+
+def _first_difference(measured: Sequence[SearchHit], staged: Sequence[SearchHit]) -> dict[str, Any]:
+    """Name where the staged hits left the real ones: length, order/score, or field."""
+    if len(measured) != len(staged):
+        return {
+            "kind": "length",
+            "measured": len(measured),
+            "staged": len(staged),
+            "measured_ids": [hit.chunk.chunk_id for hit in measured][:5],
+            "staged_ids": [hit.chunk.chunk_id for hit in staged][:5],
+        }
+    for index, (left, right) in enumerate(zip(measured, staged, strict=True)):
+        if left.chunk.chunk_id != right.chunk.chunk_id:
+            return {
+                "kind": "order",
+                "index": index,
+                "measured_id": left.chunk.chunk_id,
+                "staged_id": right.chunk.chunk_id,
+            }
+        if left.similarity != right.similarity:
+            return {
+                "kind": "similarity",
+                "index": index,
+                "chunk_id": left.chunk.chunk_id,
+                "measured": left.similarity,
+                "staged": right.similarity,
+            }
+        fields = [
+            name
+            for name in type(left.chunk).model_fields
+            if getattr(left.chunk, name) != getattr(right.chunk, name)
+        ]
+        if fields:
+            return {
+                "kind": "stamp",
+                "index": index,
+                "chunk_id": left.chunk.chunk_id,
+                "fields": fields,
+            }
+    return {"kind": "none"}
+
+
 def _face_probe_ms(driver: LanceDbEmbeddedStore, *, attempts: int = _FACE_PROBE_SAMPLES) -> float:
     """Median cost of the face's store re-check when the interval has expired.
 
@@ -231,15 +280,12 @@ def measure_stores(
             total_ms = (time.perf_counter() - began) * 1000.0
             staged = staged_search(driver, query.dense, query.sparse, chunk_filter, top_k)
             fidelity["compared"] += 1
-            if [(hit.chunk.chunk_id, hit.similarity) for hit in staged.hits] != [
-                (hit.chunk.chunk_id, hit.similarity) for hit in measured
-            ]:
+            if _hit_signature(staged.hits) != _hit_signature(measured):
                 fidelity["mismatches"] += 1
                 if fidelity["mismatch_example"] is None:
                     fidelity["mismatch_example"] = {
                         "probe": probe,
-                        "measured": [hit.chunk.chunk_id for hit in measured][:5],
-                        "staged": [hit.chunk.chunk_id for hit in staged.hits][:5],
+                        **_first_difference(measured, staged.hits),
                     }
             samples.append({"total_ms": total_ms, **staged.stages_ms})
             counts.append(staged.counts)
@@ -268,9 +314,19 @@ def measure_stores(
         "total": total_stats,
         "residual": residual_stats,
         "sum_check": {
+            "metric": (
+                "per sample: measured search total - sum of the stage samples; the record reports "
+                "the p50 of that difference, and the p50 of a sum is not the sum of the p50s"
+            ),
             "residual_p50_ms": round(float(residual_stats["p50_ms"]), 3),
+            "residual_p95_ms": round(float(residual_stats["p95_ms"]), 3),
             "tolerance_ms": round(tolerance, 3),
             "ok": abs(float(residual_stats["p50_ms"])) <= tolerance,
+            "tail_note": (
+                "the p95 is reported, not gated: the real search pays the face re-check when its "
+                "one-second interval expires and the staged pass usually does not, so individual "
+                "samples differ by that probe while the p50 carries the identity"
+            ),
         },
         "counts": {
             key: int(statistics.median([entry[key] for entry in counts]))
@@ -284,7 +340,9 @@ def measure_stores(
 
 def run(home: Path, *, queries: int, repeats: int, expect_rows: int | None = None) -> dict[str, Any]:
     """Measure the seam of one corpus copy and return the record."""
-    home = home.resolve()
+    # The home check runs before the config write: the write is what a wrong home
+    # would damage.
+    home = refuse_installed_home(home)
     _write_config(home, RECALL_PATH_SPLIT)
     previous = pin_config_home(home)
     try:
@@ -352,56 +410,89 @@ def _run_pinned(home: Path, *, queries: int, repeats: int, expect_rows: int | No
 
 
 _DISCLOSURES: tuple[str, ...] = (
-    "the staged pass mirrors _split_search step for step and calls the driver's own helpers; its "
-    "hits are compared with the hits the real search returned for the same query, per sample, and "
-    "the record carries the comparison.",
+    "the staged pass mirrors _split_search step for step and calls the driver's own helpers; each "
+    "sample's hits are compared with the hits the real search returned for the same query on the "
+    "whole stamp (every field) plus the fused score and the order, and the record carries the "
+    "first difference when they disagree.",
     "the dynamic gate (stage: gate) walks the full admission set before any truncation and is "
     "priced on its own: that walk is a step of the real pass, not part of the admission scan.",
     "face_check is the face's store re-check, paid at most once per second; the staged pass usually "
-    "sees its throttled fast path, so face_probe_ms reports the forced-probe median beside it.",
-    "residual is the measured search total minus the stage sum: it carries the store facade's own "
-    "glue and the timer reads, and it turns negative when the staged pass runs dearer than the "
-    "search it decomposes.",
-    "the probes are the corpus's own chunk texts, embedded once per probe and reused across "
-    "repeats; embedding is outside the store seam and is not part of any stage.",
-    "the write side is not exercised: the harness times store-level search, so no recall reinforces "
-    "its hits and the weights do not move between repeats. The corpus is a disposable copy, and "
-    "neither the installed runtime nor port 7788 is touched.",
+    "sees its throttled fast path, so face_probe_ms reports the forced-probe median beside it, and "
+    "a sample whose real search paid it carries that probe in its residual.",
+    "the residual is a per-sample difference (measured search total minus the stage sum); the "
+    "record reports the p50 of it, because the p50 of a sum is not the sum of the stage p50s. Its "
+    "p95 is reported beside the gate, not instead of it.",
+    "within a sample the real search runs first and the staged pass second, so the staged pass "
+    "reads a warmer cache than the search it decomposes. The order is fixed, so the bias is one "
+    "direction, and it lands in the residual.",
+    "the probes are the corpus's own chunk texts drawn from the first 4,000 chunks of the profile "
+    "(see select_probes), embedded once per probe and reused across repeats; the window is not the "
+    "whole corpus, and embedding is outside the store seam and is not part of any stage.",
+    "the run rewrites the given home's config.toml with this instrument's template before it "
+    "measures, so it refuses the installed runtime and a daemon-owned home by name first. It "
+    "touches no store: the write side is not exercised, so no recall reinforces its hits and the "
+    "weights do not move between repeats. Never port 7788.",
 )
 
 
 def _verdict(record: dict[str, Any]) -> dict[str, Any]:
-    """Name the dominant stage and what it implies for the band cache and weights."""
-    shares = {name: float(record["stages"][name]["share_of_total_mean"]) for name in record["stage_order"]}
-    dominant = str(record["dominant_stage"])
-    join_share = shares.get("score_join", 0.0)
-    band_share = shares.get("admit", 0.0) + shares.get("face_rank", 0.0) + shares.get("hydrate", 0.0)
-    if join_share >= 0.4:
-        implication = (
-            "the score join dominates: the weight array (S5e) recovers most of the seam on its own,"
-            " and the band cache (S5d) is the smaller prize"
-        )
-    elif band_share >= 0.4:
-        implication = (
-            "the band's own steps (admission, face rank, hydration) dominate: the materialized"
-            " band (S5d) is the main course, and S5e alone would not move the seam"
+    """Name the largest leg, the band aggregate, and the ratified slice order.
+
+    Every number in the sentence comes from one basis (the mean), and the order
+    the implication states is the owner-ratified one rather than a reading of a
+    single share: compaction first, then the weight array, then the band cache.
+    """
+    names = list(record["stage_order"])
+    means = {name: float(record["stages"][name]["mean_ms"]) for name in names}
+    medians = {name: float(record["stages"][name]["p50_ms"]) for name in names}
+    total_mean = float(record["total"]["mean_ms"])
+    total_p50 = float(record["total"]["p50_ms"])
+    shares = {name: (means[name] / total_mean if total_mean else 0.0) for name in names}
+    largest = max(names, key=lambda name: shares[name])
+    band_aggregate = shares.get("admit", 0.0) + shares.get("face_rank", 0.0) + shares.get("hydrate", 0.0)
+    s5e_target = shares.get("score_join", 0.0)
+    s5d_target = shares.get("admit", 0.0)
+    unmoved = shares.get("face_rank", 0.0) + shares.get("hydrate", 0.0)
+    no_single_leg = shares[largest] < 0.4
+    statement = (
+        f"{largest} is the largest leg on the mean basis: {shares[largest] * 100:.1f}% of the store"
+        f" search mean ({means[largest]:.1f} ms of the {total_mean:.1f} ms mean;"
+        f" {medians[largest]:.1f} ms of the {total_p50:.1f} ms p50)"
+    )
+    parts = [
+        f"the largest leg is {largest} at {shares[largest] * 100:.1f}% of the mean;",
+        f" S5e's target (the score join) is {s5e_target * 100:.1f}%;",
+        f" S5d's target (the admission scan) is {s5d_target * 100:.1f}%;",
+        f" the band's own steps (admission, face rank, hydration) aggregate to"
+        f" {band_aggregate * 100:.1f}%, but face rank and hydration, {unmoved * 100:.1f}%, are"
+        " removed by neither slice as specified.",
+        " The ratified order stands (delta R4: compaction maintenance, then S5e, then S5d):",
+        " S5e is sized on the score join and S5d on the admission scan",
+    ]
+    if no_single_leg:
+        parts.append(
+            ", and no single leg holds 40% of the mean: the order is the ratified one, not a"
+            " ranking of one share."
         )
     else:
-        implication = (
-            "no single leg dominates: both the band cache (S5d) and the weight array (S5e) are"
-            " needed, and the split is read from the table rather than from this sentence"
+        parts.append(f"; {largest} carrying {shares[largest] * 100:.1f}% does not change that order.")
+    if largest == "hydrate":
+        parts.append(
+            " Compaction is the lever this instrument prices for hydration: the band carries no"
+            " recall shape, so it cannot buy that leg back."
         )
     return {
-        "dominant_stage": dominant,
-        "dominant_share_of_total_mean": shares[dominant],
-        "score_join_share": join_share,
-        "band_share": band_share,
-        "statement": (
-            f"{dominant} is the dominant stage: {shares[dominant] * 100:.1f}% of the store search"
-            f" (mean), {float(record['total']['mean_ms']):.1f} ms of the"
-            f" {float(record['total']['p50_ms']):.1f} ms p50 total"
-        ),
-        "implication": implication,
+        "basis": "mean",
+        "dominant_stage": largest,
+        "dominant_share_of_total_mean": round(shares[largest], 4),
+        "largest_leg": {"stage": largest, "share_of_total_mean": round(shares[largest], 4)},
+        "no_single_leg": no_single_leg,
+        "band_aggregate_share": round(band_aggregate, 4),
+        "s5e_target_share": round(s5e_target, 4),
+        "s5d_target_share": round(s5d_target, 4),
+        "unmoved_share": round(unmoved, 4),
+        "statement": statement,
+        "implication": "".join(parts),
     }
 
 
@@ -409,7 +500,8 @@ def _stats_row(name: str, stats: dict[str, Any]) -> str:
     return (
         f"| {name} | {int(stats['n'])} | {float(stats['p50_ms']):.2f} | {float(stats['p95_ms']):.2f}"
         f" | {float(stats['min_ms']):.2f} | {float(stats['max_ms']):.2f}"
-        f" | {float(stats['share_of_total_p50']) * 100:.1f}% |"
+        f" | {float(stats['share_of_total_p50']) * 100:.1f}%"
+        f" | {float(stats['share_of_total_mean']) * 100:.1f}% |"
     )
 
 
@@ -440,21 +532,24 @@ def render_markdown(record: dict[str, Any]) -> str:
     append("")
     append("## Stage latency")
     append("")
-    append("| stage | samples | p50 ms | p95 ms | min ms | max ms | share of p50 total |")
-    append("| --- | --- | --- | --- | --- | --- | --- |")
+    append("| stage | samples | p50 ms | p95 ms | min ms | max ms | share p50 | share mean |")
+    append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for name in record["stage_order"]:
         append(_stats_row(name, record["stages"][name]))
-    total = {**record["total"], "share_of_total_p50": 1.0}
+    total = {**record["total"], "share_of_total_p50": 1.0, "share_of_total_mean": 1.0}
     append(_stats_row("**total (search)**", total))
     append("")
     append("## Accounting")
     append("")
-    append("- stage sum + residual = measured search total (p50)")
-    append(f"- residual p50: {float(record['residual']['p50_ms']):.3f} ms")
+    append("- per sample: measured search total = sum of the stages + residual")
+    append("- the p50 of each side is reported: the p50 of a sum is not the sum of the stage p50s")
+    append(f"- residual p50: {float(record['residual']['p50_ms']):.3f} ms (the gate)")
+    append(f"- residual p95: {float(record['residual']['p95_ms']):.3f} ms (reported, not gated)")
     residual_min = float(record["residual"]["min_ms"])
     residual_max = float(record["residual"]["max_ms"])
     append(f"- residual min/max: {residual_min:.3f} / {residual_max:.3f} ms")
     append(f"- tolerance: {check['tolerance_ms']} ms -> sum check {'OK' if check['ok'] else 'FAILED'}")
+    append(f"- tail: {check['tail_note']}")
     append(f"- us per row (store search): {record['us_per_row_store_search']}")
     append("")
     append("## Set sizes")
@@ -466,16 +561,19 @@ def render_markdown(record: dict[str, Any]) -> str:
     append("")
     append("## Fidelity against the real search")
     append("")
+    append("- compared: every stamp field plus the fused score, in order")
     fidelity = record["fidelity"]
     append(f"- compared samples: {fidelity['compared']}")
     append(f"- mismatched samples: {fidelity['mismatches']}")
     if fidelity["mismatch_example"] is not None:
-        append(f"- first mismatch: {json.dumps(fidelity['mismatch_example'], ensure_ascii=False)}")
+        append(
+            f"- first mismatch: {json.dumps(fidelity['mismatch_example'], ensure_ascii=False, default=str)}"
+        )
     append("")
     verdict = record["verdict"]
     append("## Verdict")
     append("")
-    append(f"- DOMINANT stage: **{verdict['dominant_stage']}**")
+    append(f"- LARGEST LEG: **{verdict['largest_leg']['stage']}** (mean basis)")
     append(f"- {verdict['statement']}")
     append(f"- {verdict['implication']}")
     append("")

@@ -121,6 +121,28 @@ def load_home_config(home: Path) -> Any:
     return config_module.load_config()
 
 
+#: Files a booted daemon leaves in the home it owns.
+_DAEMON_MARKERS: tuple[str, ...] = ("endpoint.json", "daemon.coordination.lock")
+
+
+def refuse_installed_home(home: Path) -> Path:
+    """Refuse a home that is the installed runtime or that a booted daemon owns.
+
+    The instruments rewrite the config of the home they measure, so pointing one
+    at the installed runtime would overwrite the operator's config, and pointing
+    it at a running daemon's home would rewrite a live instance's config while it
+    serves. Both are refused before anything is written.
+    """
+    resolved = Path(home).resolve()
+    installed = (Path.home() / ".mnemoseed-local").resolve()
+    if resolved == installed or resolved.is_relative_to(installed):
+        raise RuntimeError(f"refusing to measure {resolved}: that is the installed runtime")
+    for marker in _DAEMON_MARKERS:
+        if (resolved / marker).exists():
+            raise RuntimeError(f"refusing to measure {resolved}: it carries {marker}, so a daemon owns it")
+    return resolved
+
+
 def require_isolated(config: Any, home: Path) -> Path:
     """Refuse a config whose vector store is not inside ``home``.
 

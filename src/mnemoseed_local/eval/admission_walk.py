@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 import mnemoseed_local.config as config_module
 from mnemoseed_local.eval.read_path_parity import (
     pin_config_home,
+    refuse_installed_home,
     require_isolated,
     restore_config_home,
 )
@@ -187,7 +188,7 @@ def hydration_ms(driver: LanceDbEmbeddedStore, ids: list[str], *, repeats: int =
     return statistics.median(samples)
 
 
-def dataset_shape(driver: LanceDbEmbeddedStore, uri: Path) -> dict[str, Any]:
+def dataset_shape(table: Any, uri: Path) -> dict[str, Any]:
     """How the dataset is stored: the live shape a read walks, and the history.
 
     ``data_files`` and ``version_manifests`` count what the directory holds,
@@ -196,14 +197,14 @@ def dataset_shape(driver: LanceDbEmbeddedStore, uri: Path) -> dict[str, Any]:
     thousands of files and still be one fragment.
     """
     root = Path(uri)
-    stats = driver._table.stats()  # noqa: SLF001
+    stats = table.stats()
     fragment_stats = stats.get("fragment_stats") or {}
-    versions = driver._table.list_versions()  # noqa: SLF001
+    versions = table.list_versions()
     deletion_rows = 0
     if versions:
         deletion_rows = int((versions[-1].get("metadata") or {}).get("total_deletion_file_rows", 0))
     return {
-        "live_rows": int(stats.get("num_rows", driver._table.count_rows())),  # noqa: SLF001
+        "live_rows": int(stats.get("num_rows", table.count_rows())),
         "live_fragments": int(fragment_stats.get("num_fragments", 0)),
         "live_small_fragments": int(fragment_stats.get("num_small_fragments", 0)),
         "live_bytes": int(stats.get("total_bytes", 0)),
@@ -228,7 +229,7 @@ def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri
         page_size=int(driver_module._SCAN_PAGE),  # noqa: SLF001
     )
     entry["shape"] = shape
-    entry["dataset"] = dataset_shape(driver, uri)
+    entry["dataset"] = dataset_shape(driver._table, uri)  # noqa: SLF001
     entry["hydration"] = {
         "window": len(window),
         "median_ms": round(hydration, 2),
@@ -239,7 +240,7 @@ def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri
 
 def measure_home(home: Path, *, expect_rows: int | None = None) -> dict[str, Any]:
     """Walk the admission scan of one corpus copy."""
-    home = home.resolve()
+    home = refuse_installed_home(home)
     previous = pin_config_home(home)
     try:
         config = config_module.load_config()
@@ -367,12 +368,15 @@ def build_record(corpora: list[dict[str, Any]], *, page_size: int) -> dict[str, 
 
 
 def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The row-count exponent between adjacent scales of one dataset shape (1
-    linear, 2 quadratic).
+    """The row-count exponent between adjacent scales of one dataset shape.
 
-    The exponent is only meaningful within one shape: a copied corpus carries
-    thousands of fragments while a table appended in batches carries a handful,
-    and mixing the two would price the fragment count as row growth.
+    The exponent is what the walk's total cost does as rows grow. It is not a
+    fragment claim: at a fixed page size the walk multiplies the page count by
+    the per-page scan, so the exponent approaches 2 by construction, and a
+    single-scale run cannot separate 1 from 2 at all. The basis is recorded on
+    every row for that reason, and it is only computed within one shape: a
+    copied corpus carries thousands of live fragments while a table appended in
+    batches carries a handful.
     """
     measured: list[dict[str, Any]] = []
     shapes = sorted({str(entry["shape"]) for entry in corpora})
@@ -400,16 +404,87 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         else 0.0
                     ),
                     "exponent": round(math.log(large_ms / small_ms) / math.log(large_rows / small_rows), 2),
+                    "exponent_basis": (
+                        "pages x per-page scan growth (a fixed page size approaches 2); a row-count"
+                        " exponent, not a fragment count"
+                    ),
                 }
             )
     return measured
 
 
+def _page_fit(pages: list[dict[str, Any]]) -> dict[str, float]:
+    """Least-squares line through the measured pages: cost against offset."""
+    offsets = [float(page["offset"]) for page in pages]
+    costs = [float(page["ms"]) for page in pages]
+    mean_offset = sum(offsets) / len(offsets)
+    mean_cost = sum(costs) / len(costs)
+    spread = sum((offset - mean_offset) ** 2 for offset in offsets)
+    slope = (
+        sum((offset - mean_offset) * (cost - mean_cost) for offset, cost in zip(offsets, costs, strict=True))
+        / spread
+        if spread
+        else 0.0
+    )
+    return {
+        "intercept_ms": mean_cost - slope * mean_offset,
+        "per_offset_ms": slope,
+    }
+
+
+def _page_risk(series: list[dict[str, Any]], page_size: int) -> dict[str, Any] | None:
+    """Project the walk from fitted measured pages, or publish nothing.
+
+    A projection needs a measured multi-page walk: with one page per table there
+    is no per-offset slope to fit, and a projection would be an assumption about
+    scan cost dressed as a measurement.
+    """
+    multi_page = [entry for entry in series if len(entry["per_page"]) >= 2]
+    if not multi_page:
+        return None
+    target = max(multi_page, key=lambda entry: int(entry["rows"]))
+    fit = _page_fit(target["per_page"])
+    pages_at_a_million = math.ceil(1_000_000 / page_size)
+    offsets = [index * page_size for index in range(pages_at_a_million)]
+    projected = sum(fit["intercept_ms"] + fit["per_offset_ms"] * offset for offset in offsets)
+    return {
+        "model": "least-squares fit of page ms on offset over the largest measured walk",
+        "fitted_from": {
+            "rows": int(target["rows"]),
+            "pages": len(target["per_page"]),
+            "total_ms": float(target["total_ms"]),
+        },
+        "intercept_ms": round(fit["intercept_ms"], 3),
+        "per_offset_ms": round(fit["per_offset_ms"], 8),
+        "pages_at_1m": pages_at_a_million,
+        "extrapolated_1m_ms": round(projected, 1),
+        "statement": (
+            "the page size is the risk, not the row count: at"
+            f" {page_size} rows a page, {int(target['rows'])} rows already pay"
+            f" {len(target['per_page'])} pages for {float(target['total_ms']):.1f} ms, and the page"
+            f" fit over those offsets puts 1M rows at {pages_at_a_million} pages and about"
+            f" {projected:.0f} ms"
+        ),
+    }
+
+
 def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
     """Classify the walk and say whether the page size is a risk above 170k."""
     growth = _growth(corpora)
+    hydration = _hydration_effect(corpora)
+    if not growth:
+        return {
+            "shape": None,
+            "worst_exponent": None,
+            "statement": (
+                "only one row-count scale was measured, so neither a growth shape nor a page-size"
+                " risk is claimed (not measured)"
+            ),
+            "page_size_risk": None,
+            "hydration": hydration,
+        }
     exponents = [entry["exponent"] for entry in growth]
-    worst = max(exponents) if exponents else 0.0
+    worst = max(exponents)
     if worst <= 1.25:
         shape = "linear"
     elif worst >= 1.5:
@@ -417,41 +492,28 @@ def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
     else:
         shape = "superlinear"
     series = [entry for entry in corpora if entry["shape"] == "synthetic"]
-    largest = max(series or corpora, key=lambda entry: int(entry["rows"])) if corpora else None
+    largest = max(series or corpora, key=lambda entry: int(entry["rows"]))
     statement = (
         f"the admission walk grows with a row-count exponent of {worst:.2f} between the measured"
-        f" scales of one dataset shape ({shape})"
+        f" scales of one dataset shape ({shape}); the exponent is pages x per-page scan growth, so a"
+        f" fixed page size approaches 2"
+        f"; the largest measured table ({int(largest['rows'])} rows) pays"
+        f" {float(largest['total_ms']):.1f} ms over {int(largest['pages'])} pages of"
+        f" {page_size} rows, which is {float(largest['walk_over_single_scan']):.2f}x a single"
+        f" projection scan of the same table"
     )
-    if largest is not None:
+    risk = _page_risk(series or corpora, page_size)
+    if risk is None:
         statement += (
-            f"; the largest measured table ({int(largest['rows'])} rows) pays"
-            f" {float(largest['total_ms']):.1f} ms over {int(largest['pages'])} pages of"
-            f" {page_size} rows, which is {float(largest['walk_over_single_scan']):.2f}x a single"
-            f" projection scan of the same table"
+            "; no measured table in the series walked more than one page, so the page-size risk is"
+            " not measured"
         )
-    risk = None
-    if largest is not None:
-        pages_at_a_million = math.ceil(1_000_000 / page_size)
-        per_row_ms = float(largest["single_scan_ms"]) / max(1, int(largest["rows"]))
-        risk = {
-            "pages_at_1m": pages_at_a_million,
-            "single_scan_ms_per_row": round(per_row_ms, 6),
-            "extrapolated_1m_ms": round(pages_at_a_million * per_row_ms * 1_000_000, 1),
-            "statement": (
-                "the page size is the risk, not the row count: at"
-                f" {page_size} rows a page, a walk of {int(largest['rows'])} rows re-scans the"
-                f" table {int(largest['pages'])} times, and the same walk at 1M would re-scan it"
-                f" {pages_at_a_million} times (about"
-                f" {pages_at_a_million * per_row_ms * 1_000_000:.0f} ms by linear projection from"
-                f" the largest measured table)"
-            ),
-        }
     return {
         "shape": shape,
         "worst_exponent": worst,
         "statement": statement,
         "page_size_risk": risk,
-        "hydration": _hydration_effect(corpora),
+        "hydration": hydration,
     }
 
 
