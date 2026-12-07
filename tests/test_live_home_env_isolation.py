@@ -145,7 +145,7 @@ def test_restoring_the_home_rebinds_the_config_module(
 def test_restoring_without_a_record_leaves_the_environment_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A session that took nothing out of the environment puts nothing into it."""
+    """A session that took nothing out leaves the variable and the binding alone."""
     external = str(tmp_path / "external-home")
     pinned = tmp_path / "pinned-home"
     monkeypatch.setenv("MNEMOSEED_LOCAL_HOME", external)

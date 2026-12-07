@@ -6,9 +6,13 @@ inherited the variable therefore started on a home the per-test redirect
 deliberately leaves alone, so a test expecting its own home saw the caller's
 spare one instead and failed about a change it did not make. The session takes
 the variable out before collection, reports the value it took, and hands it back
-once at the end — the variable and a loaded config module's bindings together —
-so a caller's override cannot leak into a test's home and an in-process host
-never sees the environment and the binding disagree.
+once at the end, so a caller's override cannot leak into a test's home.
+
+Each of those two steps moves the variable and a loaded config module's
+``CONFIG_DIR``/``CONFIG_PATH`` together. A step with no record moves neither: a
+value set after collection is not this session's to remove and is not adopted
+into the binding either, so the two can disagree at exit by design and the
+following step is the caller's, not the session's.
 """
 
 from __future__ import annotations
@@ -61,11 +65,10 @@ def taken_live_home() -> str | None:
 def restore_live_home() -> None:
     """Hand the recorded override back exactly as it was found, and forget it.
 
-    The environment and a loaded config module's bindings are handed back
-    together, so an in-process host sees the home the variable names rather than
-    a binding left at the default. A step with no record touches neither: a value
-    set after this session took its own is not this session's to remove, so two
-    calls hand back one value instead of toggling it.
+    The variable and a loaded config module's ``CONFIG_DIR``/``CONFIG_PATH`` are
+    handed back together. A step with no record moves neither: a value set after
+    this session took its own is not this session's to remove, nor is it adopted
+    into the binding, so two calls hand back one value instead of toggling it.
     """
     global _taken
     if _taken is None:
