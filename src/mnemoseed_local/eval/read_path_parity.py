@@ -141,6 +141,22 @@ def require_isolated(config: Any, home: Path) -> Path:
     return resolved
 
 
+def select_probes(stores: Any, queries: int, *, page_limit: int = 4000) -> list[str]:
+    """The probe queries: ``queries`` stored chunk texts, evenly strided.
+
+    The probes are the corpus's own text, so the measured embedding is the one a
+    real recall would compute, not a synthetic one.
+    """
+    from mnemoseed_local.storage.ports import ChunkFilter, Page
+
+    page = stores.vector.list_chunks(ChunkFilter(profile_id="default"), Page(offset=0, limit=page_limit))
+    texts = [chunk.text for chunk in page.items if 200 <= len(chunk.text)]
+    if not texts or queries <= 0:
+        return []
+    stride = max(1, len(texts) // queries)
+    return [texts[index * stride][:160] for index in range(min(queries, len(texts)))]
+
+
 def run(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
     """Measure the read path over one corpus copy and return the report."""
     home = home.resolve()
@@ -158,7 +174,7 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
 
     from mnemoseed_local.daemon.memory import MemoryService
     from mnemoseed_local.storage.factory import build_stores
-    from mnemoseed_local.storage.ports import ChunkFilter, Page
+    from mnemoseed_local.storage.ports import ChunkFilter
 
     config = config_module.load_config()
     resolved_uri = require_isolated(config, home)
@@ -186,10 +202,7 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
         round(driver.face.vectors_bytes / (1024.0 * 1024.0), 1) if driver.face is not None else 0
     )
 
-    page = stores.vector.list_chunks(ChunkFilter(profile_id="default"), Page(offset=0, limit=4000))
-    texts = [chunk.text for chunk in page.items if 200 <= len(chunk.text)]
-    stride = max(1, len(texts) // queries)
-    probes = [texts[index * stride][:160] for index in range(min(queries, len(texts)))]
+    probes = select_probes(stores, queries)
     report["queries"] = len(probes)
 
     service = MemoryService(stores, config)

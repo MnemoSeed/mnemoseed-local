@@ -1,0 +1,604 @@
+"""Admission pagination cost (eval, storage kernel S5b, U4).
+
+The exact scan's admission step returns ids only, but it pages with
+``ORDER BY chunk_id LIMIT page_size OFFSET n``. Every page after the first
+re-scans the table from the top and skips what the earlier pages already
+returned, so the walk's cost is a function of the row count twice over: the scan
+does not shrink as the offset grows, and the number of pages grows with the rows.
+Whether that is linear or quadratic is an empirical question, and this instrument
+answers it by timing every page the driver asks for — on a real corpus copy, and
+on synthetic tables of the rebuilt shape at the row counts the trigger rules
+consider.
+
+The synthetic tables are a fresh temp home each run: the real schema, a dim-64
+dense vector and none of the content columns, which is all an id projection scan
+can read. Nothing here writes to a corpus copy's dataset or to the installed
+runtime.
+
+Command line: ``python -m mnemoseed_local.eval.admission_walk --home <copy>
+--synthetic 170000 300000 --out eval``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import statistics
+import sys
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import mnemoseed_local.config as config_module
+from mnemoseed_local.eval.read_path_parity import (
+    pin_config_home,
+    require_isolated,
+    restore_config_home,
+)
+from mnemoseed_local.eval.record_files import write_record
+
+if TYPE_CHECKING:
+    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+    from mnemoseed_local.storage.ports import StaticAdmission
+
+__all__ = ["AdmissionWalk", "PageTiming", "measure_home", "measure_synthetic", "walk_pages"]
+
+_PROFILE = "default"
+
+#: Dense width of a synthetic table: the projection scan reads ids only, so the
+#: vector width is what makes the table the rebuilt shape without the 5 GB cost.
+_SYNTHETIC_DIMENSIONS = 64
+
+#: Rows written per table append while building a synthetic home.
+_SYNTHETIC_BATCH = 20_000
+
+#: Rows per synthetic table when no row counts are given on the command line.
+_DEFAULT_SYNTHETIC_ROWS = (170_000, 300_000)
+
+#: The candidate window the read path hydrates: ``max(top_k * 4, top_k + 50)``
+#: for the shipped top_k of 20.
+_HYDRATION_WINDOW = 80
+
+
+@dataclass(frozen=True)
+class PageTiming:
+    """One page query: its offset, the rows it returned, and its cost."""
+
+    offset: int
+    rows: int
+    ms: float
+
+
+@dataclass(frozen=True)
+class AdmissionWalk:
+    """The whole walk: every id, every page, and the wall time it took."""
+
+    ids: list[str]
+    per_page: tuple[PageTiming, ...]
+    total_ms: float
+    single_scan_ms: float
+
+    @property
+    def pages(self) -> int:
+        return len(self.per_page)
+
+    @property
+    def page_ms(self) -> list[float]:
+        return [page.ms for page in self.per_page]
+
+    def summary(self, *, name: str, rows: int, page_size: int) -> dict[str, Any]:
+        """The record entry for one table's walk."""
+        page_ms = self.page_ms
+        return {
+            "name": name,
+            "rows": rows,
+            "page_size": page_size,
+            "pages": self.pages,
+            "ids": len(self.ids),
+            "total_ms": round(self.total_ms, 1),
+            "us_per_row": round(self.total_ms * 1000.0 / rows, 3) if rows else 0.0,
+            "page_ms_median": round(statistics.median(page_ms), 1) if page_ms else 0.0,
+            "page_ms_first": round(page_ms[0], 1) if page_ms else 0.0,
+            "page_ms_last": round(page_ms[-1], 1) if page_ms else 0.0,
+            "single_scan_ms": round(self.single_scan_ms, 1),
+            "walk_over_single_scan": (
+                round(self.total_ms / self.single_scan_ms, 2) if self.single_scan_ms else 0.0
+            ),
+            "per_page": [
+                {"offset": page.offset, "rows": page.rows, "ms": round(page.ms, 1)} for page in self.per_page
+            ],
+        }
+
+
+def walk_pages(
+    driver: LanceDbEmbeddedStore, admission: StaticAdmission, *, verify: bool = True
+) -> AdmissionWalk:
+    """Run ``_admitted_ids``' walk, timing each page it asks for.
+
+    The page query is the driver's own: the same WHERE clause, the same id
+    projection, the same id ordering and the same page size. ``verify`` compares
+    the concatenation with what ``_admitted_ids`` returns, so a change to the
+    walk shows up as a failed run instead of as a plausible timing table.
+    """
+    from lancedb.query import ColumnOrdering
+
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+
+    page_size = int(driver_module._SCAN_PAGE)  # noqa: SLF001 - the walk's own page size
+    where = driver._filter_sql(admission.to_filter())  # noqa: SLF001
+    ids: list[str] = []
+    per_page: list[PageTiming] = []
+    offset = 0
+    began = time.perf_counter()
+    while True:
+        page_began = time.perf_counter()
+        page = (
+            driver._table.search()  # noqa: SLF001
+            .where(where)
+            .select(["chunk_id"])
+            .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+            .limit(page_size)
+            .offset(offset)
+            .to_list()
+        )
+        per_page.append(
+            PageTiming(offset=offset, rows=len(page), ms=(time.perf_counter() - page_began) * 1000.0)
+        )
+        ids.extend(str(row["chunk_id"]) for row in page)
+        if len(page) < page_size:
+            break
+        offset += len(page)
+    total_ms = (time.perf_counter() - began) * 1000.0
+    scan_began = time.perf_counter()
+    driver._table.search().where(where).select(["chunk_id"]).order_by(  # noqa: SLF001
+        [ColumnOrdering(column_name="chunk_id", ascending=True)]
+    ).limit(len(ids) or 1).to_list()
+    single_scan_ms = (time.perf_counter() - scan_began) * 1000.0
+    if verify:
+        expected = driver._admitted_ids(admission)  # noqa: SLF001
+        if expected != ids:
+            raise RuntimeError(
+                f"the paged walk returned {len(ids)} ids but the driver returned"
+                f" {len(expected)}: the instrument no longer mirrors _admitted_ids"
+            )
+    return AdmissionWalk(ids=ids, per_page=tuple(per_page), total_ms=total_ms, single_scan_ms=single_scan_ms)
+
+
+def _warm_walk(driver: LanceDbEmbeddedStore, admission: StaticAdmission) -> None:
+    """Read the dataset once so the measured walk does not price the cold cache."""
+    driver._admitted_ids(admission)  # noqa: SLF001
+
+
+def hydration_ms(driver: LanceDbEmbeddedStore, ids: list[str], *, repeats: int = 3) -> float:
+    """Median cost of ``_rows_by_ids`` over one candidate window's ids."""
+    if not ids:
+        return 0.0
+    samples: list[float] = []
+    for _ in range(repeats):
+        began = time.perf_counter()
+        rows = driver._rows_by_ids(ids)  # noqa: SLF001
+        samples.append((time.perf_counter() - began) * 1000.0)
+        if len(rows) != len(ids):
+            raise RuntimeError(f"hydration returned {len(rows)} rows for {len(ids)} ids")
+    return statistics.median(samples)
+
+
+def dataset_files(uri: Path) -> dict[str, int]:
+    """How the dataset is stored: its data fragments and its version manifests."""
+    root = Path(uri)
+    return {
+        "data_files": sum(1 for _ in root.rglob("data/*.lance")),
+        "version_manifests": sum(1 for _ in root.rglob("_versions/*.manifest")),
+    }
+
+
+def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri: Path) -> dict[str, Any]:
+    """Measure one table: the admission walk, the hydration window and its shape."""
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+
+    admission = _admission()
+    _warm_walk(driver, admission)
+    walk = walk_pages(driver, admission)
+    window = walk.ids[:_HYDRATION_WINDOW]
+    hydration = hydration_ms(driver, window)
+    entry = walk.summary(
+        name=name,
+        rows=rows,
+        page_size=int(driver_module._SCAN_PAGE),  # noqa: SLF001
+    )
+    entry["shape"] = shape
+    entry["dataset"] = dataset_files(uri)
+    entry["hydration"] = {
+        "window": len(window),
+        "median_ms": round(hydration, 2),
+        "per_candidate_ms": round(hydration / len(window), 3) if window else 0.0,
+    }
+    return entry
+
+
+def measure_home(home: Path, *, expect_rows: int | None = None) -> dict[str, Any]:
+    """Walk the admission scan of one corpus copy."""
+    home = home.resolve()
+    previous = pin_config_home(home)
+    try:
+        config = config_module.load_config()
+        uri = require_isolated(config, home)
+        spec = config.layer_instances("vector")["main"]
+        dimensions = int(spec.params["dimensions"])
+        from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+
+        driver = LanceDbEmbeddedStore(uri=uri, dimensions=dimensions)
+        rows = int(driver._table.count_rows())  # noqa: SLF001
+        print(f"walking home={home} vector={uri} rows={rows}", file=sys.stderr)
+        if expect_rows is not None and rows != expect_rows:
+            raise RuntimeError(f"{uri} holds {rows} rows, expected {expect_rows}")
+        entry = study(driver, name="real-corpus-copy", shape="corpus-copy", rows=rows, uri=Path(uri))
+        entry.update(
+            {
+                "home": str(home),
+                "vector_uri": str(uri),
+                "dimensions": dimensions,
+                "vector_schema_version": driver.vector_schema_version,
+            }
+        )
+        return entry
+    finally:
+        restore_config_home(previous)
+
+
+def measure_synthetic(rows: int, *, scratch: Path, dimensions: int = _SYNTHETIC_DIMENSIONS) -> dict[str, Any]:
+    """Build a rebuilt-shape table of ``rows`` rows and walk its admission scan."""
+    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+
+    if rows <= 0:
+        raise ValueError("rows must be positive")
+    scratch = scratch / f"synthetic-{rows}-{int(time.time())}"
+    uri = scratch / "chunks.lance"
+    scratch.mkdir(parents=True, exist_ok=True)
+    previous = (
+        config_module.CONFIG_DIR,
+        config_module.CONFIG_PATH,
+        os.environ.get("MNEMOSEED_LOCAL_HOME"),
+    )
+    # The driver resolves its default uri from the config home; an explicit uri
+    # keeps every synthetic table inside the scratch directory.
+    config_module.CONFIG_DIR = scratch
+    config_module.CONFIG_PATH = scratch / "config.toml"
+    try:
+        driver = LanceDbEmbeddedStore(uri=uri, dimensions=dimensions)
+        schema = driver._schema()  # noqa: SLF001
+        build_began = time.perf_counter()
+        written = 0
+        while written < rows:
+            count = min(_SYNTHETIC_BATCH, rows - written)
+            driver._table.add(_synthetic_batch(schema, written, count, dimensions))  # noqa: SLF001
+            written += count
+        build_s = round(time.perf_counter() - build_began, 1)
+    finally:
+        config_module.CONFIG_DIR, config_module.CONFIG_PATH, environment = previous
+        if environment is None:
+            os.environ.pop("MNEMOSEED_LOCAL_HOME", None)
+        else:
+            os.environ["MNEMOSEED_LOCAL_HOME"] = environment
+    stored = int(driver._table.count_rows())  # noqa: SLF001
+    print(f"built synthetic home={scratch} rows={stored} in {build_s} s", file=sys.stderr)
+    entry = study(driver, name=f"synthetic-{rows}", shape="synthetic", rows=stored, uri=Path(uri))
+    entry.update(
+        {
+            "table_uri": str(uri),
+            "dimensions": dimensions,
+            "build_s": build_s,
+            "vector_schema_version": driver.vector_schema_version,
+        }
+    )
+    return entry
+
+
+def _synthetic_batch(schema: Any, start: int, count: int, dimensions: int) -> Any:
+    """One append batch of the rebuilt shape: ids, one profile, dense vectors."""
+    import numpy
+    import pyarrow as pa
+
+    rng = numpy.random.default_rng(start)
+    vectors = rng.random((count, dimensions), dtype=numpy.float32)
+    columns: dict[str, Any] = {}
+    for field in schema:
+        if field.name == "chunk_id":
+            columns[field.name] = [f"{start + index:012d}" for index in range(count)]
+        elif field.name == "profile_id":
+            columns[field.name] = [_PROFILE] * count
+        elif field.name == "text":
+            columns[field.name] = [f"row {start + index}" for index in range(count)]
+        elif field.name == "vector_dense":
+            columns[field.name] = pa.array([vector.tolist() for vector in vectors], type=field.type)
+        elif field.name == "consolidated":
+            columns[field.name] = [False] * count
+        elif field.name == "explicit_pin":
+            columns[field.name] = [False] * count
+        elif field.name == "ingested_at":
+            columns[field.name] = [0.0] * count
+        elif field.name in ("peripheral_gaps", "needs_reconcile"):
+            columns[field.name] = [False] * count
+        elif field.name == "cognitive_tier":
+            columns[field.name] = [0] * count
+        else:
+            columns[field.name] = pa.array([None] * count, type=field.type)
+    return pa.table(columns, schema=schema)
+
+
+def _admission() -> StaticAdmission:
+    """The static admission of a recall: one profile, unconsolidated rows."""
+    from mnemoseed_local.storage.ports import ChunkFilter, StaticAdmission
+
+    return StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
+
+
+def build_record(corpora: list[dict[str, Any]], *, page_size: int) -> dict[str, Any]:
+    """The U4 record: the walks, their growth, and what the page size risks."""
+    return {
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%SZ"),
+        "kind": "admission-walk-scaling",
+        "page_size": page_size,
+        "corpora": corpora,
+        "growth": _growth(corpora),
+        "verdict": _verdict(corpora, page_size),
+    }
+
+
+def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The row-count exponent between adjacent scales of one dataset shape (1
+    linear, 2 quadratic).
+
+    The exponent is only meaningful within one shape: a copied corpus carries
+    thousands of fragments while a table appended in batches carries a handful,
+    and mixing the two would price the fragment count as row growth.
+    """
+    measured: list[dict[str, Any]] = []
+    shapes = sorted({str(entry["shape"]) for entry in corpora})
+    for shape in shapes:
+        ordered = sorted(
+            (entry for entry in corpora if entry["shape"] == shape), key=lambda entry: int(entry["rows"])
+        )
+        for small, large in zip(ordered, ordered[1:], strict=False):
+            small_rows, large_rows = int(small["rows"]), int(large["rows"])
+            small_ms, large_ms = float(small["total_ms"]), float(large["total_ms"])
+            if large_rows <= small_rows or small_ms <= 0 or large_ms <= 0:
+                continue
+            page_ratio = float(large["pages"]) / float(small["pages"]) if small["pages"] else 0.0
+            measured.append(
+                {
+                    "shape": shape,
+                    "from_rows": small_rows,
+                    "to_rows": large_rows,
+                    "rows_ratio": round(large_rows / small_rows, 2),
+                    "total_ms_ratio": round(large_ms / small_ms, 2),
+                    "pages_ratio": round(page_ratio, 2),
+                    "us_per_row_ratio": (
+                        round(float(large["us_per_row"]) / float(small["us_per_row"]), 2)
+                        if float(small["us_per_row"])
+                        else 0.0
+                    ),
+                    "exponent": round(math.log(large_ms / small_ms) / math.log(large_rows / small_rows), 2),
+                }
+            )
+    return measured
+
+
+def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
+    """Classify the walk and say whether the page size is a risk above 170k."""
+    growth = _growth(corpora)
+    exponents = [entry["exponent"] for entry in growth]
+    worst = max(exponents) if exponents else 0.0
+    if worst <= 1.25:
+        shape = "linear"
+    elif worst >= 1.5:
+        shape = "quadratic"
+    else:
+        shape = "superlinear"
+    series = [entry for entry in corpora if entry["shape"] == "synthetic"]
+    largest = max(series or corpora, key=lambda entry: int(entry["rows"])) if corpora else None
+    statement = (
+        f"the admission walk grows with a row-count exponent of {worst:.2f} between the measured"
+        f" scales of one dataset shape ({shape})"
+    )
+    if largest is not None:
+        statement += (
+            f"; the largest measured table ({int(largest['rows'])} rows) pays"
+            f" {float(largest['total_ms']):.1f} ms over {int(largest['pages'])} pages of"
+            f" {page_size} rows, which is {float(largest['walk_over_single_scan']):.2f}x a single"
+            f" projection scan of the same table"
+        )
+    risk = None
+    if largest is not None:
+        pages_at_a_million = math.ceil(1_000_000 / page_size)
+        per_row_ms = float(largest["single_scan_ms"]) / max(1, int(largest["rows"]))
+        risk = {
+            "pages_at_1m": pages_at_a_million,
+            "single_scan_ms_per_row": round(per_row_ms, 6),
+            "extrapolated_1m_ms": round(pages_at_a_million * per_row_ms * 1_000_000, 1),
+            "statement": (
+                "the page size is the risk, not the row count: at"
+                f" {page_size} rows a page, a walk of {int(largest['rows'])} rows re-scans the"
+                f" table {int(largest['pages'])} times, and the same walk at 1M would re-scan it"
+                f" {pages_at_a_million} times (about"
+                f" {pages_at_a_million * per_row_ms * 1_000_000:.0f} ms by linear projection from"
+                f" the largest measured table)"
+            ),
+        }
+    return {
+        "shape": shape,
+        "worst_exponent": worst,
+        "statement": statement,
+        "page_size_risk": risk,
+        "hydration": _hydration_effect(corpora),
+    }
+
+
+def _hydration_effect(corpora: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Compare hydrating one candidate window across two dataset shapes.
+
+    The hydration window is the same size on every table, so a pair of tables
+    holding the same rows but stored in a different number of fragments isolates
+    the fragment count from the row count.
+    """
+    reference = next((entry for entry in corpora if entry["name"] == "real-corpus-copy"), None)
+    controls = [
+        entry
+        for entry in corpora
+        if reference is not None and entry is not reference and int(entry["rows"]) == int(reference["rows"])
+    ]
+    if reference is None or not controls:
+        return None
+    control = min(controls, key=lambda entry: int(entry["dataset"]["data_files"]))
+    reference_ms = float(reference["hydration"]["median_ms"])
+    control_ms = float(control["hydration"]["median_ms"])
+    ratio = round(reference_ms / control_ms, 1) if control_ms else 0.0
+    tracks = ratio >= 2.0
+    return {
+        "rows": int(reference["rows"]),
+        "window": int(reference["hydration"]["window"]),
+        "reference": {
+            "name": reference["name"],
+            "data_files": int(reference["dataset"]["data_files"]),
+            "hydration_ms": reference_ms,
+        },
+        "control": {
+            "name": control["name"],
+            "data_files": int(control["dataset"]["data_files"]),
+            "hydration_ms": control_ms,
+        },
+        "ratio": ratio,
+        "tracks_fragments": tracks,
+        "statement": (
+            f"hydrating the same {int(reference['hydration']['window'])} candidate ids costs"
+            f" {reference_ms:.1f} ms over {int(reference['dataset']['data_files'])} data files and"
+            f" {control_ms:.1f} ms over {int(control['dataset']['data_files'])} ({ratio}x): the"
+            + (
+                " hydration cost tracks the fragment count, not the row count"
+                if tracks
+                else " comparison does not separate the fragment count from the row count"
+            )
+        ),
+    }
+
+
+def render_markdown(record: dict[str, Any]) -> str:
+    """The human-readable U4 record (the JSON carries the per-page detail)."""
+    lines: list[str] = []
+    append = lines.append
+    append("# Admission walk scaling record (U4)")
+    append("")
+    append(f"- generated: {record['generated_at']}")
+    append(f"- page size: {record['page_size']} rows (the walk's own constant)")
+    append("- walk: `ORDER BY chunk_id LIMIT page_size OFFSET n` per page, ids only")
+    append("")
+    append("## Walk cost")
+    append("")
+    append(
+        "| corpus | rows | pages | ids | total ms | us/row | median page ms | first page ms"
+        " | last page ms | single scan ms | walk/scan |"
+    )
+    append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for entry in record["corpora"]:
+        append(
+            f"| {entry['name']} | {entry['rows']} | {entry['pages']} | {entry['ids']}"
+            f" | {entry['total_ms']} | {entry['us_per_row']} | {entry['page_ms_median']}"
+            f" | {entry['page_ms_first']} | {entry['page_ms_last']}"
+            f" | {entry['single_scan_ms']} | {entry['walk_over_single_scan']} |"
+        )
+    append("")
+    append("## Per page")
+    append("")
+    for entry in record["corpora"]:
+        append(f"### {entry['name']} ({entry['rows']} rows)")
+        append("")
+        append("| page | offset | rows | ms |")
+        append("| --- | --- | --- | --- |")
+        for index, page in enumerate(entry["per_page"], start=1):
+            append(f"| {index} | {page['offset']} | {page['rows']} | {page['ms']} |")
+        append("")
+    append("## Dataset shape and the hydrated candidate window")
+    append("")
+    append(
+        "| corpus | rows | data files | version manifests | hydration window | hydration ms"
+        " | per candidate ms |"
+    )
+    append("| --- | --- | --- | --- | --- | --- | --- |")
+    for entry in record["corpora"]:
+        append(
+            f"| {entry['name']} | {entry['rows']} | {entry['dataset']['data_files']}"
+            f" | {entry['dataset']['version_manifests']} | {entry['hydration']['window']}"
+            f" | {entry['hydration']['median_ms']} | {entry['hydration']['per_candidate_ms']} |"
+        )
+    append("")
+    append("## Growth")
+    append("")
+    append(
+        "| shape | from rows | to rows | rows ratio | total ms ratio | pages ratio | us/row ratio"
+        " | exponent |"
+    )
+    append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for entry in record["growth"]:
+        append(
+            f"| {entry['shape']} | {entry['from_rows']} | {entry['to_rows']} | {entry['rows_ratio']}"
+            f" | {entry['total_ms_ratio']} | {entry['pages_ratio']}"
+            f" | {entry['us_per_row_ratio']} | {entry['exponent']} |"
+        )
+    append("")
+    verdict = record["verdict"]
+    append("## Verdict")
+    append("")
+    append(f"- shape: **{verdict['shape']}** (worst exponent {verdict['worst_exponent']})")
+    append(f"- {verdict['statement']}")
+    if verdict["page_size_risk"] is not None:
+        append(f"- {verdict['page_size_risk']['statement']}")
+    if verdict["hydration"] is not None:
+        append(f"- {verdict['hydration']['statement']}")
+    append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Admission walk scaling (eval only, U4)")
+    parser.add_argument("--home", type=Path, default=None, help="a disposable corpus copy")
+    parser.add_argument("--expect-rows", type=int, default=None)
+    parser.add_argument("--synthetic", type=int, nargs="*", default=None, metavar="ROWS")
+    parser.add_argument(
+        "--scratch",
+        type=Path,
+        default=Path("eval") / "admission-walk-scratch",
+        help="where synthetic tables are built",
+    )
+    parser.add_argument("--out", type=Path, default=Path("eval"), help="report output dir")
+    args = parser.parse_args(argv)
+
+    corpora: list[dict[str, Any]] = []
+    if args.home is not None:
+        home = args.home.resolve()
+        if not (home / "chunks.lance").is_dir():
+            parser.error(f"{home} carries no chunks.lance")
+        corpora.append(measure_home(home, expect_rows=args.expect_rows))
+    synthetic = _DEFAULT_SYNTHETIC_ROWS if args.synthetic == [] else args.synthetic
+    for rows in synthetic or ():
+        corpora.append(measure_synthetic(int(rows), scratch=args.scratch.resolve()))
+    if not corpora:
+        parser.error("nothing to measure: give --home and/or --synthetic")
+
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+
+    page_size = int(driver_module._SCAN_PAGE)  # noqa: SLF001
+    record = build_record(corpora, page_size=page_size)
+    json_path, markdown_path = write_record(
+        record, args.out, name="admission-walk", markdown=render_markdown(record)
+    )
+    print(json.dumps(record, indent=2, ensure_ascii=False))
+    print(f"report: {json_path} {markdown_path}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
