@@ -40,7 +40,7 @@ S5b 首版把「保留版本的数据文件数」（16,746）当成 live 形状�
 
 磁盘历史未回收（**4,684.8 → 4,838.6 MiB**，即 4.58 → 4.73 GiB；口径为全树文件大小，含保留版本的 data files 与 manifests）。版本元数据的 `total_files_size` 是另一个口径：1,113,281,761 B = 1,061.66 MiB = 1.037 GiB（live 数据文件含文件级开销）。回收需要破坏性的 `cleanup_old_versions`，**未做**。
 
-可复跑工件：`python -m mnemoseed_local.eval.compaction_probe --home <copy> --out eval`，唯一调用为 `optimize(cleanup_older_than=timedelta(days=3650))`（不复旧版本）；同语料复跑 44.3 s、1,661 → 1 fragments、129,194 → 0 tombstones、ids sha256 前后一致 `577ecc80…`（`eval/2026-12-07T12-34-36Z-compaction-probe.json`）。原 52.4 s 为另一次同参数运行，墙钟区间 44–52 s。
+可复跑工件：`python -m mnemoseed_local.eval.compaction_probe --home <copy> --out eval`，唯一调用为 `optimize(cleanup_older_than=timedelta(days=3650))`（不复旧版本）；新建未 compact 副本复跑 46.3 s、1,661 → 1 fragments、129,194 → 0 tombstones、ids sha256 前后一致 `577ecc80…`（`eval/2026-12-07T15-08-34Z-compaction-probe.json`，记录不含 prune 计数）。墙钟区间 44–52 s（三次同参数运行）。
 
 ## R4 — 顺序改判（owner 核定）
 
