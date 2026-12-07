@@ -72,3 +72,16 @@ def test_the_walk_of_an_empty_scan_reports_the_one_page_it_asked_for(
 
     assert [page.rows for page in walk.per_page] == [0]
     assert walk.ids == []
+
+
+def test_the_dataset_shape_reports_the_live_fragments_beside_the_history(
+    driver: LanceDbEmbeddedStore, tmp_path: Path
+) -> None:
+    """The directory holds every retained version; a read only walks the live one."""
+    shape = walk_mod.dataset_shape(driver, tmp_path / "chunks.lance")
+
+    assert shape["live_rows"] == 5
+    assert shape["live_fragments"] >= 1
+    assert shape["live_bytes"] > 0
+    assert shape["data_files"] >= shape["live_fragments"]
+    assert shape["version_manifests"] >= 1

@@ -187,10 +187,27 @@ def hydration_ms(driver: LanceDbEmbeddedStore, ids: list[str], *, repeats: int =
     return statistics.median(samples)
 
 
-def dataset_files(uri: Path) -> dict[str, int]:
-    """How the dataset is stored: its data fragments and its version manifests."""
+def dataset_shape(driver: LanceDbEmbeddedStore, uri: Path) -> dict[str, Any]:
+    """How the dataset is stored: the live shape a read walks, and the history.
+
+    ``data_files`` and ``version_manifests`` count what the directory holds,
+    which includes every retained version. The live fragment count is what a
+    read actually opens, so both are reported: a compacted dataset can hold
+    thousands of files and still be one fragment.
+    """
     root = Path(uri)
+    stats = driver._table.stats()  # noqa: SLF001
+    fragment_stats = stats.get("fragment_stats") or {}
+    versions = driver._table.list_versions()  # noqa: SLF001
+    deletion_rows = 0
+    if versions:
+        deletion_rows = int((versions[-1].get("metadata") or {}).get("total_deletion_file_rows", 0))
     return {
+        "live_rows": int(stats.get("num_rows", driver._table.count_rows())),  # noqa: SLF001
+        "live_fragments": int(fragment_stats.get("num_fragments", 0)),
+        "live_small_fragments": int(fragment_stats.get("num_small_fragments", 0)),
+        "live_bytes": int(stats.get("total_bytes", 0)),
+        "live_deleted_rows": deletion_rows,
         "data_files": sum(1 for _ in root.rglob("data/*.lance")),
         "version_manifests": sum(1 for _ in root.rglob("_versions/*.manifest")),
     }
@@ -211,7 +228,7 @@ def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri
         page_size=int(driver_module._SCAN_PAGE),  # noqa: SLF001
     )
     entry["shape"] = shape
-    entry["dataset"] = dataset_files(uri)
+    entry["dataset"] = dataset_shape(driver, uri)
     entry["hydration"] = {
         "window": len(window),
         "median_ms": round(hydration, 2),
@@ -453,7 +470,7 @@ def _hydration_effect(corpora: list[dict[str, Any]]) -> dict[str, Any] | None:
     ]
     if reference is None or not controls:
         return None
-    control = min(controls, key=lambda entry: int(entry["dataset"]["data_files"]))
+    control = min(controls, key=lambda entry: int(entry["dataset"]["live_fragments"]))
     reference_ms = float(reference["hydration"]["median_ms"])
     control_ms = float(control["hydration"]["median_ms"])
     ratio = round(reference_ms / control_ms, 1) if control_ms else 0.0
@@ -463,22 +480,23 @@ def _hydration_effect(corpora: list[dict[str, Any]]) -> dict[str, Any] | None:
         "window": int(reference["hydration"]["window"]),
         "reference": {
             "name": reference["name"],
-            "data_files": int(reference["dataset"]["data_files"]),
+            "live_fragments": int(reference["dataset"]["live_fragments"]),
             "hydration_ms": reference_ms,
         },
         "control": {
             "name": control["name"],
-            "data_files": int(control["dataset"]["data_files"]),
+            "live_fragments": int(control["dataset"]["live_fragments"]),
             "hydration_ms": control_ms,
         },
         "ratio": ratio,
         "tracks_fragments": tracks,
         "statement": (
             f"hydrating the same {int(reference['hydration']['window'])} candidate ids costs"
-            f" {reference_ms:.1f} ms over {int(reference['dataset']['data_files'])} data files and"
-            f" {control_ms:.1f} ms over {int(control['dataset']['data_files'])} ({ratio}x): the"
+            f" {reference_ms:.1f} ms over {int(reference['dataset']['live_fragments'])} live"
+            f" fragments and {control_ms:.1f} ms over {int(control['dataset']['live_fragments'])}"
+            f" ({ratio}x): the"
             + (
-                " hydration cost tracks the fragment count, not the row count"
+                " hydration cost tracks the live fragment count, not the row count"
                 if tracks
                 else " comparison does not separate the fragment count from the row count"
             )
@@ -524,15 +542,18 @@ def render_markdown(record: dict[str, Any]) -> str:
     append("## Dataset shape and the hydrated candidate window")
     append("")
     append(
-        "| corpus | rows | data files | version manifests | hydration window | hydration ms"
-        " | per candidate ms |"
+        "| corpus | rows | live fragments | live deleted rows | live MiB | data files on disk"
+        " | version manifests | hydration window | hydration ms | per candidate ms |"
     )
-    append("| --- | --- | --- | --- | --- | --- | --- |")
+    append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for entry in record["corpora"]:
+        dataset = entry["dataset"]
         append(
-            f"| {entry['name']} | {entry['rows']} | {entry['dataset']['data_files']}"
-            f" | {entry['dataset']['version_manifests']} | {entry['hydration']['window']}"
-            f" | {entry['hydration']['median_ms']} | {entry['hydration']['per_candidate_ms']} |"
+            f"| {entry['name']} | {entry['rows']} | {dataset['live_fragments']}"
+            f" | {dataset['live_deleted_rows']} | {round(int(dataset['live_bytes']) / 2**20, 1)}"
+            f" | {dataset['data_files']} | {dataset['version_manifests']}"
+            f" | {entry['hydration']['window']} | {entry['hydration']['median_ms']}"
+            f" | {entry['hydration']['per_candidate_ms']} |"
         )
     append("")
     append("## Growth")
