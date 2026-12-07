@@ -307,6 +307,28 @@ def test_blank_caller_cwd_is_explicit_unresolved(config_path: Path, home: Path, 
         assert payload["sessions"] == []
 
 
+# ------------------------------------------------------- the config home
+
+
+def test_the_registry_is_verified_against_the_config_home(
+    config_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session variable pointing at another home never decides which registry
+    the recovery reads: the config home does."""
+    root = _mkdir(tmp_path / "projects" / "alpha-repo")
+    pb.bind(config_path.parent, root, "alpha")
+    monkeypatch.setenv("MNEMOSEED_LOCAL_HOME", str(_mkdir(tmp_path / "session-home")))
+    with auth_support.boot(config_path.parent) as client:
+        _ingest(client, "root-alpha", "alpha sentinel conversation", profile="alpha")
+        _end(client, "root-alpha", "alpha")
+
+        payload = _recover(client, "alpha", str(root))
+
+        assert payload["selection"] == "matched"
+        assert payload["selection_reason"] == "bound project recovery"
+        assert _session_ids(payload) == ["root-alpha"]
+
+
 # ------------------------------------------------------- unbound workspaces
 
 

@@ -19,7 +19,13 @@ from typing import Any, cast
 from fastapi.testclient import TestClient
 
 from mnemoseed_local.decay.reinforce import CANDIDATE_FLOOR
-from mnemoseed_local.eval.recall_harness import _point_config, release_daemon_log_handler, rig_client
+from mnemoseed_local.eval.recall_harness import (
+    _LOOPBACK_HOST,
+    _point_config,
+    _spare_loopback_port,
+    release_daemon_log_handler,
+    rig_client,
+)
 from mnemoseed_local.eval.rescue_materials import DEAD_PIN_DECAY, RescueMaterial
 from mnemoseed_local.eval.rescue_matrix import RescuePointMetrics, pin_is_eligible
 
@@ -38,9 +44,10 @@ from mnemoseed_local.storage.ports import ChunkFilter, Page, StoredProfile
 from mnemoseed_local.storage.score_store import score_updates_for
 
 
-def _config_toml(root: Path, rescue_floor: float, rescue_cue_min: float) -> str:
+def _config_toml(root: Path, base_url: str, rescue_floor: float, rescue_cue_min: float) -> str:
     stores = root / "stores"
     return (
+        f'baseurl = "{base_url}"\n'
         'preset = "embedded"\n'
         f'[storage.vector]\nuri = "{(stores / "chunks.lance").as_posix()}"\ndimensions = 64\n'
         f'[storage.graph]\npath = "{(stores / "cortex.db").as_posix()}"\n'
@@ -78,7 +85,10 @@ class RescueRig:
         self.rescue_floor = rescue_floor
         self.rescue_cue_min = rescue_cue_min
         self.profile_id = profile_id
-        (root / "config.toml").write_text(_config_toml(root, rescue_floor, rescue_cue_min), encoding="utf-8")
+        base_url = f"http://{_LOOPBACK_HOST}:{_spare_loopback_port()}"
+        (root / "config.toml").write_text(
+            _config_toml(root, base_url, rescue_floor, rescue_cue_min), encoding="utf-8"
+        )
         self._stack: ExitStack | None = None
         self._client: TestClient | None = None
 
