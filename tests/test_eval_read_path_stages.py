@@ -1,0 +1,364 @@
+"""The stage instrument must name every step of the store seam and account for it.
+
+The seam is one exact scan, but its cost is not one operation: admission, the
+face ranking, the score join, the dynamic gate, hydration and fusion each read a
+different store, and a decomposition that silently drops one of them publishes a
+budget for a read path that does not exist. So the instrument names every stage,
+the staged pass reproduces the production order step for step, and the stages
+must add up to the measured ``search`` total.
+
+The verdict is prose read by a person deciding what to build next, so it is
+pinned as arithmetic too: one time basis, the leg that actually spends the cost,
+and the ordering the owner ratified rather than an inference from one share.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from mnemoseed_local.config import RECALL_PATH_SPLIT, load_config
+from mnemoseed_local.eval import read_path_parity as parity
+from mnemoseed_local.eval import read_path_stages as stages
+from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
+from mnemoseed_local.storage.factory import build_stores
+from mnemoseed_local.storage.ports import ChunkFilter
+from mnemoseed_local.storage.score_store import ScoreUpdate
+
+_PROFILE = "default"  # the profile the record measures
+_DIM = 8
+_TOP_K = 20
+_ROWS = 6
+
+#: How much of a micro fixture's total the staged pass may leave unexplained.
+#: The residual there is the store facade's glue, not a stage, so the bound is
+#: relative to the total rather than an absolute wall time: a stage dropped from
+#: the sum would still be caught, a slow machine would not fail the run.
+_FIXTURE_RESIDUAL_SHARE = 0.4
+
+#: The gate's own terms, re-stated here so the tolerance formula is pinned.
+_SUM_TOLERANCE_FLOOR_MS = 1.0
+_SUM_TOLERANCE_SHARE = 0.05
+
+
+def _stamp(chunk_id: str) -> ChunkStamp:
+    return ChunkStamp(
+        chunk_id=chunk_id,
+        profile_id=_PROFILE,
+        text=f"body of {chunk_id}",
+        cognitive_tier=CognitiveTier.TIER_1,
+        model_id="test",
+        cues=Cues(entities=["AtlasDb"]),
+        provenance=Provenance(
+            asserted_by="capture", session_id="s1", source="capture.session", confidence=1.0
+        ),
+        decay_weight=1.0,
+        ingested_at=1.0,
+    )
+
+
+def _write_config(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text(
+        'preset = "embedded"\n'
+        f'[storage.vector]\nuri = "{(tmp_path / "chunks.lance").as_posix()}"\ndimensions={_DIM}\n'
+        f'[storage.graph]\npath = "{(tmp_path / "cortex.db").as_posix()}"\n'
+        f'[storage.meta]\npath = "{(tmp_path / "meta.db").as_posix()}"\n'
+        f'[storage.embed]\ndriver = "synthetic"\ndimension = {_DIM}\n'
+        f'[recall]\npath = "{RECALL_PATH_SPLIT}"\n',
+        encoding="utf-8",
+    )
+
+
+def _boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+    """A tiny home whose weights are current, so the gate and the hits are real."""
+    _write_config(tmp_path)
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    stores = build_stores(load_config(tmp_path / "config.toml"))
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    for index in range(_ROWS):
+        vector = [0.0] * _DIM
+        vector[index % _DIM] = 1.0
+        driver.upsert_chunk(_stamp(f"c{index}"), vector, None)
+    driver._scores.record_new(  # noqa: SLF001 - the weights the ranking joins
+        [ScoreUpdate(chunk_id=f"c{index}", decay_weight=1.0, last_reinforced=1.0) for index in range(_ROWS)]
+    )
+    driver.select_recall_path(RECALL_PATH_SPLIT)
+    return stores
+
+
+def _filter() -> ChunkFilter:
+    return ChunkFilter(profile_id=_PROFILE, min_decay=0.4, pin_min_decay=0.15, consolidated=False)
+
+
+def test_the_stages_name_every_step_and_sum_to_the_measured_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+
+    assert set(staged.stages_ms) == set(stages.STAGES)
+    assert list(staged.stages_ms) == list(stages.STAGES)
+    assert [(hit.chunk, hit.similarity) for hit in staged.hits] == [
+        (hit.chunk, hit.similarity) for hit in measured
+    ]
+    assert len(staged.hits) == _ROWS
+    assert staged.counts["gated"] == _ROWS
+    assert staged.stages_ms.keys() >= set(stages.STAGES)
+
+
+def test_the_record_carries_real_hits_and_matches_the_staged_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+
+    record = stages.measure_stores(
+        stores, rows=_ROWS, queries=2, repeats=1, probes=["body of c1", "body of c3"]
+    )
+
+    assert record["counts"]["hits"] > 0
+    assert record["counts"]["gated"] > 0
+    assert record["total"]["p50_ms"] > 1.0
+    assert record["fidelity"] == {"compared": 2, "mismatches": 0, "mismatch_example": None}
+    # The fixture's total is a few milliseconds, so its residual is the glue around
+    # the staged pass and nothing more: the claim that survives the noise is that
+    # the stages account for the bulk of the total, never that the gate passes.
+    total_p50 = float(record["total"]["p50_ms"])
+    assert record["sum_check"]["residual_p50_ms"] < total_p50
+    assert record["sum_check"]["residual_p50_ms"] <= _FIXTURE_RESIDUAL_SHARE * total_p50
+    assert record["sum_check"]["tolerance_ms"] == round(
+        max(_SUM_TOLERANCE_FLOOR_MS, _SUM_TOLERANCE_SHARE * total_p50), 3
+    )
+
+
+def test_the_sum_check_gates_the_residual_against_the_tolerance() -> None:
+    """The flag is the comparison, on a record whose numbers are known."""
+    within = stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": 900.0})
+
+    assert within["tolerance_ms"] == 45.0  # the 5% term binds on a corpus run
+    assert within["ok"] is True
+    assert within["residual_p95_ms"] == 0.4
+    assert "not the sum of the p50s" in within["metric"]
+
+    outside = stages.sum_check({"p50_ms": 2.0, "p95_ms": 3.0}, {"p50_ms": 20.0})
+
+    assert outside["tolerance_ms"] == _SUM_TOLERANCE_FLOOR_MS  # the floor binds here
+    assert outside["ok"] is False
+
+    negative = stages.sum_check({"p50_ms": -2.0, "p95_ms": -3.0}, {"p50_ms": 20.0})
+
+    assert negative["residual_p50_ms"] == -2.0
+    assert negative["ok"] is False  # the sign is not a pass
+
+    skewed = stages.sum_check({"p50_ms": 0.1, "p95_ms": 5.0}, {"p50_ms": 900.0})
+
+    assert skewed["residual_p95_ms"] == 5.0  # the tail is its own number, not a copy of the p50
+    assert skewed["residual_p50_ms"] == 0.1
+
+
+def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
+    """A hand-built record complete enough for the verdict and the Markdown."""
+    stage_order = list(stages.STAGES)
+    total_mean = sum(values["mean_ms"] for values in stage_values.values())
+    total_p50 = 190.0
+    return {
+        "generated_at": "2026-12-07T00-00-00Z",
+        "home": "C:/tmp/copy",
+        "vector_uri": "C:/tmp/copy/chunks.lance",
+        "profile_id": "default",
+        "top_k": 20,
+        "queries": 2,
+        "probes": 2,
+        "repeats": 1,
+        "samples": 2,
+        "rows": _ROWS,
+        "us_per_row_store_search": 1.0,
+        "corpus": {
+            "rows": _ROWS,
+            "table_version": 1,
+            "vector_schema_version": 2,
+            "score_columns_present": [],
+            "score_rows": _ROWS,
+            "seed_state": "complete",
+        },
+        "face": {"build_s": 0.1, "rows": _ROWS, "vectors_mib": 0.1},
+        "stage_order": stage_order,
+        "stages": {
+            name: {
+                **value,
+                "n": 2,
+                "share_of_total_mean": value["mean_ms"] / total_mean,
+                "share_of_total_p50": value["p50_ms"] / total_p50,
+            }
+            for name, value in stage_values.items()
+        },
+        "total": {
+            "n": 2,
+            "mean_ms": total_mean,
+            "p50_ms": total_p50,
+            "p95_ms": 191.0,
+            "min_ms": 189.0,
+            "max_ms": 191.0,
+        },
+        "residual": {"n": 2, "p50_ms": 0.3, "p95_ms": 0.4, "min_ms": 0.1, "max_ms": 0.5},
+        "sum_check": stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": total_p50}),
+        "counts": {
+            "admitted_ids": _ROWS,
+            "scored": _ROWS,
+            "gated": _ROWS,
+            "candidates": _ROWS,
+            "hits": _ROWS,
+        },
+        "fidelity": {"compared": 2, "mismatches": 0, "mismatch_example": None},
+        "face_probe_ms": 1.0,
+        "disclosures": ["a disclosure the record carries"],
+    }
+
+
+def test_the_verdict_states_the_dominant_stage_on_one_time_basis() -> None:
+    """A mean share must never be printed against a p50 total."""
+    stages_in = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    stages_in["hydrate"] = {"mean_ms": 123.4, "p50_ms": 111.1, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    record = _record(stages_in)
+
+    verdict = stages._verdict(record)  # noqa: SLF001 - the record's prose is the unit
+    statement = str(verdict["statement"])
+
+    assert verdict["largest_leg"]["stage"] == "hydrate"
+    assert "123.4 ms of the 129.4 ms mean" in statement
+    assert "111.1 ms of the 190.0 ms p50" in statement
+    assert "123.4 ms of the 190.0 ms p50" not in statement
+
+
+def test_the_implication_names_the_largest_leg_and_keeps_the_ratified_order() -> None:
+    compacted = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    compacted["score_join"] = {"mean_ms": 33.0, "p50_ms": 33.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    compacted["face_rank"] = {"mean_ms": 20.0, "p50_ms": 20.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    compacted["hydrate"] = {"mean_ms": 20.0, "p50_ms": 20.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    compacted["admit"] = {"mean_ms": 12.0, "p50_ms": 12.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    record = _record(compacted)
+
+    verdict = stages._verdict(record)  # noqa: SLF001
+    implication = str(verdict["implication"])
+
+    assert verdict["largest_leg"]["stage"] == "score_join"
+    assert verdict["no_single_leg"] is True
+    assert "score_join" in implication
+    assert implication.index("S5e") < implication.index("S5d")
+    assert "band cache (S5d) is the main course" not in implication
+    assert "S5e alone would not move the seam" not in implication
+    assert "band" in implication
+
+
+def test_the_implication_says_compaction_when_hydration_dominates() -> None:
+    uncompacted = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    uncompacted["hydrate"] = {"mean_ms": 56.0, "p50_ms": 56.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    uncompacted["admit"] = {"mean_ms": 23.0, "p50_ms": 23.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    uncompacted["score_join"] = {"mean_ms": 9.0, "p50_ms": 9.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    record = _record(uncompacted)
+
+    verdict = stages._verdict(record)  # noqa: SLF001
+    implication = str(verdict["implication"])
+
+    assert verdict["largest_leg"]["stage"] == "hydrate"
+    assert verdict["no_single_leg"] is False
+    assert "compaction" in implication
+    assert implication.index("S5e") < implication.index("S5d")
+
+
+def test_a_stamp_drift_is_a_fidelity_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A staged-only field drift must not pass as a match."""
+    stores = _boot(tmp_path, monkeypatch)
+    real = stages.staged_search
+
+    def drifted(*args: object, **kwargs: object) -> stages.StagedSearch:
+        staged = real(*args, **kwargs)  # type: ignore[arg-type]
+        hits = list(staged.hits)
+        if hits:
+            first = hits[0]
+            hits[0] = dataclasses.replace(
+                first, chunk=first.chunk.model_copy(update={"text": f"{first.chunk.text} drifted"})
+            )
+        return dataclasses.replace(staged, hits=tuple(hits))
+
+    monkeypatch.setattr(stages, "staged_search", drifted)
+    record = stages.measure_stores(stores, rows=_ROWS, queries=1, repeats=1, probes=["body of c1"])
+
+    assert record["fidelity"]["compared"] == 1
+    assert record["fidelity"]["mismatches"] == 1
+    example = record["fidelity"]["mismatch_example"]
+    assert example is not None
+    assert example["kind"] == "stamp"
+    assert "text" in example["fields"]
+
+
+def test_the_markdown_carries_the_verdict_the_shares_and_the_tail_note() -> None:
+    """A rendered record is read by a person: its keys have to survive the render."""
+    values = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    values["hydrate"] = {"mean_ms": 56.0, "p50_ms": 56.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    record = _record(values)
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    assert "| share p50 | share mean |" in markdown
+    assert "- LARGEST LEG: **hydrate** (mean basis)" in markdown
+    assert "- tail: the p95 is reported, not gated" in markdown
+    assert "| **total (search)** |" in markdown
+    assert "not the sum of the stage p50s" in markdown
+
+
+def test_the_installed_home_is_refused_by_name() -> None:
+    with pytest.raises(RuntimeError, match="installed runtime"):
+        parity.refuse_installed_home(Path.home() / ".mnemoseed-local")
+
+
+def test_a_copy_that_carries_daemon_markers_is_accepted_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A copy of a serving home carries its boot markers and is still a copy."""
+    home = tmp_path / "copy"
+    home.mkdir()
+    for marker in ("endpoint.json", "daemon.coordination.lock", "daemon.log"):
+        (home / marker).write_text("boot", encoding="utf-8")
+    (home / "chunks.lance").mkdir()
+
+    with caplog.at_level("WARNING", logger="mnemoseed_local.eval.read_path_parity"):
+        resolved = parity.refuse_installed_home(home)
+
+    assert resolved == home.resolve()
+    assert any("copy of a daemon-owned home" in record.message for record in caplog.records)
+
+
+def test_the_installed_runtime_is_refused_before_its_config_is_rewritten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal has to happen before the write it protects."""
+    written: list[Path] = []
+    monkeypatch.setattr(stages, "_write_config", lambda home, path: written.append(home))
+    installed = Path.home() / ".mnemoseed-local"
+
+    with pytest.raises(RuntimeError, match="installed runtime"):
+        stages.run(installed, queries=1, repeats=1)
+
+    with pytest.raises(RuntimeError, match="installed runtime"):
+        stages.run(installed / "nested", queries=1, repeats=1)
+
+    assert written == []
