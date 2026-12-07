@@ -64,13 +64,17 @@ def test_the_probe_compacts_and_proves_the_content_survived(tmp_path: Path) -> N
     assert record["rows_preserved"] == 5
 
 
-def test_the_probe_refuses_a_home_that_is_not_a_copy(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
-    (home / "endpoint.json").write_text('{"port": 1}', encoding="utf-8")
+def test_the_probe_measures_a_copy_that_carries_daemon_markers(tmp_path: Path) -> None:
+    """A copy of a serving home carries its boot markers and is still a copy."""
+    home = _home(tmp_path)
+    for marker in ("endpoint.json", "daemon.coordination.lock", "daemon.log"):
+        (home / marker).write_text("boot", encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="daemon"):
-        compaction_probe.probe(home)
+    record = compaction_probe.probe(home)
+
+    assert record["error"] is None
+    assert record["content_identical"] is True
+    assert record["rows_preserved"] == 5
 
 
 def test_the_probe_refuses_the_installed_runtime() -> None:

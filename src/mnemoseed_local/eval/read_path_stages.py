@@ -88,26 +88,17 @@ _FACE_PROBE_SAMPLES = 7
 
 @dataclass(frozen=True)
 class StagedSearch:
-    """One staged pass: the per-stage milliseconds, its total, and its hits."""
+    """One staged pass: the per-stage milliseconds, its span, and its hits.
+
+    The span is the frame around the stage marks, so it cannot disagree with their
+    sum; the accounting that matters compares this pass with the separately timed
+    ``search`` and lives in the record's ``sum_check``.
+    """
 
     stages_ms: dict[str, float]
     total_ms: float
     hits: tuple[SearchHit, ...]
     counts: dict[str, int]
-
-    @property
-    def staged_ms(self) -> float:
-        return sum(self.stages_ms.values())
-
-    @property
-    def residual_ms(self) -> float:
-        return self.total_ms - self.staged_ms
-
-    def tolerance_ms(self) -> float:
-        return max(_SUM_TOLERANCE_FLOOR_MS, _SUM_TOLERANCE_SHARE * self.total_ms)
-
-    def within_tolerance(self) -> bool:
-        return abs(self.residual_ms) <= self.tolerance_ms()
 
 
 def staged_search(
@@ -326,7 +317,6 @@ def measure_stores(
     for stats in stage_stats.values():
         stats["share_of_total_p50"] = round(float(stats["p50_ms"]) / total_p50, 4) if total_p50 else 0.0
         stats["share_of_total_mean"] = round(float(stats["mean_ms"]) / total_mean, 4) if total_mean else 0.0
-    dominant = max(STAGES, key=lambda name: float(stage_stats[name]["mean_ms"]))
     return {
         "profile_id": _PROFILE,
         "top_k": top_k,
@@ -345,7 +335,6 @@ def measure_stores(
             key: int(statistics.median([entry[key] for entry in counts]))
             for key in ("admitted_ids", "scored", "gated", "candidates", "hits")
         },
-        "dominant_stage": dominant,
         "face_probe_ms": _face_probe_ms(driver),
         "fidelity": fidelity,
     }
@@ -442,9 +431,10 @@ _DISCLOSURES: tuple[str, ...] = (
     "(see select_probes), embedded once per probe and reused across repeats; the window is not the "
     "whole corpus, and embedding is outside the store seam and is not part of any stage.",
     "the run rewrites the given home's config.toml with this instrument's template before it "
-    "measures, so it refuses the installed runtime and a daemon-owned home by name first. It "
-    "touches no store: the write side is not exercised, so no recall reinforces its hits and the "
-    "weights do not move between repeats. Never port 7788.",
+    "measures, so the installed runtime and anything under it are refused first; a home carrying a "
+    "daemon's boot markers (a copy does by construction) is measured with a warning. It touches no "
+    "store: the write side is not exercised, so no recall reinforces its hits and the weights do "
+    "not move between repeats. Never port 7788.",
 )
 
 
@@ -454,6 +444,8 @@ def _verdict(record: dict[str, Any]) -> dict[str, Any]:
     Every number in the sentence comes from one basis (the mean), and the order
     the implication states is the owner-ratified one rather than a reading of a
     single share: compaction first, then the weight array, then the band cache.
+    ``largest_leg`` is the only key carrying the leg, so a reader cannot read a
+    stale "dominant" naming from the record.
     """
     names = list(record["stage_order"])
     means = {name: float(record["stages"][name]["mean_ms"]) for name in names}
@@ -496,7 +488,6 @@ def _verdict(record: dict[str, Any]) -> dict[str, Any]:
         )
     return {
         "basis": "mean",
-        "dominant_stage": largest,
         "dominant_share_of_total_mean": round(shares[largest], 4),
         "largest_leg": {"stage": largest, "share_of_total_mean": round(shares[largest], 4)},
         "no_single_leg": no_single_leg,

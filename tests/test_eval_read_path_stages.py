@@ -109,7 +109,7 @@ def test_the_stages_name_every_step_and_sum_to_the_measured_total(
     ]
     assert len(staged.hits) == _ROWS
     assert staged.counts["gated"] == _ROWS
-    assert staged.within_tolerance(), staged.stages_ms
+    assert staged.stages_ms.keys() >= set(stages.STAGES)
 
 
 def test_the_record_carries_real_hits_and_matches_the_staged_pass(
@@ -150,19 +150,73 @@ def test_the_sum_check_gates_the_residual_against_the_tolerance() -> None:
     assert outside["tolerance_ms"] == _SUM_TOLERANCE_FLOOR_MS  # the floor binds here
     assert outside["ok"] is False
 
+    negative = stages.sum_check({"p50_ms": -2.0, "p95_ms": -3.0}, {"p50_ms": 20.0})
+
+    assert negative["residual_p50_ms"] == -2.0
+    assert negative["ok"] is False  # the sign is not a pass
+
+    skewed = stages.sum_check({"p50_ms": 0.1, "p95_ms": 5.0}, {"p50_ms": 900.0})
+
+    assert skewed["residual_p95_ms"] == 5.0  # the tail is its own number, not a copy of the p50
+    assert skewed["residual_p50_ms"] == 0.1
+
 
 def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
-    """A hand-built record: every stage carries its own mean and p50."""
+    """A hand-built record complete enough for the verdict and the Markdown."""
     stage_order = list(stages.STAGES)
     total_mean = sum(values["mean_ms"] for values in stage_values.values())
+    total_p50 = 190.0
     return {
+        "generated_at": "2026-12-07T00-00-00Z",
+        "home": "C:/tmp/copy",
+        "vector_uri": "C:/tmp/copy/chunks.lance",
+        "profile_id": "default",
+        "top_k": 20,
+        "queries": 2,
+        "probes": 2,
+        "repeats": 1,
+        "samples": 2,
+        "rows": _ROWS,
+        "us_per_row_store_search": 1.0,
+        "corpus": {
+            "rows": _ROWS,
+            "table_version": 1,
+            "vector_schema_version": 2,
+            "score_columns_present": [],
+            "score_rows": _ROWS,
+            "seed_state": "complete",
+        },
+        "face": {"build_s": 0.1, "rows": _ROWS, "vectors_mib": 0.1},
         "stage_order": stage_order,
         "stages": {
-            name: {**stage_values[name], "share_of_total_mean": stage_values[name]["mean_ms"] / total_mean}
-            for name in stage_order
+            name: {
+                **value,
+                "n": 2,
+                "share_of_total_mean": value["mean_ms"] / total_mean,
+                "share_of_total_p50": value["p50_ms"] / total_p50,
+            }
+            for name, value in stage_values.items()
         },
-        "total": {"mean_ms": total_mean, "p50_ms": 190.0},
-        "dominant_stage": max(stage_order, key=lambda name: stage_values[name]["mean_ms"]),
+        "total": {
+            "n": 2,
+            "mean_ms": total_mean,
+            "p50_ms": total_p50,
+            "p95_ms": 191.0,
+            "min_ms": 189.0,
+            "max_ms": 191.0,
+        },
+        "residual": {"n": 2, "p50_ms": 0.3, "p95_ms": 0.4, "min_ms": 0.1, "max_ms": 0.5},
+        "sum_check": stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": total_p50}),
+        "counts": {
+            "admitted_ids": _ROWS,
+            "scored": _ROWS,
+            "gated": _ROWS,
+            "candidates": _ROWS,
+            "hits": _ROWS,
+        },
+        "fidelity": {"compared": 2, "mismatches": 0, "mismatch_example": None},
+        "face_probe_ms": 1.0,
+        "disclosures": ["a disclosure the record carries"],
     }
 
 
@@ -178,7 +232,7 @@ def test_the_verdict_states_the_dominant_stage_on_one_time_basis() -> None:
     verdict = stages._verdict(record)  # noqa: SLF001 - the record's prose is the unit
     statement = str(verdict["statement"])
 
-    assert verdict["dominant_stage"] == "hydrate"
+    assert verdict["largest_leg"]["stage"] == "hydrate"
     assert "123.4 ms of the 129.4 ms mean" in statement
     assert "111.1 ms of the 190.0 ms p50" in statement
     assert "123.4 ms of the 190.0 ms p50" not in statement
@@ -194,7 +248,6 @@ def test_the_implication_names_the_largest_leg_and_keeps_the_ratified_order() ->
     compacted["hydrate"] = {"mean_ms": 20.0, "p50_ms": 20.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
     compacted["admit"] = {"mean_ms": 12.0, "p50_ms": 12.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
     record = _record(compacted)
-    record["dominant_stage"] = "score_join"
 
     verdict = stages._verdict(record)  # noqa: SLF001
     implication = str(verdict["implication"])
@@ -217,7 +270,6 @@ def test_the_implication_says_compaction_when_hydration_dominates() -> None:
     uncompacted["admit"] = {"mean_ms": 23.0, "p50_ms": 23.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
     uncompacted["score_join"] = {"mean_ms": 9.0, "p50_ms": 9.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
     record = _record(uncompacted)
-    record["dominant_stage"] = "hydrate"
 
     verdict = stages._verdict(record)  # noqa: SLF001
     implication = str(verdict["implication"])
@@ -248,7 +300,29 @@ def test_a_stamp_drift_is_a_fidelity_mismatch(tmp_path: Path, monkeypatch: pytes
 
     assert record["fidelity"]["compared"] == 1
     assert record["fidelity"]["mismatches"] == 1
-    assert record["fidelity"]["mismatch_example"] is not None
+    example = record["fidelity"]["mismatch_example"]
+    assert example is not None
+    assert example["kind"] == "stamp"
+    assert "text" in example["fields"]
+
+
+def test_the_markdown_carries_the_verdict_the_shares_and_the_tail_note() -> None:
+    """A rendered record is read by a person: its keys have to survive the render."""
+    values = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    values["hydrate"] = {"mean_ms": 56.0, "p50_ms": 56.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+    record = _record(values)
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    assert "| share p50 | share mean |" in markdown
+    assert "- LARGEST LEG: **hydrate** (mean basis)" in markdown
+    assert "- tail: the p95 is reported, not gated" in markdown
+    assert "| **total (search)** |" in markdown
+    assert "not the sum of the stage p50s" in markdown
 
 
 def test_the_installed_home_is_refused_by_name() -> None:
@@ -256,19 +330,35 @@ def test_the_installed_home_is_refused_by_name() -> None:
         parity.refuse_installed_home(Path.home() / ".mnemoseed-local")
 
 
-def test_a_daemon_owned_home_is_refused_before_its_config_is_rewritten(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_copy_that_carries_daemon_markers_is_accepted_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Measuring must not overwrite a live instance's config on the way in."""
-    home = tmp_path / "home"
+    """A copy of a serving home carries its boot markers and is still a copy."""
+    home = tmp_path / "copy"
     home.mkdir()
-    (home / "endpoint.json").write_text('{"port": 1}', encoding="utf-8")
-    sentinel = 'preset = "embedded"\n# operator config\n'
-    (home / "config.toml").write_text(sentinel, encoding="utf-8")
+    for marker in ("endpoint.json", "daemon.coordination.lock", "daemon.log"):
+        (home / marker).write_text("boot", encoding="utf-8")
     (home / "chunks.lance").mkdir()
-    monkeypatch.delenv("STORAGE_MODE", raising=False)
 
-    with pytest.raises(RuntimeError, match="daemon"):
-        stages.run(home, queries=1, repeats=1)
+    with caplog.at_level("WARNING", logger="mnemoseed_local.eval.read_path_parity"):
+        resolved = parity.refuse_installed_home(home)
 
-    assert (home / "config.toml").read_text(encoding="utf-8") == sentinel
+    assert resolved == home.resolve()
+    assert any("copy of a daemon-owned home" in record.message for record in caplog.records)
+
+
+def test_the_installed_runtime_is_refused_before_its_config_is_rewritten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal has to happen before the write it protects."""
+    written: list[Path] = []
+    monkeypatch.setattr(stages, "_write_config", lambda home, path: written.append(home))
+    installed = Path.home() / ".mnemoseed-local"
+
+    with pytest.raises(RuntimeError, match="installed runtime"):
+        stages.run(installed, queries=1, repeats=1)
+
+    with pytest.raises(RuntimeError, match="installed runtime"):
+        stages.run(installed / "nested", queries=1, repeats=1)
+
+    assert written == []

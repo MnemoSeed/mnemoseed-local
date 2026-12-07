@@ -13,7 +13,9 @@ consider.
 The synthetic tables are a fresh temp home each run: the real schema, a dim-64
 dense vector and none of the content columns, which is all an id projection scan
 can read. Nothing here writes to a corpus copy's dataset or to the installed
-runtime.
+runtime: the installed runtime and anything under it are refused by name first,
+and a home carrying a daemon's boot markers is measured with a warning, because a
+copy of a serving home carries them by construction.
 
 Command line: ``python -m mnemoseed_local.eval.admission_walk --home <copy>
 --synthetic 170000 300000 --out eval``.
@@ -635,7 +637,9 @@ def render_markdown(record: dict[str, Any]) -> str:
     verdict = record["verdict"]
     append("## Verdict")
     append("")
-    append(f"- shape: **{verdict['shape']}** (worst exponent {verdict['worst_exponent']})")
+    shape = verdict["shape"] or "not measured"
+    exponent = "" if verdict["worst_exponent"] is None else f" (worst exponent {verdict['worst_exponent']})"
+    append(f"- shape: **{shape}**{exponent}")
     append(f"- {verdict['statement']}")
     if verdict["page_size_risk"] is not None:
         append(f"- {verdict['page_size_risk']['statement']}")

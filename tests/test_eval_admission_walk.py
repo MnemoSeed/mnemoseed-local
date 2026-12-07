@@ -169,6 +169,11 @@ def test_a_single_scale_record_claims_no_growth_and_no_projection() -> None:
     assert record["verdict"]["page_size_risk"] is None
     assert "not measured" in record["verdict"]["statement"]
 
+    markdown = walk_mod.render_markdown(record)
+    shape_line = next(line for line in markdown.splitlines() if line.startswith("- shape:"))
+    assert shape_line == "- shape: **not measured**"
+    assert "None" not in shape_line
+
 
 def test_a_two_scale_record_projects_from_the_measured_page_fit() -> None:
     """The projection is the fitted per-offset line, not a count of full scans."""

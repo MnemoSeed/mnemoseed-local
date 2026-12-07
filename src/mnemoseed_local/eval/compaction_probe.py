@@ -13,7 +13,9 @@ the ordered-id digest of the rows on both sides, so the result is reproducible
 without trusting this record.
 
 Nothing here is a product behavior: the probe compacts a copy, refuses the
-installed runtime and a daemon-owned home by name, and never touches port 7788.
+installed runtime and anything under it by name, warns when the copy carries a
+daemon's boot markers (a copy of a serving home does), and never touches port
+7788.
 
 Command line: ``python -m mnemoseed_local.eval.compaction_probe --home <copy>
 --out eval``.
@@ -133,6 +135,8 @@ def probe(
         "disclosures": [
             "the probe compacts the given copy with one optimize() call whose retention window is"
             " wider than any version it holds, so no version is pruned and nothing is deleted",
+            "the copy may carry a daemon's boot markers: it is a copy of a serving home, so they"
+            " are recorded as a warning, not a refusal",
             "compaction rewrites the fragment layout: the logical rows, their ids and their order"
             " are compared before and after, and a moved row fails the record",
             "the live shape is the version a read walks; data_files and version_manifests count"

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import statistics
 import sys
@@ -121,17 +122,21 @@ def load_home_config(home: Path) -> Any:
     return config_module.load_config()
 
 
-#: Files a booted daemon leaves in the home it owns.
+#: Files a booted home leaves behind. A copy of a serving or crashed home carries
+#: them by construction and is still the corpus shape every rig measures, so they
+#: warn rather than refuse (the same shape ``corpus_baseline`` blesses).
 _DAEMON_MARKERS: tuple[str, ...] = ("endpoint.json", "daemon.coordination.lock")
+
+logger = logging.getLogger(__name__)
 
 
 def refuse_installed_home(home: Path) -> Path:
-    """Refuse a home that is the installed runtime or that a booted daemon owns.
+    """Refuse the installed runtime; warn about a home a daemon has written to.
 
-    The instruments rewrite the config of the home they measure, so pointing one
-    at the installed runtime would overwrite the operator's config, and pointing
-    it at a running daemon's home would rewrite a live instance's config while it
-    serves. Both are refused before anything is written.
+    The instruments rewrite the config of the home they measure, so the installed
+    runtime and anything under it are refused before anything is written. A copied
+    home carries the daemon's boot markers by construction — it is a copy of a
+    serving or crashed instance — so those only warn.
     """
     resolved = Path(home).resolve()
     installed = (Path.home() / ".mnemoseed-local").resolve()
@@ -139,7 +144,12 @@ def refuse_installed_home(home: Path) -> Path:
         raise RuntimeError(f"refusing to measure {resolved}: that is the installed runtime")
     for marker in _DAEMON_MARKERS:
         if (resolved / marker).exists():
-            raise RuntimeError(f"refusing to measure {resolved}: it carries {marker}, so a daemon owns it")
+            logger.warning(
+                "measuring %s: it carries %s, so it is a copy of a daemon-owned home",
+                resolved,
+                marker,
+            )
+            break
     return resolved
 
 
