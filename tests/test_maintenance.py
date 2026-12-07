@@ -560,24 +560,47 @@ def test_healthz_serves_the_cached_state_and_never_measures(
     assert body["maintenance"]["fragments_after"] is not None
 
 
-def test_the_health_block_adds_no_measurable_cost_on_a_fragmented_home(tmp_path: Path) -> None:
-    """The block rides the existing health surface instead of adding a scan."""
+#: The cached snapshot is a mapping read over one small JSON file: a per-request
+#: measurement costs hundreds of milliseconds on a fragmented home, so the
+#: budget is generous against the read and still far below any scan.
+_MAINTENANCE_READ_P50_MS = 1.0
+#: A catastrophic bound on the whole endpoint: a runner can be slow, a
+#: per-request measurement cannot hide behind that.
+_HEALTHZ_CEILING_MS = 100.0
+
+
+def test_the_health_block_is_a_cheap_cache_read_on_a_fragmented_home(tmp_path: Path) -> None:
+    """The zero-measurement spy is the real guard; this pins what the block costs.
+
+    ``/health`` is not a usable baseline for this block: ``/healthz`` already
+    pays the score coverage and the other boot-time blocks, and on a fragmented
+    dataset that is most of the response, so the difference between the two
+    endpoints measures the whole payload rather than the maintenance read. Two
+    confound-free bounds replace it: the cached property the handler calls is a
+    mapping read, and the endpoint stays far below the cost a per-request
+    measurement would add, whatever else the runner is doing.
+    """
     _write_config(tmp_path)
     store, scores = _fragment(tmp_path)
     store.maintain()
+    cached = store.maintenance_state()
     scores.close()
 
     with auth_support.boot(tmp_path) as client:
+        stores = client.app.state.stores
         for _ in range(3):
-            client.get("/healthz")
-            client.get("/health")
-        baseline_ms = _p50_ms(client, "/health")
-        with_block_ms = _p50_ms(client, "/healthz")
+            cached_read = stores.maintenance
+        reads = []
+        for _ in range(50):
+            started = time.perf_counter()
+            block = stores.maintenance
+            reads.append((time.perf_counter() - started) * 1000.0)
+        assert block == cached_read == cached.as_dict(), "the handler reads the cached snapshot"
+        served_ms = _p50_ms(client, "/healthz")
 
-    assert with_block_ms - baseline_ms <= 5.0, (
-        f"the maintenance block added {with_block_ms - baseline_ms:.2f} ms"
-        f" ({baseline_ms:.2f} -> {with_block_ms:.2f} ms)"
-    )
+    read_ms = statistics.median(reads)
+    assert read_ms < _MAINTENANCE_READ_P50_MS, f"the cached read took {read_ms:.3f} ms"
+    assert served_ms < _HEALTHZ_CEILING_MS, f"/healthz served in {served_ms:.1f} ms"
 
 
 # ------------------------------------------------------------------ the verbs
