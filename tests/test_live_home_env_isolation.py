@@ -124,18 +124,41 @@ def test_restoring_the_home_twice_keeps_the_value_the_first_call_handed_back(
     assert os.environ["MNEMOSEED_LOCAL_HOME"] == handed_back
 
 
+def test_restoring_the_home_rebinds_the_config_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hand-back restores the environment and the binding together."""
+    spare = str(tmp_path / "spare-home")
+    stale = tmp_path / "default-home"
+    monkeypatch.setenv("MNEMOSEED_LOCAL_HOME", str(tmp_path / "stale-home"))
+    monkeypatch.setattr(_live_home, "_taken", spare)
+    monkeypatch.setattr(config_module, "CONFIG_DIR", stale)
+    monkeypatch.setattr(config_module, "CONFIG_PATH", stale / "config.toml")
+
+    restore_live_home()
+
+    assert os.environ["MNEMOSEED_LOCAL_HOME"] == spare
+    assert config_module.CONFIG_DIR == Path(spare)
+    assert config_module.CONFIG_PATH == Path(spare) / "config.toml"
+
+
 def test_restoring_without_a_record_leaves_the_environment_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A session that took nothing out of the environment puts nothing into it."""
     external = str(tmp_path / "external-home")
+    pinned = tmp_path / "pinned-home"
     monkeypatch.setenv("MNEMOSEED_LOCAL_HOME", external)
     monkeypatch.setattr(_live_home, "_taken", None)
+    monkeypatch.setattr(config_module, "CONFIG_DIR", pinned)
+    monkeypatch.setattr(config_module, "CONFIG_PATH", pinned / "config.toml")
 
     restore_live_home()
 
     assert os.environ["MNEMOSEED_LOCAL_HOME"] == external
     assert taken_live_home() is None
+    assert config_module.CONFIG_DIR == pinned
+    assert config_module.CONFIG_PATH == pinned / "config.toml"
 
 
 def test_an_unpinned_test_sees_both_resolved_home_paths_under_the_temp_root(
