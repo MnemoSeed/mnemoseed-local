@@ -792,17 +792,16 @@ def cmd_maintain(args: argparse.Namespace) -> int:
     ``--status`` refreshes the cached snapshot from the dataset and prints it: a
     measurement is a read, so it needs neither the daemon nor a lock. ``--compact``
     rewrites the dataset's fragments, so it takes the gate ``migrate`` takes —
-    it refuses while the daemon answers ``/healthz``, and holds the daemon
-    transition lock so no daemon can start underneath it.
+    the service must be off, and a liveness probe that cannot rule a daemon out
+    refuses too — and it holds the daemon transition lock for the whole run.
     """
     return _maintain_status() if args.status else _maintain_compact(args)
 
 
-def _maintenance_store() -> Any | None:
-    """The vector driver this home is configured with, opened for maintenance."""
+def _maintenance_target() -> tuple[Any, str] | None:
+    """The vector instance's config and the dataset directory it resolves to."""
     from mnemoseed_local.config import DEFAULT_INSTANCE
-    from mnemoseed_local.storage.ports import StorageError
-    from mnemoseed_local.storage.registry import DRIVER_REGISTRIES
+    from mnemoseed_local.storage.drivers.lancedb_embedded import dataset_uri
 
     try:
         config = load_config()
@@ -813,6 +812,15 @@ def _maintenance_store() -> Any | None:
     if spec is None:
         print("error: the config declares no vector instance named 'main'", file=sys.stderr)
         return None
+    uri = spec.params.get("uri")
+    return spec, dataset_uri(uri if isinstance(uri, str) else None)
+
+
+def _maintenance_store(spec: Any) -> Any | None:
+    """The vector driver this home is configured with, opened for maintenance."""
+    from mnemoseed_local.storage.ports import StorageError
+    from mnemoseed_local.storage.registry import DRIVER_REGISTRIES
+
     try:
         return DRIVER_REGISTRIES["vector"].build(spec.driver, spec.params)
     except StorageError as exc:
@@ -821,7 +829,21 @@ def _maintenance_store() -> Any | None:
 
 
 def _maintain_status() -> int:
-    store = _maintenance_store()
+    """Print the snapshot, refreshing it from the dataset first.
+
+    A home that has never written a chunk has nothing to measure — and asking
+    the store would create the dataset it was asked about — so it says so and
+    leaves the home alone.
+    """
+    target = _maintenance_target()
+    if target is None:
+        return 1
+    spec, uri = target
+    if not Path(uri).exists():
+        print(f"maintenance state: {uri}")
+        print(f"  no dataset yet: nothing has been written to {uri}")
+        return 0
+    store = _maintenance_store(spec)
     if store is None:
         return 1
     refresh = getattr(store, "refresh_maintenance_state", None)
@@ -847,14 +869,15 @@ def _maintain_compact(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     try:
-        if _daemon_answering(args):
-            print(
-                "error: the daemon is running; run 'mnemoseed-local off' first"
-                " (the compaction rewrites the dataset under the daemon's own writer)",
-                file=sys.stderr,
-            )
+        refusal = _refusal(args)
+        if refusal is not None:
+            print(f"error: {refusal}", file=sys.stderr)
             return 1
-        store = _maintenance_store()
+        target = _maintenance_target()
+        if target is None:
+            return 1
+        spec, _ = target
+        store = _maintenance_store(spec)
         if store is None:
             return 1
         compact = getattr(store, "maintain", None)
@@ -865,7 +888,7 @@ def _maintain_compact(args: argparse.Namespace) -> int:
             )
             return 1
         result: MaintenanceResult = compact(lock_timeout_s=_MAINTAIN_LOCK_TIMEOUT_S)
-        if result.status.value != "done":
+        if result.state.blocked_reason is not None:
             print(
                 f"error: the dataset was not compacted ({result.state.blocked_reason})",
                 file=sys.stderr,
@@ -882,20 +905,76 @@ def _maintain_compact(args: argparse.Namespace) -> int:
                 ("wall time:", f"{result.state.last_compact_s:.3f} s"),
             )
         )
+        if not result.cached:
+            print(
+                "note: the maintenance snapshot could not be written, so /healthz keeps the"
+                " previous one; the compaction itself is done",
+                file=sys.stderr,
+            )
         return 0
     finally:
         lock.release()
 
 
-def _daemon_answering(args: argparse.Namespace) -> bool:
-    """True while a daemon answers ``/healthz`` — the running signal."""
+def _refusal(args: argparse.Namespace) -> str | None:
+    """Why the attended compaction may not run now, or ``None`` when it may.
+
+    Both halves fail closed. The service's own off state is the operator's
+    statement that nothing is serving the dataset — the same gate ``migrate``
+    takes — and the liveness probe may only ever refuse: a probe that answers,
+    or one that cannot rule a daemon out, leaves the dataset untouched. Reading
+    an unknown state as "no daemon" is how a rewrite lands under a live writer.
+    """
+    from mnemoseed_local.daemon_state import is_disabled
+
+    if not is_disabled():
+        return (
+            "the memory service is on; run 'mnemoseed-local off' first"
+            " (the compaction rewrites the dataset under the daemon's own writer)"
+        )
+    answering = _daemon_probe(args)
+    if answering is True:
+        return (
+            "the daemon is still running; run 'mnemoseed-local off' and wait for it to stop"
+            " (the compaction rewrites the dataset under the daemon's own writer)"
+        )
+    if answering is None:
+        return (
+            "the daemon's state could not be read, so it cannot be ruled out;"
+            " run 'mnemoseed-local off' and retry"
+        )
+    return None
+
+
+def _daemon_probe(args: argparse.Namespace) -> bool | None:
+    """Whether a daemon answers ``/healthz``: ``None`` when that is unknown.
+
+    The decision comes from the endpoint record, not from dialing: on this
+    platform a closed loopback port is silently dropped and reads exactly like a
+    hung daemon, so a socket cannot distinguish "nothing is there" from "it is
+    too busy to answer". The record can — it is written at boot and removed on
+    shutdown, and it carries the daemon's pid — which is why "nothing is
+    recorded as running here" is a definite answer while a record that will not
+    verify is not.
+    """
+    from mnemoseed_local.endpoint import NoLiveEndpointError, StaleEndpointError
     from mnemoseed_local.rest_client import resolve_client
 
     try:
         client = resolve_client(args)
-    except Exception:
+    except NoLiveEndpointError:
         return False
-    return _daemon_reachable(_probe_client(client))
+    except StaleEndpointError:
+        # A record exists and does not verify: the daemon may be busy, or
+        # something else may be serving the address.
+        return None
+    except Exception:
+        return None
+    try:
+        _probe_client(client).get("/healthz")
+    except Exception:
+        return None
+    return True
 
 
 def _changed(start: int | None, after: int | None, render: Callable[[int | None], str]) -> str:

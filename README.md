@@ -131,6 +131,28 @@ is the current state, the snapshot is the bytes at the moment of the rebuild.
 To roll back by hand: stop the daemon, delete `chunks.lance`, and copy
 `migration-snapshot/chunks.lance` back into its place.
 
+## Storage compaction
+
+Ingest leaves the chunk table as many small fragments plus the tombstones of
+deleted rows, and every scan pays for that shape. `mnemoseed-local maintain`
+reports and rewrites it:
+
+- `mnemoseed-local maintain --status` prints the shape you would rewrite —
+  fragments, retained versions, live bytes, tombstones — and records it for
+  `/healthz` (the `maintenance` block). It is a read: no daemon, no lock, and a
+  home that has never written a chunk simply reports that there is no dataset.
+- `mnemoseed-local maintain --compact` merges the fragments in place. Run
+  `mnemoseed-local off` first: the verb refuses while the memory service is on,
+  while the daemon still answers `/healthz`, and whenever it cannot rule a
+  daemon out. It holds the start/stop transition lock for the whole run.
+
+Compaction is **non-destructive**: it rewrites fragments and drops nothing a
+reader could be pinned to, so every retained version stays openable. Old
+versions are reclaimed by the prune that lands in a later slice, so a compacted
+home keeps its version depth. A home that is deeper than the compaction budget
+(more than 64 retained versions, or more than 2 GiB live) is a manual, attended
+run by design: nothing compacts on its own in this release.
+
 ## Documentation and support
 
 - [Complete guide](docs/guide.md): setup, memory behavior, configuration, and troubleshooting.

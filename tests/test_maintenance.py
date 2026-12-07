@@ -14,6 +14,8 @@ measuring the dataset, and the attended verb refuses while the daemon is up.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import statistics
 import threading
 import time
@@ -21,15 +23,23 @@ from pathlib import Path
 from typing import Any
 
 import auth_support
+import httpx
 import pytest
 import score_support
 
+from mnemoseed_local.rest_client import DaemonUnavailableError
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-from mnemoseed_local.storage.maintenance import MAINTENANCE_STATE_NAME, maintenance_path
+from mnemoseed_local.storage.maintenance import (
+    MAINTENANCE_STATE_NAME,
+    MaintenanceState,
+    maintenance_path,
+    read_maintenance_state,
+)
 from mnemoseed_local.storage.ports import ChunkFilter
 from mnemoseed_local.storage.score_store import ScoreStore
 from mnemoseed_local.storage.version_gate import STORAGE_MARKER_NAME
+from mnemoseed_local.util import atomic_file
 
 _DIM = 8
 _PROFILE = "alice"
@@ -255,6 +265,10 @@ def test_an_engine_without_compaction_reports_that_instead_of_crashing(
         assert result.status.value == "unsupported"
         assert result.state.blocked_reason == "not_supported"
         assert result.state.fragments_after is None
+        # The shape it started from is still a measurement this call made.
+        assert result.state.live_fragments == _BATCHES
+        assert result.state.live_deleted_rows == len(range(0, _ROWS, _DELETED_EVERY))
+        assert result.before is not None and result.before.live_fragments == _BATCHES
     finally:
         scores.close()
 
@@ -266,9 +280,12 @@ def test_a_rewrite_preempted_by_another_writer_is_retried_once(
 
     The engine labels that preemption retryable, so the one call that compacts
     adopts the version that won and rewrites again instead of reporting a
-    failure the operator cannot tell apart from a real one.
+    failure the operator cannot tell apart from a real one. A rewrite commits
+    against the version its handle opened, so the retry only lands on that
+    adopted version — the handle was a stale view of the dataset by then.
     """
     store, scores = _fragment(tmp_path)
+    foreign = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
     try:
         attempts: list[str] = []
         real = type(store._table).optimize  # noqa: SLF001 - fixture surgery
@@ -276,11 +293,15 @@ def test_a_rewrite_preempted_by_another_writer_is_retried_once(
         def preempted(table: Any, **kwargs: Any) -> None:
             attempts.append("optimize")
             if len(attempts) == 1:
+                foreign.upsert_chunk(_stamp(999), _dense(3), None)
                 raise RuntimeError(
-                    "lance error: Retryable commit conflict for version 43: This Rewrite"
-                    " transaction was preempted by concurrent transaction Rewrite at version 43."
+                    "lance error: Retryable commit conflict for version 41: This Rewrite"
+                    " transaction was preempted by concurrent transaction Rewrite at version 41."
                     " Please retry."
                 )
+            current = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+            if int(table.version) != int(current._table.version):  # noqa: SLF001 - the engine's pair
+                raise RuntimeError("Retryable commit conflict for version 41: Please retry.")
             real(table, **kwargs)
 
         monkeypatch.setattr(type(store._table), "optimize", preempted)  # noqa: SLF001
@@ -289,6 +310,7 @@ def test_a_rewrite_preempted_by_another_writer_is_retried_once(
         assert attempts == ["optimize", "optimize"]
         assert result.status.value == "done"
         assert result.state.fragments_after is not None and result.state.fragments_after <= 2
+        assert store.row_count == _live_rows() + 1, "the foreign row survives the compaction"
     finally:
         scores.close()
 
@@ -392,15 +414,107 @@ def test_a_compaction_records_the_version_depth_it_started_from(tmp_path: Path) 
         scores.close()
 
 
+def test_an_unreadable_snapshot_reads_as_never_measured(tmp_path: Path) -> None:
+    """A cache nobody can read is not a measurement, and never an outage."""
+    store, scores = _fragment(tmp_path)
+    try:
+        path = maintenance_path(store.uri)
+        for payload in ("{ this is not json", "[]", '"a string"'):
+            path.write_text(payload, encoding="utf-8")
+
+            assert read_maintenance_state(store.uri) is None
+            assert store.maintenance_state() == MaintenanceState()
+    finally:
+        scores.close()
+
+
+def test_an_unreadable_deletion_listing_leaves_the_tombstone_count_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A number nobody could read is reported as unknown, never as zero."""
+    store, scores = _fragment(tmp_path)
+    try:
+        real_listdir = os.listdir
+
+        def unreadable(path: Any) -> list[str]:
+            if str(path).endswith("_deletions"):
+                raise OSError("the deletion directory cannot be listed")
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "listdir", unreadable)
+        state = store.refresh_maintenance_state()
+
+        assert state.live_deleted_rows is None
+        assert state.live_fragments == _BATCHES, "the readable fields still report"
+    finally:
+        scores.close()
+
+
+def test_a_snapshot_write_held_by_a_reader_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows refuses the rename while another process holds the target open.
+
+    The hold is momentary, so a few attempts turn a diagnostic write into one
+    that lands instead of an error on a completed compaction.
+    """
+    store, scores = _fragment(tmp_path)
+    try:
+        real_replace = atomic_file._replace_once  # noqa: SLF001 - the rename seam
+        failures = {"left": 2}
+
+        def held(temporary: str, path: Path) -> None:
+            if failures["left"]:
+                failures["left"] -= 1
+                raise PermissionError("the target is open in another process")
+            real_replace(temporary, path)
+
+        monkeypatch.setattr(atomic_file, "_replace_once", held)
+        result = store.maintain()
+
+        assert result.status.value == "done"
+        assert result.cached is True
+        assert failures["left"] == 0
+        payload = json.loads(maintenance_path(store.uri).read_text(encoding="utf-8"))
+        assert payload["fragments_after"] is not None
+    finally:
+        scores.close()
+
+
+def test_a_completed_compaction_survives_a_snapshot_it_cannot_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The record is a diagnostic: it must not turn a finished rewrite into an error."""
+
+    store, scores = _fragment(tmp_path)
+    try:
+
+        def never(temporary: str, path: Path) -> None:
+            raise PermissionError("the target is held open")
+
+        monkeypatch.setattr(atomic_file, "_replace_once", never)
+        with caplog.at_level(logging.WARNING):
+            result = store.maintain()
+
+        assert result.status.value == "done"
+        assert result.cached is False
+        assert result.state.fragments_after is not None and result.state.fragments_after <= 2
+        assert store.row_count == _live_rows(), "the compaction really happened"
+        assert any("maintenance snapshot" in record.message for record in caplog.records)
+        assert not maintenance_path(store.uri).exists()
+    finally:
+        scores.close()
+
+
 # ------------------------------------------------------------- the health block
 
 
-def _write_config(home: Path) -> Path:
+def _write_config(home: Path, *, baseurl: str | None = None) -> Path:
     """A bootable embedded config whose every store lands in the caller's home."""
     home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"
     config.write_text(
-        'preset = "embedded"\n'
+        (f'baseurl = "{baseurl}"\n' if baseurl else "") + 'preset = "embedded"\n'
         f'[storage.vector]\nuri = "{(home / "chunks.lance").as_posix()}"\ndimensions = {_DIM}\n'
         f'[storage.graph]\npath = "{(home / "cortex.db").as_posix()}"\n'
         f'[storage.graph.instances.isolated]\npath = "{(home / "isolated.db").as_posix()}"\n'
@@ -478,24 +592,46 @@ class _AnsweringDaemon:
         return {"status": "ok"}
 
 
-class _SilentDaemon:
-    """A daemon that is not there."""
+class _TimedOutDaemon:
+    """A daemon whose liveness probe ran out of time: nothing was proven."""
 
     profile_id = "default"
 
     def get(self, path: str) -> dict[str, Any]:
-        raise ConnectionError("nothing is listening")
+        try:
+            raise httpx.ConnectTimeout("timed out")
+        except httpx.ConnectTimeout as exc:
+            raise DaemonUnavailableError("cannot reach http://127.0.0.1:7788: timed out") from exc
 
 
-def _cli_home(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """An isolated config home with the memory service off."""
-    _write_config(root)
+class _UnbuildableClient:
+    """A client the probe cannot even build."""
+
+    profile_id = "default"
+
+    def get(self, path: str) -> dict[str, Any]:
+        raise AssertionError("an unbuildable client is never asked")
+
+
+def _cli_home(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    service_off: bool = True,
+    baseurl: str | None = None,
+) -> Path:
+    """An isolated config home, with the memory service off unless asked otherwise."""
+    _write_config(root, baseurl=baseurl)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", root)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", root / "config.toml")
     monkeypatch.delenv("STORAGE_MODE", raising=False)
-    from mnemoseed_local.daemon_state import set_disabled
+    monkeypatch.delenv("MNEMOSEED_LOCAL_BASEURL", raising=False)
+    from mnemoseed_local.daemon_state import set_disabled, set_enabled
 
-    set_disabled()
+    if service_off:
+        set_disabled()
+    else:
+        set_enabled()
     return root / "chunks.lance"
 
 
@@ -526,15 +662,87 @@ def test_the_compact_verb_refuses_while_the_daemon_answers(
     assert not maintenance_path(uri).exists(), "a refused run must not report a compaction"
 
 
-def test_the_compact_verb_runs_offline_and_prints_the_shape_it_changed(
+def test_the_compact_verb_refuses_while_the_service_is_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """The gate is the service's own off state, exactly like `migrate`.
+
+    A home whose service was never turned off is not evidence that no daemon is
+    running, so the verb refuses before it looks at the endpoint at all.
+    """
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch, service_off=False)
+    store, scores = _fragment(tmp_path)
+    scores.close()
+    before = _fragment_count(uri)
+
+    assert main(["maintain", "--compact"]) == 1
+
+    captured = capsys.readouterr()
+    assert "service is on" in captured.err.lower()
+    assert "off" in captured.err.lower()
+    assert _fragment_count(uri) == before
+    assert not maintenance_path(uri).exists()
+
+
+def test_the_compact_verb_refuses_when_the_probe_cannot_be_evaluated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unknown state is not "no daemon": the verb rewrites the dataset."""
     from mnemoseed_local.cli import main
 
     uri = _cli_home(tmp_path, monkeypatch)
     store, scores = _fragment(tmp_path)
     scores.close()
-    monkeypatch.setattr("mnemoseed_local.rest_client.resolve_client", lambda args: _SilentDaemon())
+    before = _fragment_count(uri)
+
+    def unbuildable(args: Any) -> Any:
+        raise RuntimeError("the endpoint record is unreadable")
+
+    monkeypatch.setattr("mnemoseed_local.rest_client.resolve_client", unbuildable)
+
+    assert main(["maintain", "--compact"]) == 1
+
+    captured = capsys.readouterr()
+    assert "could not" in captured.err.lower() or "unknown" in captured.err.lower()
+    assert _fragment_count(uri) == before, "nothing may be rewritten on an unknown state"
+    assert not maintenance_path(uri).exists()
+
+
+def test_the_compact_verb_refuses_when_the_probe_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A probe that ran out of time proved nothing; a live daemon may be there."""
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch)
+    store, scores = _fragment(tmp_path)
+    scores.close()
+    before = _fragment_count(uri)
+    monkeypatch.setattr("mnemoseed_local.rest_client.resolve_client", lambda args: _TimedOutDaemon())
+
+    assert main(["maintain", "--compact"]) == 1
+
+    assert "could not" in capsys.readouterr().err.lower()
+    assert _fragment_count(uri) == before
+    assert not maintenance_path(uri).exists()
+
+
+def test_the_compact_verb_runs_offline_and_prints_the_shape_it_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The attended path with the daemon off — and, after a clean shutdown, no
+    endpoint record to verify either: that absence is the off state, not an
+    unknown one, so the verb runs instead of refusing."""
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch, baseurl=f"http://{LOOPBACK_HOST}:{unused_loopback_port()}")
+    store, scores = _fragment(tmp_path)
+    scores.close()
+    assert not (tmp_path / "endpoint.json").exists()
 
     assert main(["maintain", "--compact"]) == 0
 
@@ -547,6 +755,29 @@ def test_the_compact_verb_runs_offline_and_prints_the_shape_it_changed(
     payload = json.loads(maintenance_path(uri).read_text(encoding="utf-8"))
     assert payload["fragments_before"] == _BATCHES
     assert payload["live_deleted_rows"] == 0
+
+
+def test_the_compact_verb_keeps_a_completed_compaction_when_the_snapshot_cannot_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The 52 s rewrite is done: a diagnostic file must not report it as a failure."""
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch, baseurl=f"http://{LOOPBACK_HOST}:{unused_loopback_port()}")
+    store, scores = _fragment(tmp_path)
+    scores.close()
+
+    def never(temporary: str, path: Path) -> None:
+        raise PermissionError("the target is held open")
+
+    monkeypatch.setattr(atomic_file, "_replace_once", never)
+
+    assert main(["maintain", "--compact"]) == 0
+
+    assert _fragment_count(uri) <= 2, "the dataset was compacted"
+    assert "snapshot" in capsys.readouterr().err.lower()
 
 
 def test_the_status_verb_reports_without_a_daemon(
@@ -571,3 +802,20 @@ def test_the_status_verb_reports_without_a_daemon(
     assert payload["live_fragments"] == _BATCHES
     assert payload["live_deleted_rows"] == len(range(0, _ROWS, _DELETED_EVERY))
     assert payload["last_compact_at"] is None
+
+
+def test_the_status_verb_reports_a_home_with_no_dataset_and_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reporting that nothing has been written is not a reason to write one."""
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch)
+    assert not uri.exists()
+
+    assert main(["maintain", "--status"]) == 0
+
+    out = capsys.readouterr().out
+    assert "no dataset" in out.lower()
+    assert str(uri).replace("\\", "/") in out.replace("\\", "/")
+    assert not uri.exists(), "asking for the state must not create the dataset"

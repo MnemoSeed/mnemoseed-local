@@ -54,6 +54,7 @@ from mnemoseed_local.storage.maintenance import (
     MaintenanceState,
     MaintenanceStatus,
     blocked_reason,
+    maintenance_path,
     read_maintenance_state,
     write_maintenance_state,
 )
@@ -215,6 +216,18 @@ def _is_commit_conflict(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and _COMMIT_CONFLICT in str(exc)
 
 
+def dataset_uri(uri: str | os.PathLike[str] | None = None) -> str:
+    """The dataset directory an instance resolves to, without opening the store.
+
+    Building the store creates a table when none exists, so a surface that only
+    wants to know whether a dataset is there asks this instead. The default is
+    read here, not at import, for the same reason the store reads it that way.
+    """
+    if uri is None:
+        return str(config_module.CONFIG_DIR / "chunks.lance")
+    return str(os.path.expanduser(str(uri)))
+
+
 @register(VECTOR_DRIVERS)
 class LanceDbEmbeddedStore:
     """Vector store over a local LanceDB directory."""
@@ -245,8 +258,7 @@ class LanceDbEmbeddedStore:
         self.table_name = table_name
         # Resolved here, not at import: the config home is process state a caller
         # may pin (tests, an isolated runtime) after this module was imported.
-        default_uri = config_module.CONFIG_DIR / "chunks.lance"
-        self._uri = str(os.path.expanduser(str(uri))) if uri is not None else str(default_uri)
+        self._uri = dataset_uri(uri)
         self._db = connect(self._uri)
         # One store-level lock serializes every mutation. LanceDB serializes
         # writers internally but concurrent commits still collide on the
@@ -646,7 +658,9 @@ class LanceDbEmbeddedStore:
 
         ``lock_timeout_s`` is ``None`` for a blocking acquire (the attended
         path, which owns the store while it runs) and a bound for a caller that
-        must never wait on a busy store.
+        must never wait on a busy store. ``None`` means no bound at all: a
+        caller that runs on a serving process has to pass ``0``, because waiting
+        on the write lock there stalls the writer it is waiting for.
         """
         started = time.perf_counter()
         if not self._write_lock.acquire(timeout=-1 if lock_timeout_s is None else lock_timeout_s):
@@ -662,7 +676,8 @@ class LanceDbEmbeddedStore:
                 logger.warning("the engine at %s offers no compaction", self._uri)
                 return MaintenanceResult(
                     MaintenanceStatus.UNSUPPORTED,
-                    self._record_maintenance(outcome=MaintenanceStatus.UNSUPPORTED),
+                    self._record_maintenance(measure=before, outcome=MaintenanceStatus.UNSUPPORTED),
+                    before,
                 )
             self._table.checkout_latest()
             if adopted:
@@ -675,12 +690,12 @@ class LanceDbEmbeddedStore:
             after = self._measure()
         finally:
             self._write_lock.release()
-        state = self._record_maintenance(
+        state = self._merge_maintenance(
             measure=after,
             compact=(before.live_fragments, after.live_fragments, time.perf_counter() - started),
             outcome=MaintenanceStatus.DONE,
         )
-        return MaintenanceResult(MaintenanceStatus.DONE, state, before)
+        return MaintenanceResult(MaintenanceStatus.DONE, state, before, self._cache_maintenance(state))
 
     def _compact(self) -> bool:
         """Rewrite the fragments; ``True`` when a foreign commit had to be adopted.
@@ -738,6 +753,8 @@ class LanceDbEmbeddedStore:
         the ones whose fragment still serves a row describe the live dataset.
         """
         deletions = self._deletion_files()
+        if deletions is None:
+            return None
         if not deletions:
             return 0
         live = self._live_fragment_ids()
@@ -754,13 +771,20 @@ class LanceDbEmbeddedStore:
                 return None
         return tombstones
 
-    def _deletion_files(self) -> list[tuple[int, str]]:
-        """On-disk deletion files with the fragment each was written against."""
+    def _deletion_files(self) -> list[tuple[int, str]] | None:
+        """On-disk deletion files with the fragment each was written against.
+
+        ``None`` when the directory cannot be listed: no files and an unreadable
+        directory are different answers, and only one of them is a count.
+        """
         directory = os.path.join(self._table_dir(), _DELETIONS_DIR)
         try:
             names = os.listdir(directory)
-        except OSError:
+        except FileNotFoundError:
             return []
+        except OSError:
+            logger.debug("the deletion directory at %s cannot be listed", directory, exc_info=True)
+            return None
         found: list[tuple[int, str]] = []
         for name in names:
             fragment, _, _ = name.partition("-")
@@ -797,6 +821,39 @@ class LanceDbEmbeddedStore:
     ) -> MaintenanceState:
         """Merge what this call observed into the cache and persist it.
 
+        A caller that cannot lose its result keeps the failure: the snapshot is
+        the record it asked for.
+        """
+        return write_maintenance_state(
+            self._uri, self._merge_maintenance(measure=measure, compact=compact, outcome=outcome)
+        )
+
+    def _cache_maintenance(self, state: MaintenanceState) -> bool:
+        """Persist a snapshot best-effort; ``False`` when it could not be written.
+
+        The compaction is already done by the time this runs, and the snapshot
+        is a diagnostic: a reader holding the file must not turn a finished
+        rewrite into an error the operator reads as "nothing happened". The
+        previous snapshot stays in place, so no surface is served a half record.
+        """
+        try:
+            write_maintenance_state(self._uri, state)
+        except OSError as exc:
+            logger.warning(
+                "the maintenance snapshot %s was not written: %s", maintenance_path(self._uri), exc
+            )
+            return False
+        return True
+
+    def _merge_maintenance(
+        self,
+        *,
+        measure: MaintenanceMeasure | None = None,
+        compact: tuple[int | None, int | None, float] | None = None,
+        outcome: MaintenanceStatus | None = None,
+    ) -> MaintenanceState:
+        """Fold this call's observations into the cached snapshot.
+
         An observation this call could not make keeps the one already cached:
         the snapshot is the only copy of those numbers, so replacing a real
         measurement with "unknown" would lose it. An outcome this call has none
@@ -816,7 +873,7 @@ class LanceDbEmbeddedStore:
                 fragments_before=fragments_before,
                 fragments_after=fragments_after,
             )
-        return write_maintenance_state(self._uri, replace(cached, **updated))
+        return replace(cached, **updated)
 
     # ------------------------------------------------------------- reads
 

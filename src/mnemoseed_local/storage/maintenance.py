@@ -123,6 +123,8 @@ class MaintenanceResult:
     status: MaintenanceStatus
     state: MaintenanceState
     before: MaintenanceMeasure | None = field(default=None)
+    #: False when the snapshot could not be written; the call still did its work.
+    cached: bool = True
 
 
 def _number(value: object) -> float | None:

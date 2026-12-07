@@ -32,6 +32,16 @@ class StaleEndpointError(Exception):
     """The endpoint record is absent, dead, or serves a different instance."""
 
 
+class NoLiveEndpointError(StaleEndpointError):
+    """No daemon is recorded as running here: no record, or its process is gone.
+
+    The record is written at boot and removed on shutdown, so this state is a
+    statement about the home, not a failure to read it — a caller that has to
+    decide whether a daemon is there can act on it, while any other stale record
+    leaves the question open.
+    """
+
+
 @dataclass(frozen=True)
 class EndpointRecord:
     pid: int
@@ -148,11 +158,11 @@ def resolve(
         if allow_missing:
             (warn if warn is not None else _warn)(MISSING_RECORD_WARNING)
             return requested
-        raise StaleEndpointError(
+        raise NoLiveEndpointError(
             f"no daemon endpoint record at {path if path is not None else endpoint_path()}"
         )
     if not (pid_alive if pid_alive is not None else _pid_alive)(record.pid):
-        raise StaleEndpointError(f"endpoint record pid {record.pid} is not running")
+        raise NoLiveEndpointError(f"endpoint record pid {record.pid} is not running")
 
     health_url = f"{record.base_url.rstrip('/')}/healthz"
     try:
