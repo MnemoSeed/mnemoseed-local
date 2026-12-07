@@ -149,9 +149,16 @@ reports and rewrites it:
 Compaction is **non-destructive**: it rewrites fragments and drops nothing a
 reader could be pinned to, so every retained version stays openable. Old
 versions are reclaimed by the prune that lands in a later slice, so a compacted
-home keeps its version depth. A home that is deeper than the compaction budget
-(more than 64 retained versions, or more than 2 GiB live) is a manual, attended
-run by design: nothing compacts on its own in this release.
+home keeps its version depth.
+
+While the memory service runs, the daemon keeps the shape bounded on its own: a
+60 s tick reads the cached shape and compacts when the dataset is fragmented
+(64 or more live fragments) **and** within the budget (at most 64 retained
+versions and 2 GiB live), at most once every 15 minutes. The rewrite runs on a
+thread the loop owns — never on boot, never on a request — and the tick never
+waits for the writer. A home outside that budget is a manual, attended run: the
+`/healthz` block then reports `blocked_reason: maintenance_due_manual`, and the
+same line is what `maintain --status` prints.
 
 ## Documentation and support
 

@@ -174,6 +174,21 @@ class Stores:
         return dict(coverage) if isinstance(coverage, dict) else None
 
     @property
+    def maintenance_driver(self) -> Any | None:
+        """The vector driver both maintenance surfaces are read and driven through.
+
+        The automatic loop needs the driver itself (a measurement and a rewrite),
+        not the cached dict ``maintenance`` serves. A driver without the surface
+        reports nothing, so no loop is built over it.
+        """
+        store = self.instances["vector"].get(DEFAULT_INSTANCE)
+        driver = getattr(store, "inner", store)
+        for name in ("maintain", "maintenance_state"):
+            if not callable(getattr(driver, name, None)):
+                return None
+        return driver
+
+    @property
     def maintenance(self) -> dict[str, Any] | None:
         """The cached compaction snapshot, as ``/healthz`` reports it.
 
@@ -181,12 +196,10 @@ class Stores:
         costs hundreds of milliseconds to measure, so a request handler never
         computes it. A driver that does not maintain reports nothing.
         """
-        store = self.instances["vector"].get(DEFAULT_INSTANCE)
-        driver = getattr(store, "inner", store)
-        read = getattr(driver, "maintenance_state", None)
-        if not callable(read):
+        driver = self.maintenance_driver
+        if driver is None:
             return None
-        state = read()
+        state = driver.maintenance_state()
         return state.as_dict() if isinstance(state, MaintenanceState) else None
 
     @property

@@ -638,13 +638,26 @@ class LanceDbEmbeddedStore:
         """
         return read_maintenance_state(self._uri) or MaintenanceState()
 
-    def refresh_maintenance_state(self) -> MaintenanceState:
+    def refresh_maintenance_state(self, *, best_effort: bool = False) -> MaintenanceState:
         """Measure the dataset's shape now and cache it; nothing is rewritten.
 
         It records no outcome: reading the dataset is not a maintenance attempt,
-        so the reason the last one left behind stays as it was.
+        so the reason the last one left behind stays as it was. ``best_effort``
+        keeps a held snapshot from failing a caller whose answer does not depend
+        on it — the automatic loop measures on a tick while every health poll
+        opens the same file.
         """
-        return self._record_maintenance(measure=self._measure())
+        return self._record_maintenance(measure=self._measure(), best_effort=best_effort)
+
+    def defer_maintenance(self) -> MaintenanceState:
+        """Record that the automatic path left this dataset to the attended one.
+
+        It measures nothing: the caller already did, and this only writes down
+        the decision it reached.
+        """
+        state = self._merge_maintenance(outcome=MaintenanceStatus.MANUAL)
+        self._cache_maintenance(state)
+        return state
 
     def maintain(self, *, lock_timeout_s: float | None = None) -> MaintenanceResult:
         """Compact the dataset in place, keeping every version it holds.
@@ -664,20 +677,17 @@ class LanceDbEmbeddedStore:
         """
         started = time.perf_counter()
         if not self._write_lock.acquire(timeout=-1 if lock_timeout_s is None else lock_timeout_s):
-            return MaintenanceResult(
-                MaintenanceStatus.BUSY,
-                self._record_maintenance(outcome=MaintenanceStatus.BUSY),
-            )
+            state = self._merge_maintenance(outcome=MaintenanceStatus.BUSY)
+            return MaintenanceResult(MaintenanceStatus.BUSY, state, cached=self._cache_maintenance(state))
         try:
             before = self._measure()
             try:
                 adopted = self._compact()
             except NotImplementedError:
                 logger.warning("the engine at %s offers no compaction", self._uri)
+                state = self._merge_maintenance(measure=before, outcome=MaintenanceStatus.UNSUPPORTED)
                 return MaintenanceResult(
-                    MaintenanceStatus.UNSUPPORTED,
-                    self._record_maintenance(measure=before, outcome=MaintenanceStatus.UNSUPPORTED),
-                    before,
+                    MaintenanceStatus.UNSUPPORTED, state, before, self._cache_maintenance(state)
                 )
             self._table.checkout_latest()
             if adopted:
@@ -818,15 +828,19 @@ class LanceDbEmbeddedStore:
         measure: MaintenanceMeasure | None = None,
         compact: tuple[int | None, int | None, float] | None = None,
         outcome: MaintenanceStatus | None = None,
+        best_effort: bool = False,
     ) -> MaintenanceState:
         """Merge what this call observed into the cache and persist it.
 
         A caller that cannot lose its result keeps the failure: the snapshot is
-        the record it asked for.
+        the record it asked for. ``best_effort`` is for one whose answer does not
+        depend on the write — a held file then costs a log line, not the call.
         """
-        return write_maintenance_state(
-            self._uri, self._merge_maintenance(measure=measure, compact=compact, outcome=outcome)
-        )
+        state = self._merge_maintenance(measure=measure, compact=compact, outcome=outcome)
+        if best_effort:
+            self._cache_maintenance(state)
+            return state
+        return write_maintenance_state(self._uri, state)
 
     def _cache_maintenance(self, state: MaintenanceState) -> bool:
         """Persist a snapshot best-effort; ``False`` when it could not be written.

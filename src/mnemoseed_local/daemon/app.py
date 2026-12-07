@@ -62,6 +62,7 @@ from mnemoseed_local.daemon.idle_flush import IdleFlushSweeper
 from mnemoseed_local.daemon.ingest import router as ingest_router
 from mnemoseed_local.daemon.ingest_queue import IngestQueue
 from mnemoseed_local.daemon.ingest_recovery import queue_drain_fn, recover_pending
+from mnemoseed_local.daemon.maintenance import MaintenanceLoop
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.daemon.memory import router as memory_router
 from mnemoseed_local.daemon.observability import Observability
@@ -315,6 +316,19 @@ def _migrations_payload(stores: Stores) -> dict[str, int]:
         if getter is not None:
             versions[name] = int(getter())
     return versions
+
+
+def _maintenance_payload(stores: Stores, loop: MaintenanceLoop | None) -> dict[str, Any] | None:
+    """The cached compaction snapshot plus the loop's own timers.
+
+    Both halves are cache reads — the snapshot is the file the maintenance path
+    wrote and the timers are the loop's counters — so a fragmented dataset costs
+    this handler nothing to report.
+    """
+    cached = stores.maintenance
+    if cached is None:
+        return None
+    return {**cached, "auto": loop.status() if loop is not None else None}
 
 
 def _turn_tool_names(turn: Turn) -> tuple[str, ...]:
@@ -1229,6 +1243,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # on its next tick (event loop), so no trigger state is ever mutated inline.
     app.state.dream_pipeline.on_outcome = app.state.scheduler.report_outcome
     app.state.scheduler_task = asyncio.create_task(app.state.scheduler.run_forever())
+    # Automatic compaction (design §2): the tick samples the cached shape and
+    # hands the rewrite to its own thread, so neither boot nor a request ever
+    # carries one. No claim scope: the rewrite touches the dataset and one file.
+    maintenance_driver = stores.maintenance_driver
+    if maintenance_driver is not None:
+        app.state.maintenance_loop = MaintenanceLoop(maintenance_driver)
+        app.state.maintenance_task = asyncio.create_task(app.state.maintenance_loop.run_forever())
     app.state.health = HealthSnapshot(
         started_at=time.perf_counter(),
         preset=config.preset,
@@ -1256,7 +1277,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Cancel the periodic loops before the stores close (lifecycle order); the
     # idle sweeper stops before the drain lane closes.
     logger.info("teardown: stop background loops")
-    for task_name in ("decay_task", "scheduler_task", "idle_flush_task"):
+    for task_name in ("decay_task", "scheduler_task", "idle_flush_task", "maintenance_task"):
         task = getattr(app.state, task_name, None)
         if task is not None:
             task.cancel()
@@ -1405,7 +1426,7 @@ def create_app(
             "score_coverage": stores.score_coverage,
             # The cached compaction snapshot: this block is a cache read, so a
             # fragmented dataset costs the handler nothing to report it.
-            "maintenance": stores.maintenance,
+            "maintenance": _maintenance_payload(stores, getattr(app.state, "maintenance_loop", None)),
             "capabilities": _capabilities_payload(snap, readiness),
             "process_commit_mb": process_commit_mb(),
         }

@@ -27,6 +27,7 @@ from typing import Any
 from mnemoseed_local.util.atomic_file import write_text_atomically
 
 __all__ = [
+    "BLOCKED_DUE_MANUAL",
     "MAINTENANCE_STATE_NAME",
     "MaintenanceMeasure",
     "MaintenanceResult",
@@ -44,10 +45,11 @@ logger = logging.getLogger(__name__)
 #: directory, so moving the dataset moves its maintenance record with it.
 MAINTENANCE_STATE_NAME = "dataset.maintenance.json"
 
-#: The reason a call left the dataset alone: the store was mid-write, or the
-#: engine offers no compaction at all.
+#: The reason a call left the dataset alone: the store was mid-write, the engine
+#: offers no compaction, or the shape is past what the automatic path may spend.
 BLOCKED_BUSY = "busy"
 BLOCKED_NOT_SUPPORTED = "not_supported"
+BLOCKED_DUE_MANUAL = "maintenance_due_manual"
 
 
 class MaintenanceStatus(StrEnum):
@@ -56,6 +58,8 @@ class MaintenanceStatus(StrEnum):
     DONE = "done"
     BUSY = "busy"
     UNSUPPORTED = "unsupported"
+    #: The automatic path measured the shape and left the rewrite to the verb.
+    MANUAL = "manual"
 
 
 @dataclass(frozen=True)
@@ -146,7 +150,11 @@ def blocked_reason(status: MaintenanceStatus) -> str | None:
     """
     if status is MaintenanceStatus.DONE:
         return None
-    return BLOCKED_NOT_SUPPORTED if status is MaintenanceStatus.UNSUPPORTED else BLOCKED_BUSY
+    if status is MaintenanceStatus.UNSUPPORTED:
+        return BLOCKED_NOT_SUPPORTED
+    if status is MaintenanceStatus.MANUAL:
+        return BLOCKED_DUE_MANUAL
+    return BLOCKED_BUSY
 
 
 def read_maintenance_state(vector_uri: str | os.PathLike[str]) -> MaintenanceState | None:
