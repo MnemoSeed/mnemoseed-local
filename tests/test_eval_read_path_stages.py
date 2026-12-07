@@ -32,6 +32,16 @@ _DIM = 8
 _TOP_K = 20
 _ROWS = 6
 
+#: How much of a micro fixture's total the staged pass may leave unexplained.
+#: The residual there is the store facade's glue, not a stage, so the bound is
+#: relative to the total rather than an absolute wall time: a stage dropped from
+#: the sum would still be caught, a slow machine would not fail the run.
+_FIXTURE_RESIDUAL_SHARE = 0.4
+
+#: The gate's own terms, re-stated here so the tolerance formula is pinned.
+_SUM_TOLERANCE_FLOOR_MS = 1.0
+_SUM_TOLERANCE_SHARE = 0.05
+
 
 def _stamp(chunk_id: str) -> ChunkStamp:
     return ChunkStamp(
@@ -115,7 +125,30 @@ def test_the_record_carries_real_hits_and_matches_the_staged_pass(
     assert record["counts"]["gated"] > 0
     assert record["total"]["p50_ms"] > 1.0
     assert record["fidelity"] == {"compared": 2, "mismatches": 0, "mismatch_example": None}
-    assert record["sum_check"]["ok"] is True, record["sum_check"]
+    # The fixture's total is a few milliseconds, so its residual is the glue around
+    # the staged pass and nothing more: the claim that survives the noise is that
+    # the stages account for the bulk of the total, never that the gate passes.
+    total_p50 = float(record["total"]["p50_ms"])
+    assert record["sum_check"]["residual_p50_ms"] < total_p50
+    assert record["sum_check"]["residual_p50_ms"] <= _FIXTURE_RESIDUAL_SHARE * total_p50
+    assert record["sum_check"]["tolerance_ms"] == round(
+        max(_SUM_TOLERANCE_FLOOR_MS, _SUM_TOLERANCE_SHARE * total_p50), 3
+    )
+
+
+def test_the_sum_check_gates_the_residual_against_the_tolerance() -> None:
+    """The flag is the comparison, on a record whose numbers are known."""
+    within = stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": 900.0})
+
+    assert within["tolerance_ms"] == 45.0  # the 5% term binds on a corpus run
+    assert within["ok"] is True
+    assert within["residual_p95_ms"] == 0.4
+    assert "not the sum of the p50s" in within["metric"]
+
+    outside = stages.sum_check({"p50_ms": 2.0, "p95_ms": 3.0}, {"p50_ms": 20.0})
+
+    assert outside["tolerance_ms"] == _SUM_TOLERANCE_FLOOR_MS  # the floor binds here
+    assert outside["ok"] is False
 
 
 def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:

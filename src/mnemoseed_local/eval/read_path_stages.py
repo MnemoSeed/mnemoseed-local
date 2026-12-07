@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from mnemoseed_local.storage.factory import Stores
     from mnemoseed_local.storage.ports import SearchHit
 
-__all__ = ["STAGES", "StagedSearch", "measure_stores", "run", "staged_search"]
+__all__ = ["STAGES", "StagedSearch", "measure_stores", "run", "staged_search", "sum_check"]
 
 _PROFILE = "default"
 
@@ -246,6 +246,34 @@ def _face_probe_ms(driver: LanceDbEmbeddedStore, *, attempts: int = _FACE_PROBE_
     return round(statistics.median(samples), 3) if samples else 0.0
 
 
+def sum_check(residual_stats: dict[str, Any], total_stats: dict[str, Any]) -> dict[str, Any]:
+    """The accounting gate: the residual's p50 against a share of the measured total.
+
+    A per-sample identity (total = sum of the stages + residual) is only as tight
+    as the glue around the staged pass, so the tolerance is a share of the total
+    with a floor. The floor is what a micro fixture needs; on a corpus run the
+    share is the binding term by two orders of magnitude.
+    """
+    residual_p50 = float(residual_stats["p50_ms"])
+    total_p50 = float(total_stats["p50_ms"])
+    tolerance = max(_SUM_TOLERANCE_FLOOR_MS, _SUM_TOLERANCE_SHARE * total_p50)
+    return {
+        "metric": (
+            "per sample: measured search total - sum of the stage samples; the record reports "
+            "the p50 of that difference, and the p50 of a sum is not the sum of the p50s"
+        ),
+        "residual_p50_ms": round(residual_p50, 3),
+        "residual_p95_ms": round(float(residual_stats["p95_ms"]), 3),
+        "tolerance_ms": round(tolerance, 3),
+        "ok": abs(residual_p50) <= tolerance,
+        "tail_note": (
+            "the p95 is reported, not gated: the real search pays the face re-check when its "
+            "one-second interval expires and the staged pass usually does not, so individual "
+            "samples differ by that probe while the p50 carries the identity"
+        ),
+    }
+
+
 def measure_stores(
     stores: Stores,
     *,
@@ -299,7 +327,6 @@ def measure_stores(
         stats["share_of_total_p50"] = round(float(stats["p50_ms"]) / total_p50, 4) if total_p50 else 0.0
         stats["share_of_total_mean"] = round(float(stats["mean_ms"]) / total_mean, 4) if total_mean else 0.0
     dominant = max(STAGES, key=lambda name: float(stage_stats[name]["mean_ms"]))
-    tolerance = max(_SUM_TOLERANCE_FLOOR_MS, _SUM_TOLERANCE_SHARE * total_p50)
     return {
         "profile_id": _PROFILE,
         "top_k": top_k,
@@ -313,21 +340,7 @@ def measure_stores(
         "stage_order": list(STAGES),
         "total": total_stats,
         "residual": residual_stats,
-        "sum_check": {
-            "metric": (
-                "per sample: measured search total - sum of the stage samples; the record reports "
-                "the p50 of that difference, and the p50 of a sum is not the sum of the p50s"
-            ),
-            "residual_p50_ms": round(float(residual_stats["p50_ms"]), 3),
-            "residual_p95_ms": round(float(residual_stats["p95_ms"]), 3),
-            "tolerance_ms": round(tolerance, 3),
-            "ok": abs(float(residual_stats["p50_ms"])) <= tolerance,
-            "tail_note": (
-                "the p95 is reported, not gated: the real search pays the face re-check when its "
-                "one-second interval expires and the staged pass usually does not, so individual "
-                "samples differ by that probe while the p50 carries the identity"
-            ),
-        },
+        "sum_check": sum_check(residual_stats, total_stats),
         "counts": {
             key: int(statistics.median([entry[key] for entry in counts]))
             for key in ("admitted_ids", "scored", "gated", "candidates", "hits")
