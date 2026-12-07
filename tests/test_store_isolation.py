@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,34 @@ _HOME_NAMES = frozenset({"CONFIG_DIR", "CONFIG_PATH"})
 
 #: A layer that carries its own store location, in a TOML string or a params dict.
 _NAMED_STORE = re.compile(r'uri\s*[=:]\s*["\{(]|"uri"\s*:')
+
+#: Module-level blocks whose bodies are still module scope: a binding inside one
+#: is made at import exactly like a binding in the module body itself.
+_BLOCK_BODIES: tuple[type[ast.stmt], ...] = (
+    ast.If,
+    ast.Try,
+    ast.TryStar,
+    ast.With,
+    ast.AsyncWith,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+)
+
+#: The same blocks spelled as source, for the shapes the walk must descend into.
+_BLOCK_SHAPES = {
+    "if": "if True:\n    {}\n",
+    "try": "try:\n    {}\nexcept ImportError:\n    pass\n",
+    "try_handler": "try:\n    pass\nexcept ImportError:\n    {}\n",
+    "try_else": "try:\n    pass\nexcept ImportError:\n    pass\nelse:\n    {}\n",
+    "try_finally": "try:\n    pass\nexcept ImportError:\n    pass\nfinally:\n    {}\n",
+    "with": "with open(__file__):\n    {}\n",
+    "for": "for _ in ():\n    {}\n",
+    "while": "while False:\n    {}\n",
+}
+
+#: The home import every block shape carries.
+_HOME_IMPORT = "from mnemoseed_local.config import CONFIG_DIR"
 
 
 def test_a_default_uri_config_resolves_under_the_pinned_home(
@@ -81,26 +110,99 @@ def test_every_defaulting_driver_resolves_the_home_when_it_is_built(
     assert embedder.model_path.resolve().is_relative_to(tmp_path.resolve())
 
 
+def _nested_module_bodies(node: ast.stmt) -> list[list[ast.stmt]]:
+    """The statement lists of a module-level block, each still module scope."""
+    if not isinstance(node, _BLOCK_BODIES):
+        return []
+    if isinstance(node, (ast.Try, ast.TryStar)):
+        return [node.body, node.orelse, node.finalbody, *(handler.body for handler in node.handlers)]
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return [node.body]
+    return [node.body, node.orelse]
+
+
+def _module_scope_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """Every statement a module executes at import, block bodies included.
+
+    Function, class, and lambda bodies are never descended into: they run when
+    they are called, which is the fix rather than the defect.
+    """
+    for node in body:
+        yield node
+        for nested in _nested_module_bodies(node):
+            yield from _module_scope_statements(nested)
+
+
+def _bound_home_names(node: ast.stmt) -> list[str]:
+    """The names a module-scope statement binds that hold a home Path."""
+    if isinstance(node, ast.ImportFrom):
+        names = [part for alias in node.names for part in (alias.name, alias.asname) if part]
+    elif isinstance(node, ast.Import):
+        names = [alias.asname or alias.name for alias in node.names]
+    elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+        names = [node.value.attr] if isinstance(node.value, ast.Attribute) else []
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        names.extend(target.id for target in targets if isinstance(target, ast.Name))
+    else:
+        return []
+    return [name for name in dict.fromkeys(names) if name in _HOME_NAMES]
+
+
 def _module_level_home_names(tree: ast.Module) -> list[tuple[int, str]]:
     """Module-scope statements that bind a home Path (import or assignment).
 
     An import is flagged whether it binds the home as itself or under another
-    alias: either way the value is frozen at import and no later pin reaches it.
+    alias, and an assignment whose value is the home's attribute is the same
+    import-time copy spelled the long way: either way the value is frozen at
+    import and no later pin reaches it.
     """
-    found: list[tuple[int, str]] = []
-    for node in tree.body:
-        bound: list[str] = []
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                bound.extend(part for part in (alias.name, alias.asname) if part)
-        elif isinstance(node, ast.Import):
-            bound = [alias.asname or alias.name for alias in node.names]
-        elif isinstance(node, ast.Assign):
-            bound = [target.id for target in node.targets if isinstance(target, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            bound = [node.target.id]
-        found.extend((node.lineno, name) for name in dict.fromkeys(bound) if name in _HOME_NAMES)
-    return found
+    return [
+        (node.lineno, name)
+        for node in _module_scope_statements(tree.body)
+        for name in _bound_home_names(node)
+    ]
+
+
+@pytest.mark.parametrize("shape", sorted(_BLOCK_SHAPES))
+def test_the_guard_descends_into_a_block_body(shape: str) -> None:
+    """A block body is module scope: a binding inside one is made at import."""
+
+    found = _module_level_home_names(ast.parse(_BLOCK_SHAPES[shape].format(_HOME_IMPORT)))
+
+    assert [name for _, name in found] == ["CONFIG_DIR"], found
+
+
+def test_the_guard_reads_a_home_attribute_bound_at_module_level() -> None:
+    """``_HOME = config_module.CONFIG_DIR`` is the import-time copy as an attribute."""
+    source = "_HOME = config_module.CONFIG_DIR\n_OTHER: Path = config_module.CONFIG_PATH\n"
+
+    assert _module_level_home_names(ast.parse(source)) == [(1, "CONFIG_DIR"), (2, "CONFIG_PATH")]
+
+
+def test_the_guard_leaves_a_call_time_import_and_a_function_body_alone() -> None:
+    """A function body runs when it is called, so neither shape freezes the home."""
+    source = (
+        "def build() -> None:\n"
+        "    from mnemoseed_local.config import CONFIG_DIR\n"
+        "    print(CONFIG_DIR)\n"
+        "\n"
+        "class Holder:\n"
+        "    CONFIG_PATH = None\n"
+        "\n"
+        "build = lambda: CONFIG_PATH\n"
+    )
+
+    assert _module_level_home_names(ast.parse(source)) == []
+
+
+def test_the_guard_reads_an_aliased_home_import() -> None:
+    """The imported identity and its alias both freeze the home at import."""
+    source = (
+        "from mnemoseed_local.config import CONFIG_DIR as home_dir\n"
+        "import mnemoseed_local.config as CONFIG_PATH\n"
+    )
+
+    assert _module_level_home_names(ast.parse(source)) == [(1, "CONFIG_DIR"), (2, "CONFIG_PATH")]
 
 
 def test_no_module_binds_the_config_home_at_import() -> None:
@@ -109,7 +211,7 @@ def test_no_module_binds_the_config_home_at_import() -> None:
     The behavioural pin above only covers drivers a test constructs; this one
     covers every module of the package, so a module that copies the home at
     import fails here even if nothing in the suite exercises it. Only
-    module-body statements are read: a call-time import inside a function is the
+    module-scope statements are read: a call-time import inside a function is the
     fix, not the defect.
     """
     offenders: list[str] = []

@@ -48,12 +48,16 @@ def taken_live_home() -> str | None:
 
 
 def restore_live_home() -> None:
-    """Hand the recorded override back exactly as it was found, and forget it."""
+    """Hand the recorded override back exactly as it was found, and forget it.
+
+    A step with no record leaves the environment alone: a value set after this
+    session took its own is not this session's to remove, so two calls hand back
+    one value instead of toggling it.
+    """
     global _taken
     if _taken is None:
-        os.environ.pop("MNEMOSEED_LOCAL_HOME", None)
-    else:
-        os.environ["MNEMOSEED_LOCAL_HOME"] = _taken
+        return
+    os.environ["MNEMOSEED_LOCAL_HOME"] = _taken
     _taken = None
 
 

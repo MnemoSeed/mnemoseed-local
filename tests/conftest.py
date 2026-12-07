@@ -66,12 +66,16 @@ def _isolate_hook_outbox(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
 
     A host test that scripts a failed POST now spools a turn; without this the
     line lands in the installed runtime's home and a later test's flush replays
-    it. Tests that pin CONFIG_DIR themselves override this cleanly.
+    it. The home and the config file it resolves are pinned together, so an
+    unpinned test reaches the installed runtime through neither path. Tests that
+    pin CONFIG_DIR themselves override this cleanly.
     """
     from mnemoseed_local import config as _config
 
     if _config.CONFIG_DIR == Path.home() / ".mnemoseed-local":
-        monkeypatch.setattr(_config, "CONFIG_DIR", tmp_path / ".mnemoseed-local")
+        home = tmp_path / ".mnemoseed-local"
+        monkeypatch.setattr(_config, "CONFIG_DIR", home)
+        monkeypatch.setattr(_config, "CONFIG_PATH", home / "config.toml")
 
 
 @pytest.fixture

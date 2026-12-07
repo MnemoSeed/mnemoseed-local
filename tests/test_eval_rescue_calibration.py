@@ -11,8 +11,10 @@ honest demotion path when no grid point passes.
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
+from _ports import RESERVED_PORTS
 
 from mnemoseed_local.config import load_config
 from mnemoseed_local.eval.rescue_harness import (
@@ -190,6 +192,18 @@ def test_rig_config_disables_the_decay_sweep(rig_root: Path) -> None:
     RescueRig(rig_root, rescue_floor=0.25, rescue_cue_min=0.30)
 
     assert load_config(rig_root / "config.toml").decay.enabled is False
+
+
+def test_rig_config_names_a_spare_loopback_baseurl(rig_root: Path) -> None:
+    """The rig's daemon identity is loopback on a port no reserved daemon owns."""
+    RescueRig(rig_root, rescue_floor=0.25, rescue_cue_min=0.30)
+
+    baseurl = load_config(rig_root / "config.toml").baseurl
+    parsed = urlparse(baseurl)
+
+    assert parsed.hostname == "127.0.0.1", baseurl
+    assert parsed.port, baseurl
+    assert parsed.port not in RESERVED_PORTS, baseurl
 
 
 def test_a_sweep_under_the_rig_leaves_the_seeded_weights_untouched(

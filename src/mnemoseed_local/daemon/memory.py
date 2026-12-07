@@ -62,8 +62,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+import mnemoseed_local.config as config_module
 from mnemoseed_local.capture.stamper import ConsistencyVerdict, NearDuplicateChecker, WriteConfig
-from mnemoseed_local.config import Config, live_home_dir
+from mnemoseed_local.config import Config
 from mnemoseed_local.daemon.actor import resolve_actor
 from mnemoseed_local.daemon.observability import RECALL_FEEDBACK_KINDS, Observability, is_iso8601
 from mnemoseed_local.decay import Reinforcer
@@ -1840,7 +1841,7 @@ class MemoryService:
         if not caller_cwd.strip():
             return self._unresolved(profile_id, "caller workspace carries no directory")
         try:
-            bindings = load_bindings(bindings_path(live_home_dir()))
+            bindings = load_bindings(bindings_path(config_module.CONFIG_DIR))
         except BindingError as exc:
             return self._unresolved(profile_id, f"project binding registry is unreadable ({exc})")
         directory = Path(os.path.realpath(caller_cwd))
