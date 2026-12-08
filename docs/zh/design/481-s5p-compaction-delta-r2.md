@@ -26,4 +26,5 @@
 
 - `maintain --prune` 是**破坏性**动作，继承 S5p1 的严格闸门（#512 N3）：服务必须 off，且基于 `endpoint.json` 记录判定；`/healthz` 能答就拒绝，记录不可解析也拒绝（fail-closed）。
 - **#512 N2**：守护进程的 `endpoint.json` 在 teardown **最后**清除（stores 关闭之后），不可解析的记录按「未知」拒绝，不按「不存在」放行。
+- **N3 残留（已记录）**：闸门里「`/healthz` 能答」这一半仍是**记录中介**的——若 `endpoint.json` 被带外删除而守护进程仍活着，`--prune` 会放行。带外删记录等于让产品误判自己没在运行，本片不做独立活体探测；需要时由后续切片裁定。
 - `--prune` 先打印预估（可回收版本数、当前深度），再执行；结果写入 `maintenance` 状态与 `/healthz`（`pruned_at`、`versions_before/after`、`reclaimed_versions`）。
