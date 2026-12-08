@@ -1,14 +1,19 @@
 """Admission pagination cost (eval, storage kernel S5b, U4).
 
-The exact scan's admission step returns ids only, but it pages with
-``ORDER BY chunk_id LIMIT page_size OFFSET n``. Every page after the first
-re-scans the table from the top and skips what the earlier pages already
-returned, so the walk's cost is a function of the row count twice over: the scan
-does not shrink as the offset grows, and the number of pages grows with the rows.
-Whether that is linear or quadratic is an empirical question, and this instrument
-answers it by timing every page the driver asks for — on a real corpus copy, and
-on synthetic tables of the rebuilt shape at the row counts the trigger rules
-consider.
+The exact scan's admission step returns ids only, but it pages: ``ORDER BY
+chunk_id LIMIT page_size``, each page starting past the last id it read. The
+page cost is what decides whether that walk is one pass over the table or a
+re-scan of everything before every boundary, and only a measurement separates
+the two: an offset cursor re-scans from the top on every page (cost growing with
+the row count twice over), a cursor on the ordering key reads only the rows past
+it. This instrument times every page the driver asks for — on a real corpus
+copy, and on synthetic tables of the rebuilt shape at the row counts the trigger
+rules consider.
+
+The cost is published against two baselines of the same table: the raw
+projection scan, and that same scan converted to ids the way the walk converts
+them. The second is the like-for-like one — the walk's own id extraction is
+charged to the baseline too — and the first keeps the raw read visible.
 
 The synthetic tables are a fresh temp home each run: the real schema, a dim-64
 dense vector and none of the content columns, which is all an id projection scan
@@ -69,9 +74,9 @@ _HYDRATION_WINDOW = 80
 
 @dataclass(frozen=True)
 class PageTiming:
-    """One page query: its offset, the rows it returned, and its cost."""
+    """One page query: the id it started past, the rows it returned, and its cost."""
 
-    offset: int
+    cursor: str | None
     rows: int
     ms: float
 
@@ -84,6 +89,7 @@ class AdmissionWalk:
     per_page: tuple[PageTiming, ...]
     total_ms: float
     single_scan_ms: float
+    one_pass_ids_ms: float
 
     @property
     def pages(self) -> int:
@@ -108,67 +114,153 @@ class AdmissionWalk:
             "page_ms_first": round(page_ms[0], 1) if page_ms else 0.0,
             "page_ms_last": round(page_ms[-1], 1) if page_ms else 0.0,
             "single_scan_ms": round(self.single_scan_ms, 1),
+            "one_pass_ids_ms": round(self.one_pass_ids_ms, 1),
             "walk_over_single_scan": (
                 round(self.total_ms / self.single_scan_ms, 2) if self.single_scan_ms else 0.0
             ),
+            "walk_over_one_pass": (
+                round(self.total_ms / self.one_pass_ids_ms, 2) if self.one_pass_ids_ms else 0.0
+            ),
             "per_page": [
-                {"offset": page.offset, "rows": page.rows, "ms": round(page.ms, 1)} for page in self.per_page
+                {"cursor": page.cursor, "rows": page.rows, "ms": round(page.ms, 1)} for page in self.per_page
             ],
         }
 
 
-def walk_pages(
-    driver: LanceDbEmbeddedStore, admission: StaticAdmission, *, verify: bool = True
-) -> AdmissionWalk:
-    """Run ``_admitted_ids``' walk, timing each page it asks for.
+def _projection_scan(
+    driver: LanceDbEmbeddedStore, where: str, *, limit: int
+) -> tuple[list[dict[str, Any]], float]:
+    """One unbounded id-projection scan of the same clause, and what it cost."""
+    from lancedb.query import ColumnOrdering
 
-    The page query is the driver's own: the same WHERE clause, the same id
-    projection, the same id ordering and the same page size. ``verify`` compares
-    the concatenation with what ``_admitted_ids`` returns, so a change to the
-    walk shows up as a failed run instead of as a plausible timing table.
-    """
+    began = time.perf_counter()
+    rows = (
+        driver._table.search()  # noqa: SLF001
+        .where(where)
+        .select(["chunk_id"])
+        .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+        .limit(limit)
+        .to_list()
+    )
+    return rows, (time.perf_counter() - began) * 1000.0
+
+
+def _one_pass(driver: LanceDbEmbeddedStore, where: str, *, limit: int) -> tuple[list[str], float, float]:
+    """One unbounded scan that yields the ids, priced raw and with its id extraction."""
+    rows, scan_ms = _projection_scan(driver, where, limit=limit)
+    began = time.perf_counter()
+    ids = [str(row["chunk_id"]) for row in rows]
+    return ids, scan_ms, scan_ms + (time.perf_counter() - began) * 1000.0
+
+
+def _walk_once(
+    driver: LanceDbEmbeddedStore, where: str, page_size: int
+) -> tuple[list[str], tuple[PageTiming, ...], float]:
+    """One full walk of the paged scan, timing every page it asks for."""
     from lancedb.query import ColumnOrdering
 
     from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
 
-    page_size = int(driver_module._SCAN_PAGE)  # noqa: SLF001 - the walk's own page size
-    where = driver._filter_sql(admission.to_filter())  # noqa: SLF001
     ids: list[str] = []
     per_page: list[PageTiming] = []
-    offset = 0
+    cursor: str | None = None
     began = time.perf_counter()
     while True:
         page_began = time.perf_counter()
+        clause = where
+        if cursor is not None:
+            clause = f"({where}) AND chunk_id > {driver_module._escape(cursor)}"  # noqa: SLF001
         page = (
             driver._table.search()  # noqa: SLF001
-            .where(where)
+            .where(clause)
             .select(["chunk_id"])
             .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
             .limit(page_size)
-            .offset(offset)
             .to_list()
         )
         per_page.append(
-            PageTiming(offset=offset, rows=len(page), ms=(time.perf_counter() - page_began) * 1000.0)
+            PageTiming(cursor=cursor, rows=len(page), ms=(time.perf_counter() - page_began) * 1000.0)
         )
         ids.extend(str(row["chunk_id"]) for row in page)
         if len(page) < page_size:
             break
-        offset += len(page)
-    total_ms = (time.perf_counter() - began) * 1000.0
-    scan_began = time.perf_counter()
-    driver._table.search().where(where).select(["chunk_id"]).order_by(  # noqa: SLF001
-        [ColumnOrdering(column_name="chunk_id", ascending=True)]
-    ).limit(len(ids) or 1).to_list()
-    single_scan_ms = (time.perf_counter() - scan_began) * 1000.0
+        cursor = str(page[-1]["chunk_id"])
+    return ids, tuple(per_page), (time.perf_counter() - began) * 1000.0
+
+
+@dataclass(frozen=True)
+class _Sample:
+    """One measurement round: the walk, and the one-pass read of the same clause."""
+
+    ids: list[str]
+    per_page: tuple[PageTiming, ...]
+    total_ms: float
+    one_pass_ids: list[str]
+    single_scan_ms: float
+    one_pass_ids_ms: float
+
+
+def walk_pages(
+    driver: LanceDbEmbeddedStore,
+    admission: StaticAdmission,
+    *,
+    verify: bool = True,
+    repeats: int = 5,
+) -> AdmissionWalk:
+    """Run ``_admitted_ids``' walk, timing each page it asks for.
+
+    The page query is the driver's own: the same WHERE clause, the same id
+    projection, the same id ordering, the same page size and the same cursor on
+    the ordering key. ``verify`` compares the concatenation with what
+    ``_admitted_ids`` returns, so a change to the walk shows up as a failed run
+    instead of as a plausible timing table.
+
+    The walk and its baseline are read `repeats` times in interleaved rounds, and
+    each side publishes its cheapest round: the work is fixed, so a slower round
+    is contention, and a walk within a fifth of one scan cannot be resolved from
+    a single sample.
+    """
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+
+    page_size = int(driver_module._SCAN_PAGE)  # noqa: SLF001 - the walk's own page size
+    where = driver._filter_sql(admission.to_filter())  # noqa: SLF001
+    samples: list[_Sample] = []
+    limit = 1
+    for _ in range(max(1, repeats)):
+        ids, per_page, total_ms = _walk_once(driver, where, page_size)
+        limit = len(ids) or 1
+        one_pass_ids, single_scan_ms, one_pass_ids_ms = _one_pass(driver, where, limit=limit)
+        samples.append(
+            _Sample(
+                ids=ids,
+                per_page=per_page,
+                total_ms=total_ms,
+                one_pass_ids=one_pass_ids,
+                single_scan_ms=single_scan_ms,
+                one_pass_ids_ms=one_pass_ids_ms,
+            )
+        )
+    fastest_walk = min(samples, key=lambda sample: sample.total_ms)
+    fastest_pass = min(samples, key=lambda sample: sample.one_pass_ids_ms)
     if verify:
         expected = driver._admitted_ids(admission)  # noqa: SLF001
-        if expected != ids:
+        if expected != fastest_walk.ids:
             raise RuntimeError(
-                f"the paged walk returned {len(ids)} ids but the driver returned"
+                f"the paged walk returned {len(fastest_walk.ids)} ids but the driver returned"
                 f" {len(expected)}: the instrument no longer mirrors _admitted_ids"
             )
-    return AdmissionWalk(ids=ids, per_page=tuple(per_page), total_ms=total_ms, single_scan_ms=single_scan_ms)
+        if fastest_pass.one_pass_ids != fastest_walk.ids:
+            raise RuntimeError(
+                f"the paged walk returned {len(fastest_walk.ids)} ids but one unbounded scan of the"
+                f" same clause returned {len(fastest_pass.one_pass_ids)}: the walk is not one pass"
+            )
+    return AdmissionWalk(
+        ids=fastest_walk.ids,
+        per_page=fastest_walk.per_page,
+        total_ms=fastest_walk.total_ms,
+        single_scan_ms=fastest_pass.single_scan_ms,
+        one_pass_ids_ms=fastest_pass.one_pass_ids_ms,
+    )
 
 
 def _warm_walk(driver: LanceDbEmbeddedStore, admission: StaticAdmission) -> None:
@@ -374,11 +466,12 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     The exponent is what the walk's total cost does as rows grow. It is not a
     fragment claim: at a fixed page size the walk multiplies the page count by
-    the per-page scan, so the exponent approaches 2 by construction, and a
-    single-scale run cannot separate 1 from 2 at all. The basis is recorded on
-    every row for that reason, and it is only computed within one shape: a
-    copied corpus carries thousands of live fragments while a table appended in
-    batches carries a handful.
+    the per-page cost, so an offset cursor that re-scans from the top approaches
+    2 while a cursor on the ordering key approaches 1, and a single-scale run
+    cannot separate the two at all. The basis is recorded on every row for that
+    reason, and it is only computed within one shape: a copied corpus carries
+    thousands of live fragments while a table appended in batches carries a
+    handful.
     """
     measured: list[dict[str, Any]] = []
     shapes = sorted({str(entry["shape"]) for entry in corpora})
@@ -407,8 +500,9 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     ),
                     "exponent": round(math.log(large_ms / small_ms) / math.log(large_rows / small_rows), 2),
                     "exponent_basis": (
-                        "pages x per-page scan growth (a fixed page size approaches 2); a row-count"
-                        " exponent, not a fragment count"
+                        "pages x per-page cost over one pass (each page reads only the rows past its"
+                        " cursor, so the exponent approaches 1); a row-count exponent, not a"
+                        " fragment count"
                     ),
                 }
             )
@@ -416,21 +510,32 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _page_fit(pages: list[dict[str, Any]]) -> dict[str, float]:
-    """Least-squares line through the measured pages: cost against offset."""
-    offsets = [float(page["offset"]) for page in pages]
+    """Least-squares line through the measured pages: cost against page position.
+
+    Position is the coordinate every walk has, whatever its cursor: a page that
+    starts past the last id it read costs its own rows, so its fitted slope stays
+    near zero, while an offset page grows with everything it walks over again.
+    """
+    positions = [float(index) for index in range(len(pages))]
     costs = [float(page["ms"]) for page in pages]
-    mean_offset = sum(offsets) / len(offsets)
+    mean_position = sum(positions) / len(positions)
     mean_cost = sum(costs) / len(costs)
-    spread = sum((offset - mean_offset) ** 2 for offset in offsets)
-    slope = (
-        sum((offset - mean_offset) * (cost - mean_cost) for offset, cost in zip(offsets, costs, strict=True))
+    spread = sum((position - mean_position) ** 2 for position in positions)
+    fitted = (
+        sum(
+            (position - mean_position) * (cost - mean_cost)
+            for position, cost in zip(positions, costs, strict=True)
+        )
         / spread
         if spread
         else 0.0
     )
+    # A page of a fixed size cannot get cheaper as the walk proceeds, so a
+    # negative fitted slope is noise and the projection stays flat.
+    slope = max(0.0, fitted)
     return {
-        "intercept_ms": mean_cost - slope * mean_offset,
-        "per_offset_ms": slope,
+        "intercept_ms": mean_cost - slope * mean_position,
+        "per_page_ms": slope,
     }
 
 
@@ -438,8 +543,8 @@ def _page_risk(series: list[dict[str, Any]], page_size: int) -> dict[str, Any] |
     """Project the walk from fitted measured pages, or publish nothing.
 
     A projection needs a measured multi-page walk: with one page per table there
-    is no per-offset slope to fit, and a projection would be an assumption about
-    scan cost dressed as a measurement.
+    is no per-page slope to fit, and a projection would be an assumption about
+    per-page cost dressed as a measurement.
     """
     multi_page = [entry for entry in series if len(entry["per_page"]) >= 2]
     if not multi_page:
@@ -447,24 +552,23 @@ def _page_risk(series: list[dict[str, Any]], page_size: int) -> dict[str, Any] |
     target = max(multi_page, key=lambda entry: int(entry["rows"]))
     fit = _page_fit(target["per_page"])
     pages_at_a_million = math.ceil(1_000_000 / page_size)
-    offsets = [index * page_size for index in range(pages_at_a_million)]
-    projected = sum(fit["intercept_ms"] + fit["per_offset_ms"] * offset for offset in offsets)
+    projected = sum(fit["intercept_ms"] + fit["per_page_ms"] * index for index in range(pages_at_a_million))
     return {
-        "model": "least-squares fit of page ms on offset over the largest measured walk",
+        "model": "least-squares fit of page ms on page position over the largest measured walk",
         "fitted_from": {
             "rows": int(target["rows"]),
             "pages": len(target["per_page"]),
             "total_ms": float(target["total_ms"]),
         },
         "intercept_ms": round(fit["intercept_ms"], 3),
-        "per_offset_ms": round(fit["per_offset_ms"], 8),
+        "per_page_ms": round(fit["per_page_ms"], 3),
         "pages_at_1m": pages_at_a_million,
         "extrapolated_1m_ms": round(projected, 1),
         "statement": (
             "the page size is the risk, not the row count: at"
             f" {page_size} rows a page, {int(target['rows'])} rows already pay"
             f" {len(target['per_page'])} pages for {float(target['total_ms']):.1f} ms, and the page"
-            f" fit over those offsets puts 1M rows at {pages_at_a_million} pages and about"
+            f" fit over those positions puts 1M rows at {pages_at_a_million} pages and about"
             f" {projected:.0f} ms"
         ),
     }
@@ -497,12 +601,14 @@ def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
     largest = max(series or corpora, key=lambda entry: int(entry["rows"]))
     statement = (
         f"the admission walk grows with a row-count exponent of {worst:.2f} between the measured"
-        f" scales of one dataset shape ({shape}); the exponent is pages x per-page scan growth, so a"
-        f" fixed page size approaches 2"
+        f" scales of one dataset shape ({shape}); each page reads only the rows past its cursor, so"
+        f" the exponent approaches 1"
         f"; the largest measured table ({int(largest['rows'])} rows) pays"
         f" {float(largest['total_ms']):.1f} ms over {int(largest['pages'])} pages of"
-        f" {page_size} rows, which is {float(largest['walk_over_single_scan']):.2f}x a single"
-        f" projection scan of the same table"
+        f" {page_size} rows, which is {float(largest['walk_over_one_pass']):.2f}x one pass yielding"
+        f" the same ids ({float(largest['one_pass_ids_ms']):.1f} ms) and"
+        f" {float(largest['walk_over_single_scan']):.2f}x the raw projection scan of the same table"
+        f" ({float(largest['single_scan_ms']):.1f} ms)"
     )
     risk = _page_risk(series or corpora, page_size)
     if risk is None:
@@ -576,21 +682,25 @@ def render_markdown(record: dict[str, Any]) -> str:
     append("")
     append(f"- generated: {record['generated_at']}")
     append(f"- page size: {record['page_size']} rows (the walk's own constant)")
-    append("- walk: `ORDER BY chunk_id LIMIT page_size OFFSET n` per page, ids only")
+    append(
+        "- walk: `ORDER BY chunk_id LIMIT page_size` per page, each page starting past the last id"
+        " it read, ids only"
+    )
     append("")
     append("## Walk cost")
     append("")
     append(
         "| corpus | rows | pages | ids | total ms | us/row | median page ms | first page ms"
-        " | last page ms | single scan ms | walk/scan |"
+        " | last page ms | single scan ms | walk/scan | one pass ids ms | walk/one pass |"
     )
-    append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for entry in record["corpora"]:
         append(
             f"| {entry['name']} | {entry['rows']} | {entry['pages']} | {entry['ids']}"
             f" | {entry['total_ms']} | {entry['us_per_row']} | {entry['page_ms_median']}"
             f" | {entry['page_ms_first']} | {entry['page_ms_last']}"
-            f" | {entry['single_scan_ms']} | {entry['walk_over_single_scan']} |"
+            f" | {entry['single_scan_ms']} | {entry['walk_over_single_scan']}"
+            f" | {entry['one_pass_ids_ms']} | {entry['walk_over_one_pass']} |"
         )
     append("")
     append("## Per page")
@@ -598,10 +708,11 @@ def render_markdown(record: dict[str, Any]) -> str:
     for entry in record["corpora"]:
         append(f"### {entry['name']} ({entry['rows']} rows)")
         append("")
-        append("| page | offset | rows | ms |")
+        append("| page | cursor | rows | ms |")
         append("| --- | --- | --- | --- |")
         for index, page in enumerate(entry["per_page"], start=1):
-            append(f"| {index} | {page['offset']} | {page['rows']} | {page['ms']} |")
+            cursor = "(start)" if page["cursor"] is None else f"after {page['cursor']}"
+            append(f"| {index} | {cursor} | {page['rows']} | {page['ms']} |")
         append("")
     append("## Dataset shape and the hydrated candidate window")
     append("")

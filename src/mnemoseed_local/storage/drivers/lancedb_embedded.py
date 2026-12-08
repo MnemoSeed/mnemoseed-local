@@ -1373,29 +1373,41 @@ class LanceDbEmbeddedStore:
         hits.sort(key=_rank_key)
         return hits[:top_k]
 
+    def _page_clause(self, where: str | None, cursor: str | None) -> str | None:
+        """The page predicate: the filter, narrowed to the rows past the cursor."""
+        if cursor is None:
+            return where
+        past = f"chunk_id > {_escape(cursor)}"
+        return past if where is None else f"({where}) AND {past}"
+
+    def _page_query(self, where: str | None, *, cursor: str | None, columns: Sequence[str]) -> Any:
+        """One page of the id-ordered scan: the cursor it starts past, its rows, its bound."""
+        query = self._table.search()
+        clause = self._page_clause(where, cursor)
+        if clause is not None:
+            query = query.where(clause)
+        return (
+            query.select(list(columns))
+            .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+            .limit(_SCAN_PAGE)
+        )
+
     def _admitted_ids(self, admission: StaticAdmission) -> list[str]:
         """Step 1: an id-only projection scan under the static admission.
 
-        Ordered by id so a page boundary can never skip or repeat a row: offset
-        paging over an unordered scan has no stable notion of "the next page".
+        Ordered by id, and each page starts past the last id it read, so a page
+        reads only the rows no earlier page read: the walk is one pass. A page
+        boundary can then neither skip nor repeat a row.
         """
         where = self._filter_sql(admission.to_filter())
         ids: list[str] = []
-        offset = 0
+        cursor: str | None = None
         while True:
-            page = (
-                self._table.search()
-                .where(where)
-                .select(["chunk_id"])
-                .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
-                .limit(_SCAN_PAGE)
-                .offset(offset)
-                .to_list()
-            )
+            page = self._page_query(where, cursor=cursor, columns=("chunk_id",)).to_list()
             ids.extend(str(row["chunk_id"]) for row in page)
             if len(page) < _SCAN_PAGE:
                 return ids
-            offset += len(page)
+            cursor = ids[-1]
 
     def _rows_by_ids(self, chunk_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
         """Full rows for a known id set (the candidate window)."""
@@ -1408,28 +1420,27 @@ class LanceDbEmbeddedStore:
     # ------------------------------------------------------------- the face
 
     def _build_face(self) -> VectorFace:
-        """Read every row's vector and admission columns into a new face."""
+        """Read every row's vector and admission columns into a new face.
+
+        The same one-pass walk as the admission scan: each page starts past the
+        last id it read, so no row's vector is fetched twice.
+        """
         face = VectorFace(dimensions=self.dimensions)
         entries: list[tuple[FaceRow, numpy.ndarray]] = []
-        offset = 0
+        cursor: str | None = None
         while True:
-            table = (
-                self._table.search()
-                .select(
-                    [
-                        "chunk_id",
-                        "vector_dense",
-                        "explicit_pin",
-                        "provenance",
-                        "ingested_at",
-                        "consolidated",
-                    ]
-                )
-                .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
-                .limit(_SCAN_PAGE)
-                .offset(offset)
-                .to_arrow()
-            )
+            table = self._page_query(
+                None,
+                cursor=cursor,
+                columns=(
+                    "chunk_id",
+                    "vector_dense",
+                    "explicit_pin",
+                    "provenance",
+                    "ingested_at",
+                    "consolidated",
+                ),
+            ).to_arrow()
             page = table.num_rows
             if page == 0:
                 break
@@ -1462,7 +1473,7 @@ class LanceDbEmbeddedStore:
                 )
             if page < _SCAN_PAGE:
                 break
-            offset += page
+            cursor = str(ids[-1])
         face.load(entries)
         return face
 
