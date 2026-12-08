@@ -154,12 +154,13 @@ reader could be pinned to, so every retained version stays openable. Old
 versions are reclaimed by the prune that lands in a later slice, so a compacted
 home keeps its version depth.
 
-Automatic maintenance is **gated on that first attended run**. Ingest leaves a
-real home far deeper than the automatic budget (more than 256 retained
-versions), so until an operator has run `mnemoseed-local maintain --compact`
-(and, once it exists, its prune) to bring the depth down, the daemon does not
-rewrite anything — it only reports `maintenance_due_manual` in the `/healthz`
-block and in `maintain --status`, and keeps the shape it was given.
+Automatic maintenance is **gated on the version budget**. Ingest leaves a real
+home far deeper than it (more than 256 retained versions), and a compact merges
+fragments without lowering that depth — the prune that lands in a later slice
+is what reclaims it. Until the depth is inside the budget the daemon does not
+rewrite anything: once the dataset crosses 64 live fragments it reports
+`maintenance_due_manual` in the `/healthz` block and in `maintain --status`,
+and keeps the shape it was given.
 
 Once the depth is inside the budget, the daemon maintains the shape on its own:
 a 60 s tick reads the cached shape and compacts when the dataset is fragmented
