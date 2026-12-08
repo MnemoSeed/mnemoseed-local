@@ -22,16 +22,18 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from mnemoseed_local.util.atomic_file import write_text_atomically
 
 __all__ = [
+    "BLOCKED_DUE_MANUAL",
     "MAINTENANCE_STATE_NAME",
     "MaintenanceMeasure",
     "MaintenanceResult",
     "MaintenanceState",
     "MaintenanceStatus",
+    "MaintenanceSurface",
     "blocked_reason",
     "maintenance_path",
     "read_maintenance_state",
@@ -44,10 +46,11 @@ logger = logging.getLogger(__name__)
 #: directory, so moving the dataset moves its maintenance record with it.
 MAINTENANCE_STATE_NAME = "dataset.maintenance.json"
 
-#: The reason a call left the dataset alone: the store was mid-write, or the
-#: engine offers no compaction at all.
+#: The reason a call left the dataset alone: the store was mid-write, the engine
+#: offers no compaction, or the shape is past what the automatic path may spend.
 BLOCKED_BUSY = "busy"
 BLOCKED_NOT_SUPPORTED = "not_supported"
+BLOCKED_DUE_MANUAL = "maintenance_due_manual"
 
 
 class MaintenanceStatus(StrEnum):
@@ -56,6 +59,8 @@ class MaintenanceStatus(StrEnum):
     DONE = "done"
     BUSY = "busy"
     UNSUPPORTED = "unsupported"
+    #: The automatic path measured the shape and left the rewrite to the verb.
+    MANUAL = "manual"
 
 
 @dataclass(frozen=True)
@@ -79,7 +84,11 @@ class MaintenanceState:
     live_fragments: int | None = None
     retained_versions: int | None = None
     live_bytes: int | None = None
+    #: Rows deleted in fragments the dataset still serves. Only the full
+    #: measurement walks them, so a cheap tick leaves the last count in place and
+    #: ``tombstones_at`` says when it was read.
     live_deleted_rows: int | None = None
+    tombstones_at: float | None = None
     last_compact_at: float | None = None
     last_compact_s: float | None = None
     fragments_before: int | None = None
@@ -107,6 +116,7 @@ class MaintenanceState:
             retained_versions=count("retained_versions"),
             live_bytes=count("live_bytes"),
             live_deleted_rows=count("live_deleted_rows"),
+            tombstones_at=at("tombstones_at"),
             last_compact_at=at("last_compact_at"),
             last_compact_s=at("last_compact_s"),
             fragments_before=count("fragments_before"),
@@ -125,6 +135,23 @@ class MaintenanceResult:
     before: MaintenanceMeasure | None = field(default=None)
     #: False when the snapshot could not be written; the call still did its work.
     cached: bool = True
+
+
+@runtime_checkable
+class MaintenanceSurface(Protocol):
+    """What a driver offers the maintenance paths, and nothing more.
+
+    The loop calls all three, so a driver that offers only some of them is
+    rejected where the loop is built instead of failing on every tick.
+    """
+
+    def measure_maintenance(self, *, shape_only: bool = False) -> MaintenanceMeasure: ...
+
+    def note_maintenance(
+        self, measure: MaintenanceMeasure, *, outcome: MaintenanceStatus | None = None
+    ) -> MaintenanceState: ...
+
+    def maintain(self, *, lock_timeout_s: float | None = None) -> MaintenanceResult: ...
 
 
 def _number(value: object) -> float | None:
@@ -146,7 +173,11 @@ def blocked_reason(status: MaintenanceStatus) -> str | None:
     """
     if status is MaintenanceStatus.DONE:
         return None
-    return BLOCKED_NOT_SUPPORTED if status is MaintenanceStatus.UNSUPPORTED else BLOCKED_BUSY
+    if status is MaintenanceStatus.UNSUPPORTED:
+        return BLOCKED_NOT_SUPPORTED
+    if status is MaintenanceStatus.MANUAL:
+        return BLOCKED_DUE_MANUAL
+    return BLOCKED_BUSY
 
 
 def read_maintenance_state(vector_uri: str | os.PathLike[str]) -> MaintenanceState | None:

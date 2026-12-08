@@ -141,6 +141,9 @@ reports and rewrites it:
   fragments, retained versions, live bytes, tombstones — and records it for
   `/healthz` (the `maintenance` block). It is a read: no daemon, no lock, and a
   home that has never written a chunk simply reports that there is no dataset.
+  The tombstone count is the one number the automatic tick does not read (it
+  costs a scan per deletion file), so it is carried from the last `--status` or
+  the last real compaction, and the snapshot records when it was counted.
 - `mnemoseed-local maintain --compact` merges the fragments in place. Run
   `mnemoseed-local off` first: the verb refuses while the memory service is on,
   while the daemon still answers `/healthz`, and whenever it cannot rule a
@@ -149,9 +152,22 @@ reports and rewrites it:
 Compaction is **non-destructive**: it rewrites fragments and drops nothing a
 reader could be pinned to, so every retained version stays openable. Old
 versions are reclaimed by the prune that lands in a later slice, so a compacted
-home keeps its version depth. A home that is deeper than the compaction budget
-(more than 64 retained versions, or more than 2 GiB live) is a manual, attended
-run by design: nothing compacts on its own in this release.
+home keeps its version depth.
+
+Automatic maintenance is **gated on the version budget**. Ingest leaves a real
+home far deeper than it (more than 256 retained versions), and a compact merges
+fragments without lowering that depth — the prune that lands in a later slice
+is what reclaims it. Until the depth is inside the budget the daemon does not
+rewrite anything: once the dataset crosses 64 live fragments it reports
+`maintenance_due_manual` in the `/healthz` block and in `maintain --status`,
+and keeps the shape it was given.
+
+Once the depth is inside the budget, the daemon maintains the shape on its own:
+a 60 s tick reads the cached shape and compacts when the dataset is fragmented
+(64 or more live fragments) and at most once every 15 minutes. The rewrite runs
+on a thread the loop owns — never on boot, never on a request — and the tick
+never waits for the writer. A dataset that grows past 2 GiB live is a manual,
+attended run again, on the same line.
 
 ## Documentation and support
 

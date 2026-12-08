@@ -24,11 +24,10 @@ from typing import Any
 
 import auth_support
 import httpx
+import maintenance_support as fixture
 import pytest
-import score_support
 
 from mnemoseed_local.rest_client import DaemonUnavailableError
-from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.maintenance import (
     MAINTENANCE_STATE_NAME,
@@ -36,43 +35,21 @@ from mnemoseed_local.storage.maintenance import (
     maintenance_path,
     read_maintenance_state,
 )
-from mnemoseed_local.storage.ports import ChunkFilter
-from mnemoseed_local.storage.score_store import ScoreStore
 from mnemoseed_local.storage.version_gate import STORAGE_MARKER_NAME
 from mnemoseed_local.util import atomic_file
 
-_DIM = 8
-_PROFILE = "alice"
-_QUERY = [1.0] + [0.0] * (_DIM - 1)
-#: The fragmented fixture: one commit per batch makes one fragment per batch.
-_BATCHES = 20
-_PER_BATCH = 10
-_ROWS = _BATCHES * _PER_BATCH
-#: Every tenth chunk is deleted, so the deletion lands inside one fragment and
-#: leaves a tombstone instead of dropping the fragment whole.
-_DELETED_EVERY = 10
-
-
-def _stamp(index: int) -> ChunkStamp:
-    return ChunkStamp(
-        chunk_id=f"c{index:04d}",
-        profile_id=_PROFILE,
-        text=f"body of chunk {index}",
-        cognitive_tier=CognitiveTier.TIER_1,
-        model_id="test",
-        cues=Cues(entities=["AtlasDb"]),
-        provenance=Provenance(
-            asserted_by="capture", session_id="s1", source="capture.session", confidence=1.0
-        ),
-        decay_weight=1.0,
-        ingested_at=1.0,
-    )
-
-
-def _dense(index: int) -> list[float]:
-    vector = [0.0] * _DIM
-    vector[index % _DIM] = 1.0
-    return vector
+# The fragmented-home fixture, aliased to the identifiers these tests already use.
+_DIM = fixture.DIM
+_BATCHES = fixture.BATCHES
+_ROWS = fixture.ROWS
+_DELETED_EVERY = fixture.DELETED_EVERY
+_fragment = fixture.fragment
+_live_rows = fixture.live_rows
+_search = fixture.search
+_ids = fixture.ids
+_rows = fixture.rows
+_stamp = fixture.stamp
+_dense = fixture.dense
 
 
 class _Clock:
@@ -83,40 +60,6 @@ class _Clock:
 
     def __call__(self) -> float:
         return self.now
-
-
-def _open(root: Path, clock: _Clock | None = None) -> tuple[LanceDbEmbeddedStore, ScoreStore]:
-    store = LanceDbEmbeddedStore(uri=root / "chunks.lance", dimensions=_DIM, clock=clock)
-    scores = ScoreStore(root / "scores.db")
-    store.attach_scores(scores)
-    return store, scores
-
-
-def _fragment(root: Path, clock: _Clock | None = None) -> tuple[LanceDbEmbeddedStore, ScoreStore]:
-    """A home shaped like ingest leaves it: many fragments and tombstones."""
-    store, scores = _open(root, clock)
-    stamps = [_stamp(index) for index in range(_ROWS)]
-    for batch in range(_BATCHES):
-        members = stamps[batch * _PER_BATCH : (batch + 1) * _PER_BATCH]
-        store.upsert_chunks([(chunk, _dense(int(chunk.chunk_id[1:])), None) for chunk in members])
-    score_support.seed_scores(scores, stamps)
-    for index in range(0, _ROWS, _DELETED_EVERY):
-        store.delete_chunk(f"c{index:04d}")
-    store.select_recall_path("split")
-    return store, scores
-
-
-def _live_rows() -> int:
-    return _ROWS - len(range(0, _ROWS, _DELETED_EVERY))
-
-
-def _search(store: LanceDbEmbeddedStore, *, top_k: int = 20) -> list[tuple[str, float, str]]:
-    hits = store.search(_QUERY, None, ChunkFilter(profile_id=_PROFILE), top_k)
-    return [(hit.chunk.chunk_id, hit.similarity, hit.chunk.text) for hit in hits]
-
-
-def _ids(store: LanceDbEmbeddedStore) -> list[str]:
-    return sorted(chunk.chunk_id for chunk in store.snapshot_read(ChunkFilter(profile_id=_PROFILE)))
 
 
 def _search_p50_ms(store: LanceDbEmbeddedStore, samples: int = 9) -> float:
@@ -180,18 +123,13 @@ def test_a_compaction_keeps_every_id_and_the_top_twenty(tmp_path: Path) -> None:
     try:
         before_ids = _ids(store)
         before_top = _search(store)
-        before_rows = {
-            chunk.chunk_id: chunk.text for chunk in store.snapshot_read(ChunkFilter(profile_id=_PROFILE))
-        }
+        before_rows = _rows(store)
 
         store.maintain()
 
         assert _ids(store) == before_ids
         assert _search(store) == before_top
-        after_rows = {
-            chunk.chunk_id: chunk.text for chunk in store.snapshot_read(ChunkFilter(profile_id=_PROFILE))
-        }
-        assert after_rows == before_rows
+        assert _rows(store) == before_rows
     finally:
         scores.close()
 
@@ -246,6 +184,67 @@ def test_a_busy_store_reports_busy_and_compacts_nothing(tmp_path: Path) -> None:
 
         # A plain measurement is not an attempt, so it leaves the reason alone.
         assert store.refresh_maintenance_state().blocked_reason == "busy"
+    finally:
+        scores.close()
+
+
+def test_a_held_snapshot_does_not_raise_on_the_busy_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The automatic loop takes this branch whenever a writer holds the lock.
+
+    A `/healthz` poll opening the snapshot at that moment must not turn the
+    answer into an exception: the call reports ``busy`` and the snapshot stays
+    as it was.
+    """
+
+    store, scores = _fragment(tmp_path)
+    try:
+
+        def never(temporary: str, path: Path) -> None:
+            raise PermissionError("the target is held open")
+
+        monkeypatch.setattr(atomic_file, "_replace_once", never)
+
+        def hold() -> None:
+            with store._write_lock:  # noqa: SLF001 - the lock the writer takes
+                time.sleep(0.4)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        time.sleep(0.1)
+        try:
+            result = store.maintain(lock_timeout_s=0)
+        finally:
+            holder.join()
+
+        assert result.status.value == "busy"
+        assert result.cached is False
+        assert not maintenance_path(store.uri).exists()
+        assert store.row_count == _live_rows()
+    finally:
+        scores.close()
+
+
+def test_a_held_snapshot_does_not_raise_on_the_unsupported_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, scores = _fragment(tmp_path)
+    try:
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise NotImplementedError("this engine has no compaction")
+
+        def never(temporary: str, path: Path) -> None:
+            raise PermissionError("the target is held open")
+
+        monkeypatch.setattr(type(store._table), "optimize", refuse)  # noqa: SLF001 - fixture surgery
+        monkeypatch.setattr(atomic_file, "_replace_once", never)
+        result = store.maintain()
+
+        assert result.status.value == "unsupported"
+        assert result.cached is False
+        assert result.state.live_fragments == _BATCHES, "the measurement still reaches the caller"
     finally:
         scores.close()
 
@@ -387,6 +386,7 @@ def test_the_state_is_cached_beside_the_dataset_marker(tmp_path: Path) -> None:
             "retained_versions",
             "live_bytes",
             "live_deleted_rows",
+            "tombstones_at",
             "last_compact_at",
             "last_compact_s",
             "fragments_before",
@@ -550,12 +550,14 @@ def test_healthz_serves_the_cached_state_and_never_measures(
     def never_measure(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("the health endpoint measured the dataset")
 
-    monkeypatch.setattr(LanceDbEmbeddedStore, "_measure", never_measure)
+    monkeypatch.setattr(LanceDbEmbeddedStore, "measure_maintenance", never_measure)
 
     with auth_support.boot(tmp_path) as client:
         body = client.get("/healthz").json()
 
-    assert body["maintenance"] == cached.as_dict()
+    block = body["maintenance"]
+    assert {name: value for name, value in block.items() if name != "auto"} == cached.as_dict()
+    assert set(block["auto"]) == {"enabled", "last_tick_at", "next_tick_at"}
     assert body["maintenance"]["live_deleted_rows"] == 0
     assert body["maintenance"]["fragments_after"] is not None
 
@@ -842,3 +844,69 @@ def test_the_status_verb_reports_a_home_with_no_dataset_and_creates_nothing(
     assert "no dataset" in out.lower()
     assert str(uri).replace("\\", "/") in out.replace("\\", "/")
     assert not uri.exists(), "asking for the state must not create the dataset"
+
+
+def _record(instance_id: str, base_url: str) -> None:
+    """Leave a live endpoint record in the test home, exactly as a daemon would."""
+    from mnemoseed_local import endpoint
+
+    endpoint.write_endpoint(
+        endpoint.EndpointRecord(pid=os.getpid(), instance_id=instance_id, base_url=base_url, started_at=0.0)
+    )
+
+
+def test_the_compact_verb_refuses_a_live_record_with_no_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A recorded process that will not verify is not proof that nothing serves.
+
+    The record is the only thing between this verb and a rewrite under a daemon
+    that is merely too busy to answer, so an unverified one refuses.
+    """
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch)
+    store, scores = _fragment(tmp_path)
+    scores.close()
+    before = _fragment_count(uri)
+    _record("recorded-instance", f"http://{LOOPBACK_HOST}:{unused_loopback_port()}")
+
+    assert main(["maintain", "--compact"]) == 1
+
+    assert "could not be read" in capsys.readouterr().err.lower()
+    assert _fragment_count(uri) == before
+    assert not maintenance_path(uri).exists()
+
+
+def test_the_compact_verb_refuses_an_instance_that_answers_as_somebody_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Something serves that address, but not the daemon the record names."""
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+    from fastapi import FastAPI
+
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch)
+    store, scores = _fragment(tmp_path)
+    scores.close()
+    before = _fragment_count(uri)
+
+    app = FastAPI()
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok", "instance_id": "somebody-else"}
+
+    port = unused_loopback_port()
+    with auth_support.live_server(app, port) as base_url:
+        assert base_url == f"http://{LOOPBACK_HOST}:{port}"
+        _record("recorded-instance", base_url)
+
+        assert main(["maintain", "--compact"]) == 1
+
+    assert "could not be read" in capsys.readouterr().err.lower()
+    assert _fragment_count(uri) == before
+    assert not maintenance_path(uri).exists()

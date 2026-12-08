@@ -24,7 +24,7 @@ from mnemoseed_local.config import (
     Config,
 )
 from mnemoseed_local.retrieve.readview import ScoreReader
-from mnemoseed_local.storage.maintenance import MaintenanceState
+from mnemoseed_local.storage.maintenance import MaintenanceState, MaintenanceSurface
 from mnemoseed_local.storage.ports import (
     CapabilityStartupError,
     Embedder,
@@ -174,6 +174,17 @@ class Stores:
         return dict(coverage) if isinstance(coverage, dict) else None
 
     @property
+    def maintenance_driver(self) -> Any | None:
+        """The vector driver the automatic loop drives.
+
+        The loop calls the whole maintenance surface — a cheap measure, the
+        snapshot write a tick makes, and the rewrite — so a driver that offers
+        only some of it is rejected here instead of raising on every tick.
+        """
+        driver = self._vector_driver()
+        return driver if isinstance(driver, MaintenanceSurface) else None
+
+    @property
     def maintenance(self) -> dict[str, Any] | None:
         """The cached compaction snapshot, as ``/healthz`` reports it.
 
@@ -181,13 +192,17 @@ class Stores:
         costs hundreds of milliseconds to measure, so a request handler never
         computes it. A driver that does not maintain reports nothing.
         """
-        store = self.instances["vector"].get(DEFAULT_INSTANCE)
-        driver = getattr(store, "inner", store)
+        driver = self._vector_driver()
         read = getattr(driver, "maintenance_state", None)
         if not callable(read):
             return None
         state = read()
         return state.as_dict() if isinstance(state, MaintenanceState) else None
+
+    def _vector_driver(self) -> Any:
+        """The primary vector instance, unwrapped from the read-side score overlay."""
+        store = self.instances["vector"].get(DEFAULT_INSTANCE)
+        return getattr(store, "inner", store)
 
     @property
     def meta(self) -> MetaStore:
