@@ -386,6 +386,7 @@ def test_the_state_is_cached_beside_the_dataset_marker(tmp_path: Path) -> None:
             "retained_versions",
             "live_bytes",
             "live_deleted_rows",
+            "tombstones_at",
             "last_compact_at",
             "last_compact_s",
             "fragments_before",
@@ -549,7 +550,7 @@ def test_healthz_serves_the_cached_state_and_never_measures(
     def never_measure(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("the health endpoint measured the dataset")
 
-    monkeypatch.setattr(LanceDbEmbeddedStore, "_measure", never_measure)
+    monkeypatch.setattr(LanceDbEmbeddedStore, "measure_maintenance", never_measure)
 
     with auth_support.boot(tmp_path) as client:
         body = client.get("/healthz").json()
