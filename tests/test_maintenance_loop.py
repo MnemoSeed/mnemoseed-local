@@ -533,6 +533,23 @@ def test_a_changed_decision_is_reported_again(caplog: pytest.LogCaptureFixture) 
         loop.stop()
 
 
+def test_every_rewrite_reports_itself(caplog: pytest.LogCaptureFixture) -> None:
+    """Two cycles are two events: the done line carries that run's numbers."""
+    clock = _Clock()
+    store = _FakeStore(_MEASURED)
+    loop, executor = _loop(store, clock)
+    try:
+        with caplog.at_level(logging.INFO, logger="mnemoseed_local.daemon.maintenance"):
+            _tick(loop)
+            clock.now += 900.0
+            _tick(loop)
+
+        done = [record for record in caplog.records if "compaction done" in record.getMessage()]
+        assert len(done) == 2, "a second cycle must not be silent"
+    finally:
+        loop.stop()
+
+
 def test_a_driver_without_the_whole_surface_is_rejected() -> None:
     """A partial driver must be refused where the loop is built, not on every tick."""
     from mnemoseed_local.storage.factory import Stores

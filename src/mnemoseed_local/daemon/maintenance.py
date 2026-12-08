@@ -177,8 +177,8 @@ class MaintenanceLoop:
         return self._report(MaintenanceTick(ran, blocked_reason(result.status), result), measured)
 
     def _report(self, tick: MaintenanceTick, measured: MaintenanceMeasure) -> MaintenanceTick:
-        """Log a decision once, for as long as it is the standing one."""
-        if tick.reason == self._reported_reason:
+        """Log a standing decision once; a rewrite reports its own numbers each time."""
+        if tick.reason is not None and tick.reason == self._reported_reason:
             return tick
         self._reported_reason = tick.reason
         if tick.ran:
