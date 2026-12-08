@@ -23,6 +23,12 @@ never-reinforced default: ``decay_weight = decay(ingested_at)``,
 ``last_hit_at = NULL``. Seeding copies the five columns out of the vector table
 one page at a time (insert-only: a running reinforcement is never rolled back)
 and reports progress through ``score_meta``.
+
+``score_meta.change_seq`` counts the transactions that mutated ``chunk_score``.
+It is bumped inside the same transaction as the mutation it counts, so a reader
+that compares it against the sequence it last saw knows whether the table moved
+without reading it. A store that never wrote carries no row and reads 0, so an
+older home needs no migration.
 """
 
 from __future__ import annotations
@@ -121,6 +127,16 @@ VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(chunk_id) DO NOTHING
 """
 
+#: The counter a reader compares against the sequence it last read. It is bumped
+#: inside the writing transaction, and SQLite keeps ``chunk_score`` writes
+#: serialized, so a committed value is never behind a committed row.
+_CHANGE_SEQ_KEY = "change_seq"
+
+_BUMP_CHANGE_SEQ = """
+INSERT INTO score_meta (key, value) VALUES (?, '1')
+ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+"""
+
 #: The five mutable score columns a chunk row used to carry. Their current state
 #: lives here; the vector table is rebuilt without them.
 SCORE_FIELDS: tuple[str, ...] = (
@@ -168,6 +184,7 @@ class ChunkScores(Protocol):
 
     A read for the ranking join and a delete for the row-removal paths: the
     driver never writes a score, so it never learns the write vocabulary.
+    ``change_seq`` tells a read-side cache whether the table moved.
     """
 
     def get_many(self, chunk_ids: Sequence[str]) -> Mapping[str, ChunkScore]: ...
@@ -175,6 +192,8 @@ class ChunkScores(Protocol):
     def delete_scores(self, chunk_ids: Sequence[str]) -> None: ...
 
     def count(self) -> int: ...
+
+    def change_seq(self) -> int: ...
 
     @property
     def seed_state(self) -> str | None: ...
@@ -388,6 +407,16 @@ class ScoreStore:
         raw = self._meta_value("schema_version")
         return int(raw) if raw is not None else 0
 
+    def change_seq(self) -> int:
+        """How many transactions have mutated ``chunk_score`` (0: none yet)."""
+        raw = self._meta_value(_CHANGE_SEQ_KEY)
+        return int(raw) if raw is not None else 0
+
+    @staticmethod
+    def _bump_change_seq(conn: sqlite3.Connection) -> None:
+        """Count one mutating transaction, inside that transaction."""
+        conn.execute(_BUMP_CHANGE_SEQ, (_CHANGE_SEQ_KEY,))
+
     # -------------------------------------------------------------- writes
 
     def apply(self, updates: Sequence[ScoreUpdate]) -> None:
@@ -408,6 +437,7 @@ class ScoreStore:
             return
         conn = self._conn()
         with _transaction(conn):
+            self._bump_change_seq(conn)
             conn.executemany(statement, rows)
 
     def delete_scores(self, chunk_ids: Sequence[str]) -> None:
@@ -417,6 +447,7 @@ class ScoreStore:
             return
         conn = self._conn()
         with _transaction(conn):
+            self._bump_change_seq(conn)
             for start in range(0, len(ids), _IN_BATCH):
                 batch = ids[start : start + _IN_BATCH]
                 clause = ", ".join("?" for _ in batch)
@@ -522,6 +553,7 @@ class ScoreStore:
                 break
             values = [_source_values(row) for row in page]
             with _transaction(conn):
+                self._bump_change_seq(conn)
                 conn.executemany(_INSERT_ONLY, values)
                 read_rows += len(values)
                 self._write_meta(conn, "seeded_rows", str(read_rows))
