@@ -1026,6 +1026,25 @@ class StorageError(Exception):
     """Base storage-layer error."""
 
 
+#: The stable token a lost snapshot pin reports at the HTTP boundary.
+SNAPSHOT_UNAVAILABLE = "recall_snapshot_unavailable"
+
+
+class SnapshotPinLost(StorageError):
+    """The version a read was pinned at is gone and a re-pin did not land.
+
+    A prune keeps the latest version and reclaims the ones behind it, so a read
+    that pinned an older one can find it removed. The reader re-pins once; when
+    that fails the loss is an answer of its own, never an empty page, because an
+    empty page reads as "this profile holds nothing".
+    """
+
+    code = SNAPSHOT_UNAVAILABLE
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"{SNAPSHOT_UNAVAILABLE}: {reason}")
+
+
 class OwnerConflictError(StorageError):
     """A second owner account was attempted (FR-6.1a single-user hard limit).
 

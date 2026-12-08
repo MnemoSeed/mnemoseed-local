@@ -34,9 +34,11 @@ from mnemoseed_local.dream import (
 )
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.ports import (
+    SNAPSHOT_UNAVAILABLE,
     Capability,
     ChunkFilter,
     DreamRun,
+    SnapshotPinLost,
     StorageError,
     TurnRange,
 )
@@ -96,6 +98,14 @@ class _ReadFailsStore(_FakeStore):
     def snapshot_read(self, filter: ChunkFilter) -> list[ChunkStamp]:
         del filter
         raise StorageError("store exploded")
+
+
+class _PinLostStore(_FakeStore):
+    """Store double whose pinned version a prune removed under the read."""
+
+    def snapshot_read(self, filter: ChunkFilter) -> list[ChunkStamp]:
+        del filter
+        raise SnapshotPinLost("version 41 is gone and the re-pin did not land")
 
 
 class _OrderProbeStore(_FakeStore):
@@ -488,6 +498,26 @@ def test_snapshot_read_failure_surfaces_typed_result(tmp_path: Path) -> None:
     # nothing persisted, nothing registered, no stray file
     assert meta.runs == []
     assert list(tmp_path.glob("*.json")) == []
+
+
+def test_a_lost_snapshot_pin_surfaces_as_a_typed_failure(tmp_path: Path) -> None:
+    """The capture read point never turns a lost pin into an empty snapshot.
+
+    A dream whose store lost the version it pinned reports the loss: an empty
+    snapshot would read as "this profile has nothing", and every later phase
+    would run on that answer.
+    """
+    fs = _snapshotter(_PinLostStore(), directory=tmp_path)
+
+    with pytest.raises(SnapshotPinLost) as caught:
+        fs._capture("alice", _RANGE)  # noqa: SLF001 - the read point this covers
+
+    assert SNAPSHOT_UNAVAILABLE in str(caught.value)
+    result = fs.request("alice", _RANGE)
+    assert result.ok is False
+    assert result.snapshot is None
+    assert result.error is not None and SNAPSHOT_UNAVAILABLE in result.error
+    assert list(tmp_path.glob("*.json")) == [], "a lost pin persists nothing"
 
 
 def test_empty_store_capture_is_valid(tmp_path: Path) -> None:

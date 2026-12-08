@@ -115,6 +115,7 @@ class _Profile:
     last_event: PoolEvent | None = None
     current_range: TurnRange | None = None
     dream_in_flight: bool = False  # a background (post-interrupt) dream still runs
+    snapshot_error: str | None = None  # the standing snapshot failure already reported
 
 
 class DreamTrigger:
@@ -342,12 +343,29 @@ class DreamTrigger:
         rec.current_range = event.turn_range
         result = self._snapshotter.request(profile_id, event.turn_range)
         if not result.ok:
+            self._report_snapshot_loss(profile_id, rec, result.error)
             rec.state = DreamState.ACCUMULATING
             rec.dream_in_flight = False
             rec.current_range = None
             return
+        rec.snapshot_error = None
         if rec.state is DreamState.TRIGGERED:
             rec.state = DreamState.SNAPSHOTTING
+
+    def _report_snapshot_loss(self, profile_id: str, rec: _Profile, error: str | None) -> None:
+        """Report a failed snapshot request once per standing reason.
+
+        The scheduler keeps retrying the same window, so warning on every
+        attempt would turn one lost pin into a stream of identical lines; a
+        different reason, or a reason that stopped standing, is new information.
+        """
+        if error != rec.snapshot_error:
+            logger.warning(
+                "dream snapshot failed for profile %s: %s; the window stays accumulating",
+                profile_id,
+                error,
+            )
+        rec.snapshot_error = error
 
     def _finish(self, profile_id: str, rec: _Profile) -> None:
         # safe-clear seam: purge the snapshot's range only once the merge for

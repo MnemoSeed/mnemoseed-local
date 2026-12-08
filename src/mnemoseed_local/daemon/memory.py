@@ -117,6 +117,7 @@ from mnemoseed_local.storage.ports import (
     Page,
     RecallRule,
     RulesBudgetBlock,
+    SnapshotPinLost,
     VectorStore,
 )
 from mnemoseed_local.storage.score_store import ScoreUpdate
@@ -3370,16 +3371,19 @@ def _route_404(exc: MemoryNotFoundError) -> HTTPException:
 @router.post("/memory/recall")
 def memory_recall(req: RecallRequest, request: Request) -> dict[str, Any]:
     service: MemoryService = request.app.state.memory
-    return service.recall(
-        profile_id=req.profile_id,
-        query=req.query,
-        host=req.host,
-        project=req.project,
-        time_bucket=req.time_bucket,
-        top_k=req.top_k,
-        budget=req.budget,
-        session_id=req.session_id,
-    )
+    try:
+        return service.recall(
+            profile_id=req.profile_id,
+            query=req.query,
+            host=req.host,
+            project=req.project,
+            time_bucket=req.time_bucket,
+            top_k=req.top_k,
+            budget=req.budget,
+            session_id=req.session_id,
+        )
+    except SnapshotPinLost as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @router.post("/memory/remember")

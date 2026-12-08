@@ -93,6 +93,13 @@ class MaintenanceState:
     last_compact_s: float | None = None
     fragments_before: int | None = None
     fragments_after: int | None = None
+    #: The last call that reclaimed the versions behind the latest one: the
+    #: depth it found and the depth it left. A compaction alone leaves them as
+    #: they were.
+    versions_before: int | None = None
+    versions_after: int | None = None
+    reclaimed_versions: int | None = None
+    pruned_at: float | None = None
     blocked_reason: str | None = None
     updated_at: float | None = None
 
@@ -121,6 +128,10 @@ class MaintenanceState:
             last_compact_s=at("last_compact_s"),
             fragments_before=count("fragments_before"),
             fragments_after=count("fragments_after"),
+            versions_before=count("versions_before"),
+            versions_after=count("versions_after"),
+            reclaimed_versions=count("reclaimed_versions"),
+            pruned_at=at("pruned_at"),
             blocked_reason=reason if isinstance(reason, str) else None,
             updated_at=at("updated_at"),
         )
@@ -151,7 +162,7 @@ class MaintenanceSurface(Protocol):
         self, measure: MaintenanceMeasure, *, outcome: MaintenanceStatus | None = None
     ) -> MaintenanceState: ...
 
-    def maintain(self, *, lock_timeout_s: float | None = None) -> MaintenanceResult: ...
+    def maintain(self, prune: bool = False, *, lock_timeout_s: float | None = None) -> MaintenanceResult: ...
 
 
 def _number(value: object) -> float | None:
