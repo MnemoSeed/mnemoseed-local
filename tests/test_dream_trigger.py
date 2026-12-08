@@ -10,9 +10,15 @@ connect. Every public call is O(1) bookkeeping.
 
 from __future__ import annotations
 
+import logging
+
+import pytest
+
 from mnemoseed_local.capture.pool import PoolEvent, PoolEventKind
 from mnemoseed_local.dream import DreamState, DreamTrigger, NullSnapshotter, SnapshotResult, TriggerStatus
 from mnemoseed_local.storage.ports import TurnRange
+
+_TRIGGER_LOGGER = "mnemoseed_local.dream.trigger"
 
 
 class _RecordingSnapshotter:
@@ -24,6 +30,30 @@ class _RecordingSnapshotter:
     def request(self, profile_id: str, turn_range: TurnRange) -> SnapshotResult:
         self.requests.append((profile_id, turn_range))
         return SnapshotResult(snapshot=None, ok=True)
+
+
+_PIN_LOST = (
+    "the version this read was pinned at (4001) is gone and the re-pin could not be opened:"
+    " Version 4001 no longer exists. Was it cleaned up?"
+)
+
+
+class _FailingSnapshotter:
+    """Snapshot seam stub that degrades while ``error`` is set, succeeds at None."""
+
+    def __init__(self, error: str | None = _PIN_LOST) -> None:
+        self.error = error
+        self.requests: list[tuple[str, TurnRange]] = []
+
+    def request(self, profile_id: str, turn_range: TurnRange) -> SnapshotResult:
+        self.requests.append((profile_id, turn_range))
+        if self.error is None:
+            return SnapshotResult(snapshot=None, ok=True)
+        return SnapshotResult(snapshot=None, ok=False, error=self.error)
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
 
 
 _DEFAULT_RANGE = TurnRange(0, 3)
@@ -401,3 +431,80 @@ def test_null_snapshotter_advances_state_without_recording() -> None:
     trigger = DreamTrigger(snapshotter=NullSnapshotter(), auto_trigger=True)
     trigger.handle_event(_event())
     assert trigger.status("p").state is DreamState.SNAPSHOTTING
+
+
+# ---------------------------------------------------------------- lost snapshot pin
+#
+# A failed snapshot request (a lost pin, a storage fault) sends the dream back to
+# ACCUMULATING. Left silent, a dream that stopped launching looks exactly like a
+# quiet profile, so the loss is reported — once per standing reason, because the
+# scheduler keeps retrying the same window.
+
+
+def test_a_lost_snapshot_pin_warns_and_degrades_to_accumulating(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The degradation is unchanged; it now leaves the reason behind."""
+    snap = _FailingSnapshotter()
+    trigger = DreamTrigger(snapshotter=snap, auto_trigger=True)
+    with caplog.at_level(logging.WARNING, logger=_TRIGGER_LOGGER):
+        trigger.handle_event(_event())
+
+    assert snap.requests == [("p", _DEFAULT_RANGE)]
+    warned = _warnings(caplog)
+    assert len(warned) == 1, f"a lost pin must warn once, logged {len(warned)}"
+    assert "profile p" in warned[0]
+    assert _PIN_LOST in warned[0]
+
+    status = trigger.status("p")
+    assert status.state is DreamState.ACCUMULATING
+    assert status.current_range is None
+
+
+def test_a_standing_lost_pin_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    """Three attempts at the same lost pin are one standing condition."""
+    snap = _FailingSnapshotter()
+    trigger = DreamTrigger(snapshotter=snap, auto_trigger=True)
+    with caplog.at_level(logging.WARNING, logger=_TRIGGER_LOGGER):
+        for _ in range(3):
+            trigger.handle_event(_event())
+            assert trigger.status("p").state is DreamState.ACCUMULATING
+
+    assert snap.requests == [("p", _DEFAULT_RANGE)] * 3, "every attempt still reaches the seam"
+    warned = _warnings(caplog)
+    assert len(warned) == 1, f"logged {len(warned)} times for one standing reason"
+
+
+def test_a_changed_lost_pin_reason_warns_again(caplog: pytest.LogCaptureFixture) -> None:
+    """The line follows the reason, not the attempt count."""
+    snap = _FailingSnapshotter()
+    trigger = DreamTrigger(snapshotter=snap, auto_trigger=True)
+    with caplog.at_level(logging.WARNING, logger=_TRIGGER_LOGGER):
+        trigger.handle_event(_event())
+        trigger.handle_event(_event())
+        snap.error = "disk full while writing the snapshot"
+        trigger.handle_event(_event())
+
+    warned = _warnings(caplog)
+    assert len(warned) == 2, f"logged {len(warned)} times for two reasons"
+    assert "disk full while writing the snapshot" in warned[-1]
+
+
+def test_a_pin_that_recovers_is_reported_again_when_lost(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A reason that stopped standing is not standing any more."""
+    snap = _FailingSnapshotter()
+    trigger = DreamTrigger(snapshotter=snap, auto_trigger=True)
+    with caplog.at_level(logging.WARNING, logger=_TRIGGER_LOGGER):
+        trigger.handle_event(_event())  # lost, warns
+        snap.error = None
+        trigger.handle_event(_event())  # captured
+        assert trigger.status("p").state is DreamState.SNAPSHOTTING
+        trigger.on_snapshot_ready("p")
+        trigger.on_reflect_complete("p")
+        trigger.on_merge_committed("p")
+        snap.error = _PIN_LOST
+        trigger.handle_event(_event())  # lost again, warns again
+
+    assert len(_warnings(caplog)) == 2
