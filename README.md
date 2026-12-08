@@ -120,8 +120,10 @@ It is a maintenance verb and a one-way one.
    pass `--replace-snapshot` to state that intent.
 
 The daemon serves one read path: the exact scan, which ranks against
-`scores.db`. A dataset that still carries the score columns must be migrated
-before the daemon starts, because a boot cannot rank a half-copied store — and
+`scores.db`. It keeps those weights in process and re-reads them from `scores.db`
+at most once a second, so a write another process makes is visible within one
+second. A dataset that still carries the score columns must be migrated before
+the daemon starts, because a boot cannot rank a half-copied store — and
 `mnemoseed-local migrate` is what finishes that copy and then removes the
 columns. Fresh homes need nothing: `[recall] path` defaults to `split`, and the
 direct scan that read its decay floor from a column no longer exists.

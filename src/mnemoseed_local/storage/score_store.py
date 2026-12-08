@@ -29,6 +29,13 @@ It is bumped inside the same transaction as the mutation it counts, so a reader
 that compares it against the sequence it last saw knows whether the table moved
 without reading it. A store that never wrote carries no row and reads 0, so an
 older home needs no migration.
+
+The store keeps one immutable copy of the table in process and serves
+``get_many`` from it, because a ranking join asks for the weight of every
+admitted row and a bound ``IN`` list over that set is what made the join
+expensive. This process's own writes are folded into the copy; another
+process's are picked up by re-reading the whole table once its counter moved,
+at most once per ``REBUILD_INTERVAL_S``.
 """
 
 from __future__ import annotations
@@ -53,6 +60,7 @@ from mnemoseed_local.storage.version_gate import StorageVersionError
 
 __all__ = [
     "DEFAULT_SEED_PAGE_SIZE",
+    "REBUILD_INTERVAL_S",
     "SCORE_FIELDS",
     "SCORE_SCHEMA_VERSION",
     "SCORE_SEED_COMPLETE",
@@ -131,6 +139,11 @@ ON CONFLICT(chunk_id) DO NOTHING
 #: inside the writing transaction, and SQLite keeps ``chunk_score`` writes
 #: serialized, so a committed value is never behind a committed row.
 _CHANGE_SEQ_KEY = "change_seq"
+
+#: Seconds the in-process weight snapshot may lag when another process wrote.
+#: A shorter interval buys no visible freshness: the sequence check costs a meta
+#: read, not a table read, and the whole table is re-read only when it moved.
+REBUILD_INTERVAL_S = 1.0
 
 _BUMP_CHANGE_SEQ = """
 INSERT INTO score_meta (key, value) VALUES (?, '1')
@@ -368,6 +381,18 @@ def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
         raise
 
 
+@dataclass(frozen=True)
+class _Snapshot:
+    """One immutable read of every score row, tagged with the sequence it saw.
+
+    Never mutated after it is built: a refresh builds a new one and swaps the
+    reference, so a reader that already holds this one keeps reading it.
+    """
+
+    seq: int
+    rows: Mapping[str, ChunkScore]
+
+
 class ScoreStore:
     """Current state of every chunk's score, in its own SQLite file."""
 
@@ -379,6 +404,9 @@ class ScoreStore:
         self._seed_lock = threading.Lock()
         self._seed_thread: threading.Thread | None = None
         self._seed_stop = threading.Event()
+        self._snapshot: _Snapshot | None = None
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_at = float("-inf")
         self._ensure_schema()
 
     # ------------------------------------------------------------- schema
@@ -439,6 +467,7 @@ class ScoreStore:
         with _transaction(conn):
             self._bump_change_seq(conn)
             conn.executemany(statement, rows)
+        self._absorb([str(update.chunk_id) for update in updates])
 
     def delete_scores(self, chunk_ids: Sequence[str]) -> None:
         """Drop the score rows of chunks that no longer exist as vector rows."""
@@ -452,14 +481,30 @@ class ScoreStore:
                 batch = ids[start : start + _IN_BATCH]
                 clause = ", ".join("?" for _ in batch)
                 conn.execute(f"DELETE FROM chunk_score WHERE chunk_id IN ({clause})", batch)
+        self._drop(ids)
 
     # --------------------------------------------------------------- reads
 
     def get_many(self, chunk_ids: Sequence[str]) -> dict[str, ChunkScore]:
-        """Score rows for the given ids; ids without a row are omitted."""
-        ids = list(dict.fromkeys(str(chunk_id) for chunk_id in chunk_ids if chunk_id))
+        """Score rows for the given ids; ids without a row are omitted.
+
+        Served from the in-process weight snapshot, so the ranking join is a
+        lookup rather than a bound ``IN`` list over its whole admission set. The
+        snapshot can lag a write another process made by up to
+        ``REBUILD_INTERVAL_S``; a snapshot that cannot be read answers from the
+        table instead, with the same values.
+        """
+        ids = [str(chunk_id) for chunk_id in chunk_ids if chunk_id]
         if not ids:
             return {}
+        rows = self._snapshot_rows()
+        if rows is None:
+            return self._read_many(ids)
+        return {chunk_id: score for chunk_id in ids if (score := rows.get(chunk_id)) is not None}
+
+    def _read_many(self, chunk_ids: Sequence[str]) -> dict[str, ChunkScore]:
+        """The table's own answer for one id set (the snapshot-free read)."""
+        ids = list(dict.fromkeys(chunk_ids))
         conn = self._conn()
         found: dict[str, ChunkScore] = {}
         columns = ", ".join(_SCORE_COLUMNS)
@@ -485,6 +530,93 @@ class ScoreStore:
         over it, and the report has to name how many it carried forward.
         """
         return {str(row["chunk_id"]) for row in self._conn().execute("SELECT chunk_id FROM chunk_score")}
+
+    # ------------------------------------------------------------ snapshot
+
+    def _snapshot_rows(self) -> Mapping[str, ChunkScore] | None:
+        """The snapshot to answer from, or ``None`` when the table must answer.
+
+        The counter is read on every call and the table only on a move, so a
+        quiet store pays one meta lookup per join and a store another process
+        just wrote pays one whole-table read — never more than once per
+        ``REBUILD_INTERVAL_S``.
+        """
+        try:
+            seq = self.change_seq()
+        except Exception:
+            # A store that cannot read its own counter cannot serve a copy of it
+            # either; the table read below is the same fallback a stale copy has.
+            return None
+        current = self._snapshot
+        if current is not None and current.seq == seq:
+            return current.rows
+        now = self._clock()
+        if now - self._snapshot_at < REBUILD_INTERVAL_S:
+            return current.rows if current is not None else None
+        return self._rebuild(seq, now)
+
+    def _rebuild(self, seq: int, now: float) -> Mapping[str, ChunkScore] | None:
+        """Re-read the whole table once, unless another thread already did."""
+        with self._snapshot_lock:
+            self._snapshot_at = now
+            current = self._snapshot
+            if current is not None and current.seq == seq:
+                return current.rows
+            try:
+                rows = self._read_table()
+            except Exception:
+                logger.warning("score snapshot unreadable; answering from the table", exc_info=True)
+                return None
+            # The snapshot claims the sequence it read, never a later one: a
+            # write that lands between the read and this assignment leaves the
+            # counter ahead of the copy, so the next join rebuilds.
+            self._snapshot = _Snapshot(seq=seq, rows=rows)
+            return rows
+
+    def _read_table(self) -> dict[str, ChunkScore]:
+        """Every score row, in one statement and with no id list."""
+        columns = ", ".join(_SCORE_COLUMNS)
+        rows = self._conn().execute(f"SELECT {columns} FROM chunk_score").fetchall()
+        found = (_row_to_score(row) for row in rows)
+        return {score.chunk_id: score for score in found}
+
+    def _absorb(self, chunk_ids: Sequence[str]) -> None:
+        """Fold this process's committed write into the snapshot.
+
+        The copy is immutable, so the write rebuilds it and swaps the reference:
+        a reader holding the previous one keeps reading a consistent table. A
+        fold that cannot be read drops the copy instead of failing a write that
+        already committed; the next join rebuilds it.
+        """
+        if self._snapshot is None:
+            return
+        try:
+            self._swap(self._read_many(chunk_ids))
+        except Exception:
+            logger.warning("score snapshot update failed; it rebuilds on the next read", exc_info=True)
+            self._forget()
+
+    def _drop(self, chunk_ids: Sequence[str]) -> None:
+        """Fold this process's committed deletions into the snapshot."""
+        if self._snapshot is None:
+            return
+        self._swap({}, removed=chunk_ids)
+
+    def _forget(self) -> None:
+        """Discard the copy: the next join rebuilds it from the table."""
+        with self._snapshot_lock:
+            self._snapshot = None
+
+    def _swap(self, written: Mapping[str, ChunkScore], *, removed: Sequence[str] = ()) -> None:
+        with self._snapshot_lock:
+            current = self._snapshot
+            if current is None:
+                return
+            rows = dict(current.rows)
+            rows.update(written)
+            for chunk_id in removed:
+                rows.pop(chunk_id, None)
+            self._snapshot = _Snapshot(seq=current.seq + 1, rows=rows)
 
     # ---------------------------------------------------------------- meta
 
@@ -557,6 +689,7 @@ class ScoreStore:
                 conn.executemany(_INSERT_ONLY, values)
                 read_rows += len(values)
                 self._write_meta(conn, "seeded_rows", str(read_rows))
+            self._absorb([str(row["chunk_id"]) for row in page])
             if len(page) < page_size:
                 break
             offset += len(page)
