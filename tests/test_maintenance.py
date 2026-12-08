@@ -50,6 +50,10 @@ _ids = fixture.ids
 _rows = fixture.rows
 _stamp = fixture.stamp
 _dense = fixture.dense
+_write_config = fixture.write_config
+_cli_home = fixture.cli_home
+_fragment_count = fixture.fragment_count
+_record = fixture.record_endpoint
 
 
 class _Clock:
@@ -391,9 +395,15 @@ def test_the_state_is_cached_beside_the_dataset_marker(tmp_path: Path) -> None:
             "last_compact_s",
             "fragments_before",
             "fragments_after",
+            "versions_before",
+            "versions_after",
+            "reclaimed_versions",
+            "pruned_at",
             "blocked_reason",
             "updated_at",
         }
+        assert payload["pruned_at"] is None, "a measurement reclaims nothing"
+        assert payload["reclaimed_versions"] is None
         assert store.maintenance_state() == state
     finally:
         scores.close()
@@ -509,23 +519,6 @@ def test_a_completed_compaction_survives_a_snapshot_it_cannot_write(
 # ------------------------------------------------------------- the health block
 
 
-def _write_config(home: Path, *, baseurl: str | None = None) -> Path:
-    """A bootable embedded config whose every store lands in the caller's home."""
-    home.mkdir(parents=True, exist_ok=True)
-    config = home / "config.toml"
-    config.write_text(
-        (f'baseurl = "{baseurl}"\n' if baseurl else "") + 'preset = "embedded"\n'
-        f'[storage.vector]\nuri = "{(home / "chunks.lance").as_posix()}"\ndimensions = {_DIM}\n'
-        f'[storage.graph]\npath = "{(home / "cortex.db").as_posix()}"\n'
-        f'[storage.graph.instances.isolated]\npath = "{(home / "isolated.db").as_posix()}"\n'
-        f'[storage.meta]\npath = "{(home / "meta.db").as_posix()}"\n'
-        '[storage.embed]\ndriver = "synthetic"\ndimension = 8\n'
-        '[dream.llm.dream]\ndriver = "stub"\nmodel = "stub"\n',
-        encoding="utf-8",
-    )
-    return config
-
-
 def _p50_ms(client: Any, path: str, samples: int = 25) -> float:
     timings = []
     for _ in range(samples):
@@ -636,34 +629,6 @@ class _UnbuildableClient:
 
     def get(self, path: str) -> dict[str, Any]:
         raise AssertionError("an unbuildable client is never asked")
-
-
-def _cli_home(
-    root: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    service_off: bool = True,
-    baseurl: str | None = None,
-) -> Path:
-    """An isolated config home, with the memory service off unless asked otherwise."""
-    _write_config(root, baseurl=baseurl)
-    monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", root)
-    monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", root / "config.toml")
-    monkeypatch.delenv("STORAGE_MODE", raising=False)
-    monkeypatch.delenv("MNEMOSEED_LOCAL_BASEURL", raising=False)
-    from mnemoseed_local.daemon_state import set_disabled, set_enabled
-
-    if service_off:
-        set_disabled()
-    else:
-        set_enabled()
-    return root / "chunks.lance"
-
-
-def _fragment_count(uri: Path) -> int:
-    probe = LanceDbEmbeddedStore(uri=uri, dimensions=_DIM)
-    stats: Any = probe._table.stats()  # noqa: SLF001 - the engine's own shape report
-    return int(stats["fragment_stats"]["num_fragments"])
 
 
 def test_the_compact_verb_refuses_while_the_daemon_answers(
@@ -844,15 +809,6 @@ def test_the_status_verb_reports_a_home_with_no_dataset_and_creates_nothing(
     assert "no dataset" in out.lower()
     assert str(uri).replace("\\", "/") in out.replace("\\", "/")
     assert not uri.exists(), "asking for the state must not create the dataset"
-
-
-def _record(instance_id: str, base_url: str) -> None:
-    """Leave a live endpoint record in the test home, exactly as a daemon would."""
-    from mnemoseed_local import endpoint
-
-    endpoint.write_endpoint(
-        endpoint.EndpointRecord(pid=os.getpid(), instance_id=instance_id, base_url=base_url, started_at=0.0)
-    )
 
 
 def test_the_compact_verb_refuses_a_live_record_with_no_listener(

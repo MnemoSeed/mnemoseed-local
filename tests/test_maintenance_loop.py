@@ -11,6 +11,7 @@ joins a rewrite that outlasts it.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import asdict
@@ -98,6 +99,7 @@ class _FakeStore:
         self.measures: list[bool] = []
         self.notes: list[MaintenanceStatus | None] = []
         self.lock_timeouts: list[float | None] = []
+        self.prunes: list[bool] = []
         self.measured_on: str | None = None
 
     def measure_maintenance(self, *, shape_only: bool = False) -> MaintenanceMeasure:
@@ -111,7 +113,8 @@ class _FakeStore:
         self.notes.append(outcome)
         return _state(measure, blocked_reason=BLOCKED_DUE_MANUAL if outcome else None)
 
-    def maintain(self, *, lock_timeout_s: float | None = None) -> MaintenanceResult:
+    def maintain(self, prune: bool = False, *, lock_timeout_s: float | None = None) -> MaintenanceResult:
+        self.prunes.append(prune)
         self.lock_timeouts.append(lock_timeout_s)
         if self.parked is not None:
             self.entered.set()
@@ -142,6 +145,7 @@ def test_a_tick_with_enough_fragments_runs_the_rewrite() -> None:
         assert tick.ran is True
         assert tick.reason is None
         assert store.lock_timeouts == [0], "the loop never waits on the write lock"
+        assert store.prunes == [True], "the automatic cycle reclaims the depth it compacts"
         assert store.measures == [True], "the tick takes the cheap path, off the request path"
         assert store.measured_on != threading.current_thread().name, (
             "the measurement runs on the loop's own thread"
@@ -645,6 +649,77 @@ def test_a_tick_compacts_a_fragmented_home(tmp_path: Path) -> None:
         assert fixture.search(store) == before_top
         assert store.face_rebuilds == rebuilds, "the tick adopted its own commit"
         assert store.row_count == fixture.live_rows(batches=batches, per_batch=per_batch, deleted_every=14)
+    finally:
+        scores.close()
+
+
+def test_a_cycle_prunes_the_depth_so_the_next_tick_is_not_due(tmp_path: Path) -> None:
+    """The cycle resets the depth it just spent, so it keeps its own gate reachable."""
+    clock = _Clock()
+    batches, per_batch = AUTO_FRAGMENT_TRIGGER, 4
+    store, scores = fixture.fragment(tmp_path, clock, batches=batches, per_batch=per_batch, deleted_every=14)
+    try:
+        before = store.refresh_maintenance_state()
+        assert before.live_fragments == AUTO_FRAGMENT_TRIGGER, "the trigger, exactly"
+        assert before.retained_versions is not None and before.retained_versions > 2
+        assert before.retained_versions <= AUTO_RETAINED_VERSIONS, "inside the budget"
+
+        loop = MaintenanceLoop(store, clock=clock)
+        try:
+            assert _tick(loop).ran is True
+            state = store.maintenance_state()
+            clock.now += 900.0
+            quiet = _tick(loop)
+        finally:
+            loop.stop()
+
+        assert state.versions_before == before.retained_versions
+        assert state.versions_after is not None and state.versions_after <= 2
+        assert state.reclaimed_versions == state.versions_before - state.versions_after
+        assert state.reclaimed_versions > 0
+        assert state.pruned_at is not None
+        assert quiet.ran is False
+        assert quiet.reason == TICK_NOT_DUE, "the reset depth leaves nothing to rewrite"
+    finally:
+        scores.close()
+
+
+def _manifests(store: Any) -> int:
+    """The version records on disk: the depth a prune would reclaim from."""
+    directory = os.path.join(store._table_dir(), "_versions")  # noqa: SLF001 - the engine's layout
+    return sum(1 for name in os.listdir(directory) if name.endswith(".manifest"))
+
+
+def test_a_home_past_the_depth_budget_is_reported_and_never_pruned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Out of budget the loop only records the reason: the reclaim is attended."""
+    from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+
+    store, scores = fixture.fragment(tmp_path, batches=70, per_batch=4, deleted_every=14)
+    try:
+        monkeypatch.setattr(LanceDbEmbeddedStore, "_retained_versions", lambda self: 257)
+        rewrites: list[tuple[str, ...]] = []
+        real_optimize = type(store._table).optimize  # noqa: SLF001 - fixture surgery
+
+        def spy(table: Any, **kwargs: Any) -> Any:
+            rewrites.append(tuple(sorted(kwargs)))
+            return real_optimize(table, **kwargs)
+
+        monkeypatch.setattr(type(store._table), "optimize", spy)  # noqa: SLF001
+        depth_before = _manifests(store)
+
+        loop = MaintenanceLoop(store, clock=_Clock())
+        try:
+            tick = _tick(loop)
+        finally:
+            loop.stop()
+
+        assert tick.ran is False
+        assert tick.reason == TICK_DUE_MANUAL
+        assert rewrites == [], "an out-of-budget home is never rewritten on its own"
+        assert store.maintenance_state().blocked_reason == BLOCKED_DUE_MANUAL
+        assert _manifests(store) == depth_before, "nothing was reclaimed"
     finally:
         scores.close()
 

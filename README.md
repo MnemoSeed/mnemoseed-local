@@ -131,43 +131,56 @@ is the current state, the snapshot is the bytes at the moment of the rebuild.
 To roll back by hand: stop the daemon, delete `chunks.lance`, and copy
 `migration-snapshot/chunks.lance` back into its place.
 
-## Storage compaction
+## Storage maintenance
 
 Ingest leaves the chunk table as many small fragments plus the tombstones of
 deleted rows, and every scan pays for that shape. `mnemoseed-local maintain`
-reports and rewrites it:
+reports and rewrites it. Two permissions share the one verb:
 
 - `mnemoseed-local maintain --status` prints the shape you would rewrite —
-  fragments, retained versions, live bytes, tombstones — and records it for
-  `/healthz` (the `maintenance` block). It is a read: no daemon, no lock, and a
-  home that has never written a chunk simply reports that there is no dataset.
-  The tombstone count is the one number the automatic tick does not read (it
-  costs a scan per deletion file), so it is carried from the last `--status` or
-  the last real compaction, and the snapshot records when it was counted.
-- `mnemoseed-local maintain --compact` merges the fragments in place. Run
-  `mnemoseed-local off` first: the verb refuses while the memory service is on,
-  while the daemon still answers `/healthz`, and whenever it cannot rule a
-  daemon out. It holds the start/stop transition lock for the whole run.
+  fragments, retained versions, live bytes, tombstones, the last compaction and
+  the last prune — and records it for `/healthz` (the `maintenance` block). It
+  is a read: no daemon, no lock, and a home that has never written a chunk
+  simply reports that there is no dataset. The tombstone count is the one number
+  the automatic tick does not read (it costs a scan per deletion file), so it is
+  carried from the last `--status` or the last real rewrite, and the snapshot
+  records when it was counted.
+- `mnemoseed-local maintain --compact` merges the fragments in place and keeps
+  every version. It is **non-destructive**: a reader pinned to an older version
+  still opens it, so the version depth a home accumulated stays.
+- `mnemoseed-local maintain --prune` merges the fragments and reclaims the
+  versions behind the latest one. It is **destructive**, so it shows the
+  estimate first — the depth it holds and how many versions it could reclaim —
+  and records `versions_before`, `versions_after`, `reclaimed_versions` and
+  `pruned_at` afterwards, in `--status` and in the `/healthz` block. The latest
+  version and every live row are never removed: a reader whose pinned version is
+  reclaimed re-pins to the version the store serves now, and one that cannot
+  re-pin answers `503` with `recall_snapshot_unavailable` instead of an empty
+  result.
 
-Compaction is **non-destructive**: it rewrites fragments and drops nothing a
-reader could be pinned to, so every retained version stays openable. Old
-versions are reclaimed by the prune that lands in a later slice, so a compacted
-home keeps its version depth.
+Both rewrites take the same gate: run `mnemoseed-local off` first. The verb
+refuses while the memory service is on, while the daemon still answers
+`/healthz`, and whenever it cannot rule a daemon out — including an endpoint
+record it cannot read. It holds the start/stop transition lock for the whole
+run, and the daemon clears that record only after its stores have closed, so a
+record that is gone means the writer is gone too.
 
-Automatic maintenance is **gated on the version budget**. Ingest leaves a real
-home far deeper than it (more than 256 retained versions), and a compact merges
-fragments without lowering that depth — the prune that lands in a later slice
-is what reclaims it. Until the depth is inside the budget the daemon does not
-rewrite anything: once the dataset crosses 64 live fragments it reports
-`maintenance_due_manual` in the `/healthz` block and in `maintain --status`,
-and keeps the shape it was given.
+Automatic maintenance is **gated on the version budget**. A real home arrives
+deeper than it (more than 256 retained versions), so a first run is the attended
+verb's: until the depth is inside the budget the daemon does not rewrite
+anything, it reports `maintenance_due_manual` in the `/healthz` block and in
+`maintain --status`, and it keeps the shape it was given. A `--prune` is what
+brings such a home inside the budget.
 
 Once the depth is inside the budget, the daemon maintains the shape on its own:
-a 60 s tick reads the cached shape and compacts when the dataset is fragmented
-(64 or more live fragments) and at most once every 15 minutes. The rewrite runs
-on a thread the loop owns — never on boot, never on a request — and the tick
-never waits for the writer. A dataset that grows past 2 GiB live is a manual,
-attended run again, on the same line.
+a 60 s tick reads the cached shape and rewrites when the dataset is fragmented
+(64 or more live fragments) and at most once every 15 minutes. Each cycle prunes
+as it compacts, so the depth it spent is reclaimed and the gate stays reachable
+— and the ~20 s floor between cycles is longer than a recall read window, so a
+cycle never lands inside a read that is already open. The rewrite runs on a
+thread the loop owns — never on boot, never on a request — and the tick never
+waits for the writer. A dataset that grows past 2 GiB live is a manual, attended
+run again, on the same line.
 
 ## Documentation and support
 

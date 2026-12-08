@@ -8,7 +8,9 @@ attended and automatic paths are exercised at different shapes.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from typing import Any
 
 import score_support
 
@@ -98,3 +100,52 @@ def ids(store: LanceDbEmbeddedStore) -> list[str]:
 def rows(store: LanceDbEmbeddedStore) -> dict[str, str]:
     """Every stored chunk's text, keyed by id: the content the rows must keep."""
     return {chunk.chunk_id: chunk.text for chunk in store.snapshot_read(ChunkFilter(profile_id=PROFILE))}
+
+
+def fragment_count(uri: Path) -> int:
+    """How many fragments the dataset at `uri` holds, from the engine itself."""
+    probe = LanceDbEmbeddedStore(uri=uri, dimensions=DIM)
+    stats: Any = probe._table.stats()  # noqa: SLF001 - the engine's own shape report
+    return int(stats["fragment_stats"]["num_fragments"])
+
+
+# --------------------------------------------------------------- the attended home
+
+
+def write_config(home: Path, *, baseurl: str | None = None) -> Path:
+    """A bootable embedded config whose every store lands in the caller's home."""
+    home.mkdir(parents=True, exist_ok=True)
+    config = home / "config.toml"
+    config.write_text(
+        (f'baseurl = "{baseurl}"\n' if baseurl else "") + 'preset = "embedded"\n'
+        f'[storage.vector]\nuri = "{(home / "chunks.lance").as_posix()}"\ndimensions = {DIM}\n'
+        f'[storage.graph]\npath = "{(home / "cortex.db").as_posix()}"\n'
+        f'[storage.graph.instances.isolated]\npath = "{(home / "isolated.db").as_posix()}"\n'
+        f'[storage.meta]\npath = "{(home / "meta.db").as_posix()}"\n'
+        '[storage.embed]\ndriver = "synthetic"\ndimension = 8\n'
+        '[dream.llm.dream]\ndriver = "stub"\nmodel = "stub"\n',
+        encoding="utf-8",
+    )
+    return config
+
+
+def cli_home(home: Path, monkeypatch: Any, *, service_off: bool = True, baseurl: str | None = None) -> Path:
+    """An isolated config home with the memory service off; the dataset's path."""
+    write_config(home, baseurl=baseurl)
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", home)
+    monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", home / "config.toml")
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    monkeypatch.delenv("MNEMOSEED_LOCAL_BASEURL", raising=False)
+    from mnemoseed_local.daemon_state import set_disabled, set_enabled
+
+    (set_disabled if service_off else set_enabled)()
+    return home / "chunks.lance"
+
+
+def record_endpoint(instance_id: str, base_url: str) -> None:
+    """Leave a live endpoint record in the test home, exactly as a daemon would."""
+    from mnemoseed_local import endpoint
+
+    endpoint.write_endpoint(
+        endpoint.EndpointRecord(pid=os.getpid(), instance_id=instance_id, base_url=base_url, started_at=0.0)
+    )

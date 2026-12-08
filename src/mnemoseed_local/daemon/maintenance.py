@@ -3,8 +3,10 @@
 Fragment count is the trigger, but depth and size are the budget: the cost of a
 compaction follows the version history, not the rows, and every fragment costs a
 commit, so the budget has to sit well above the trigger for the gate to be
-reachable at all. A home deeper than the budget is the attended verb's until a
-prune brings it down; from there the loop keeps it in shape.
+reachable at all. A cycle therefore reclaims the history it spent — the prune is
+part of the same rewrite — so the depth resets and the gate stays reachable. A
+home deeper than the budget is the attended verb's until a prune brings it down;
+from there the loop keeps it in shape.
 
 A tick samples only the three numbers the gate reads — the tombstone walk the
 attended verb pays for is not part of a decision — and the rewrite runs on this
@@ -172,7 +174,7 @@ class MaintenanceLoop:
             self._store.note_maintenance(measured, outcome=MaintenanceStatus.MANUAL)
             return self._report(MaintenanceTick(False, blocked), measured)
         self._last_attempt_at = now
-        result = self._store.maintain(lock_timeout_s=0)
+        result = self._store.maintain(prune=True, lock_timeout_s=0)
         ran = result.status is MaintenanceStatus.DONE
         return self._report(MaintenanceTick(ran, blocked_reason(result.status), result), measured)
 

@@ -96,17 +96,37 @@ def clear_endpoint(*, path: Path | None = None) -> None:
         pass
 
 
-def read_endpoint(*, path: Path | None = None) -> EndpointRecord | None:
+def require_endpoint(*, path: Path | None = None) -> EndpointRecord:
+    """The record, or the reason there is none.
+
+    An absent record says the home has no daemon; a record that exists and does
+    not parse only says this process cannot tell, and the two answers are not
+    interchangeable. Reading the second as the first is how a caller ends up
+    acting on a home whose daemon may still be writing to it.
+    """
     target = path if path is not None else endpoint_path()
     try:
         raw = target.read_text(encoding="utf-8")
-    except OSError, ValueError:
-        return None
+    except FileNotFoundError as exc:
+        raise NoLiveEndpointError(f"no daemon endpoint record at {target}") from exc
+    except (OSError, ValueError) as exc:
+        raise StaleEndpointError(f"the endpoint record at {target} cannot be read: {exc}") from exc
     try:
         data = json.loads(raw)
-    except ValueError:
+    except ValueError as exc:
+        raise StaleEndpointError(f"the endpoint record at {target} is not readable JSON") from exc
+    record = EndpointRecord.from_dict(data)
+    if record is None:
+        raise StaleEndpointError(f"the endpoint record at {target} is not a daemon record")
+    return record
+
+
+def read_endpoint(*, path: Path | None = None) -> EndpointRecord | None:
+    """The record on disk, or ``None`` when there is none this machine can read."""
+    try:
+        return require_endpoint(path=path)
+    except StaleEndpointError:
         return None
-    return EndpointRecord.from_dict(data)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -146,21 +166,23 @@ def resolve(
 
     The verification GET carries no headers, so a stale endpoint never receives
     the daemon credential. An explicit override skips the check with a warning;
-    ``allow_missing`` does the same when no daemon is running.
+    ``allow_missing`` does the same when no record exists at all. A record that
+    exists but does not verify — including one that cannot be parsed — is never
+    treated as absent: only ``NoLiveEndpointError`` is the home's own answer
+    that no daemon is there.
     """
     requested = requested_base_url.rstrip("/")
     if override:
         (warn if warn is not None else _warn)(OVERRIDE_WARNING)
         return requested
 
-    record = read_endpoint(path=path)
-    if record is None:
+    try:
+        record = require_endpoint(path=path)
+    except NoLiveEndpointError:
         if allow_missing:
             (warn if warn is not None else _warn)(MISSING_RECORD_WARNING)
             return requested
-        raise NoLiveEndpointError(
-            f"no daemon endpoint record at {path if path is not None else endpoint_path()}"
-        )
+        raise
     if not (pid_alive if pid_alive is not None else _pid_alive)(record.pid):
         raise NoLiveEndpointError(f"endpoint record pid {record.pid} is not running")
 

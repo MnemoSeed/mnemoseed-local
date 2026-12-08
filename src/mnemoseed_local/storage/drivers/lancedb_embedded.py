@@ -29,6 +29,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 
 import numpy
@@ -66,6 +67,7 @@ from mnemoseed_local.storage.ports import (
     Page,
     PageResult,
     SearchHit,
+    SnapshotPinLost,
     SparseVector,
     StaticAdmission,
     StorageError,
@@ -679,15 +681,18 @@ class LanceDbEmbeddedStore:
         """
         return self._record_maintenance(measure=self.measure_maintenance(), best_effort=best_effort)
 
-    def maintain(self, *, lock_timeout_s: float | None = None) -> MaintenanceResult:
-        """Compact the dataset in place, keeping every version it holds.
+    def maintain(self, prune: bool = False, *, lock_timeout_s: float | None = None) -> MaintenanceResult:
+        """Compact the dataset in place, keeping or reclaiming its history.
 
-        Non-destructive by construction: the engine rewrites small fragments
-        into fewer and its default retention removes no version, so a reader
-        pinned to an older one still opens it. The whole call runs under the
-        write lock and adopts its own commit before releasing it — otherwise the
-        next read finds a version the face was not built from and rebuilds the
-        face the compaction just preserved.
+        ``prune=False`` is non-destructive by construction: the engine rewrites
+        small fragments into fewer and its default retention removes no version,
+        so a reader pinned to an older one still opens it. ``prune=True`` is the
+        same rewrite with the engine's retention cleanup: every version but the
+        latest is reclaimed, while the latest version and every live row stay —
+        a reader pinned to a reclaimed one re-pins or reports the loss. The whole
+        call runs under the write lock and adopts its own commit before releasing
+        it — otherwise the next read finds a version the face was not built from
+        and rebuilds the face the compaction just preserved.
 
         ``lock_timeout_s`` is ``None`` for a blocking acquire (the attended
         path, which owns the store while it runs) and a bound for a caller that
@@ -702,7 +707,7 @@ class LanceDbEmbeddedStore:
         try:
             before = self.measure_maintenance()
             try:
-                adopted = self._compact()
+                adopted = self._compact(prune=prune)
             except NotImplementedError:
                 logger.warning("the engine at %s offers no compaction", self._uri)
                 state = self._merge_maintenance(measure=before, outcome=MaintenanceStatus.UNSUPPORTED)
@@ -723,11 +728,12 @@ class LanceDbEmbeddedStore:
         state = self._merge_maintenance(
             measure=after,
             compact=(before.live_fragments, after.live_fragments, time.perf_counter() - started),
+            prune=(before.retained_versions, after.retained_versions) if prune else None,
             outcome=MaintenanceStatus.DONE,
         )
         return MaintenanceResult(MaintenanceStatus.DONE, state, before, self._cache_maintenance(state))
 
-    def _compact(self) -> bool:
+    def _compact(self, *, prune: bool = False) -> bool:
         """Rewrite the fragments; ``True`` when a foreign commit had to be adopted.
 
         A writer in another process can commit between this store opening the
@@ -735,17 +741,27 @@ class LanceDbEmbeddedStore:
         retryable conflict. Retrying against the version that won keeps the one
         call that compacts from failing, and the caller is told about the
         adoption because the face it holds no longer describes the store.
+
+        ``prune`` adds the engine's retention cleanup to the same rewrite: the
+        latest version is never removed. Unverified files are left alone, because
+        deleting one another process is still writing corrupts the dataset.
         """
         try:
-            self._table.optimize()
+            self._rewrite(prune)
         except RuntimeError as exc:
             if not _is_commit_conflict(exc):
                 raise
             logger.warning("compaction preempted by another writer; adopting that version and retrying")
             self._table.checkout_latest()
-            self._table.optimize()
+            self._rewrite(prune)
             return True
         return False
+
+    def _rewrite(self, prune: bool) -> None:
+        if prune:
+            self._table.optimize(cleanup_older_than=timedelta(0), delete_unverified=False)
+        else:
+            self._table.optimize()
 
     def _retained_versions(self) -> int | None:
         """How many version records the dataset still keeps.
@@ -870,6 +886,7 @@ class LanceDbEmbeddedStore:
         *,
         measure: MaintenanceMeasure | None = None,
         compact: tuple[int | None, int | None, float] | None = None,
+        prune: tuple[int | None, int | None] | None = None,
         outcome: MaintenanceStatus | None = None,
     ) -> MaintenanceState:
         """Fold this call's observations into the cached snapshot.
@@ -895,6 +912,18 @@ class LanceDbEmbeddedStore:
                 last_compact_s=round(elapsed, 3),
                 fragments_before=fragments_before,
                 fragments_after=fragments_after,
+            )
+        if prune is not None:
+            versions_before, versions_after = prune
+            updated.update(
+                pruned_at=updated["updated_at"],
+                versions_before=versions_before,
+                versions_after=versions_after,
+                reclaimed_versions=(
+                    versions_before - versions_after
+                    if versions_before is not None and versions_after is not None
+                    else None
+                ),
             )
         return replace(cached, **updated)
 
@@ -969,7 +998,28 @@ class LanceDbEmbeddedStore:
         return [(stamps[chunk_id], similarity) for similarity, chunk_id in matches]
 
     def snapshot_read(self, filter: ChunkFilter) -> list[ChunkStamp]:
+        """The rows of one committed version, re-pinned once if a prune took it.
+
+        The version is taken here, so a maintenance prune can remove it between
+        the pin and the open. One re-pin is the recovery: the reader then reads
+        the version the store serves now. When that fails too the loss is
+        reported as :class:`SnapshotPinLost` — never as an empty page.
+        """
         version = self._table.version
+        try:
+            return self._version_rows(version, filter)
+        except OSError, ValueError:
+            pass
+        try:
+            return self._version_rows(self._table.version, filter)
+        except (OSError, ValueError) as exc:
+            raise SnapshotPinLost(
+                f"the version this read was pinned at ({version}) is gone and the re-pin"
+                f" could not be opened: {exc}"
+            ) from exc
+
+    def _version_rows(self, version: int, filter: ChunkFilter) -> list[ChunkStamp]:
+        """Every row the committed version at `version` serves for one filter."""
         snapshot = self._db.open_table(self.table_name, version=version)
         where = self._filter_sql(filter)
         total = snapshot.count_rows(filter=where)

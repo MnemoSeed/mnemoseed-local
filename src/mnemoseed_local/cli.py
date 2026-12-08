@@ -4,7 +4,7 @@ Verbs: init / up / on / off / status / doctor / recall / remember / import /
 dream (--once, status) / forget / profile (create | list | archive | unarchive) /
 config (get | set | rollback | repair-dream-route) / credential (rotate) / uninstall (--purge) /
 hook (install | uninstall | status) / host (install | uninstall | status) /
-project (bind | run) / migrate / maintain (--status | --compact) /
+project (bind | run) / migrate / maintain (--status | --compact | --prune) /
 mcp (MCP stdio gateway) / instructions (--surface).
 Local loopback by default;
 every state-changing verb talks to the daemon REST (FR-7.12); no
@@ -787,15 +787,20 @@ _MAINTAIN_LOCK_TIMEOUT_S = 5.0
 
 
 def cmd_maintain(args: argparse.Namespace) -> int:
-    """Report or compact the dataset's physical shape.
+    """Report or rewrite the dataset's physical shape.
 
     ``--status`` refreshes the cached snapshot from the dataset and prints it: a
-    measurement is a read, so it needs neither the daemon nor a lock. ``--compact``
-    rewrites the dataset's fragments, so it takes the gate ``migrate`` takes —
-    the service must be off, and a liveness probe that cannot rule a daemon out
-    refuses too — and it holds the daemon transition lock for the whole run.
+    measurement is a read, so it needs neither the daemon nor a lock.
+    ``--compact`` and ``--prune`` rewrite the dataset, so both take the gate
+    ``migrate`` takes — the service must be off, and a liveness probe that
+    cannot rule a daemon out refuses too — and each holds the daemon transition
+    lock for the whole run. The two permissions differ: ``--compact`` rewrites
+    fragments and keeps every version, ``--prune`` also reclaims the versions
+    behind the latest one.
     """
-    return _maintain_status() if args.status else _maintain_compact(args)
+    if args.status:
+        return _maintain_status()
+    return _maintain_rewrite(args, prune=bool(getattr(args, "prune", False)))
 
 
 def _maintenance_target() -> tuple[Any, str] | None:
@@ -859,7 +864,8 @@ def _maintain_status() -> int:
     return 0
 
 
-def _maintain_compact(args: argparse.Namespace) -> int:
+def _maintain_rewrite(args: argparse.Namespace, *, prune: bool) -> int:
+    """Rewrite the dataset, with the compaction or with the reclaim too."""
     from mnemoseed_local.daemon_state import CoordinationTimeout, acquire_daemon_coordination
     from mnemoseed_local.storage.maintenance import MaintenanceMeasure
 
@@ -869,7 +875,7 @@ def _maintain_compact(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     try:
-        refusal = _refusal(args)
+        refusal = _refusal(args, prune=prune)
         if refusal is not None:
             print(f"error: {refusal}", file=sys.stderr)
             return 1
@@ -880,35 +886,38 @@ def _maintain_compact(args: argparse.Namespace) -> int:
         store = _maintenance_store(spec)
         if store is None:
             return 1
-        compact = getattr(store, "maintain", None)
-        if not callable(compact):
+        rewrite = getattr(store, "maintain", None)
+        if not callable(rewrite):
             print(
-                f"error: the vector driver {store.info.name!r} cannot compact its dataset",
+                f"error: the vector driver {store.info.name!r} cannot rewrite its dataset",
                 file=sys.stderr,
             )
             return 1
-        result: MaintenanceResult = compact(lock_timeout_s=_MAINTAIN_LOCK_TIMEOUT_S)
+        if prune:
+            _print_prune_estimate(store)
+        result: MaintenanceResult = rewrite(prune=prune, lock_timeout_s=_MAINTAIN_LOCK_TIMEOUT_S)
         if result.state.blocked_reason is not None:
+            verb = "pruned" if prune else "compacted"
             print(
-                f"error: the dataset was not compacted ({result.state.blocked_reason})",
+                f"error: the dataset was not {verb} ({result.state.blocked_reason})",
                 file=sys.stderr,
             )
             return 1
-        print(f"compacted: {store.uri}")
+        print(f"{'pruned' if prune else 'compacted'}: {store.uri}")
         measured = result.before or MaintenanceMeasure()
         _print_migration_fields(
             (
                 ("fragments:", _changed(measured.live_fragments, result.state.fragments_after, _count)),
                 ("live bytes:", _changed(measured.live_bytes, result.state.live_bytes, _bytes)),
                 ("tombstones:", _changed(measured.live_deleted_rows, result.state.live_deleted_rows, _count)),
-                ("versions:", f"{_count(result.state.retained_versions)} retained, none pruned"),
+                ("versions:", _versions_line(result.state, prune=prune)),
                 ("wall time:", f"{result.state.last_compact_s:.3f} s"),
             )
         )
         if not result.cached:
             print(
                 "note: the maintenance snapshot could not be written, so /healthz keeps the"
-                " previous one; the compaction itself is done",
+                f" previous one; the {'prune' if prune else 'compaction'} itself is done",
                 file=sys.stderr,
             )
         return 0
@@ -916,8 +925,33 @@ def _maintain_compact(args: argparse.Namespace) -> int:
         lock.release()
 
 
-def _refusal(args: argparse.Namespace) -> str | None:
-    """Why the attended compaction may not run now, or ``None`` when it may.
+def _print_prune_estimate(store: Any) -> None:
+    """What the reclaim would free, measured before anything is removed."""
+    measured = store.measure_maintenance(shape_only=True)
+    depth = measured.retained_versions
+    reclaimable = None if depth is None else max(depth - 1, 0)
+    print(f"prune: {store.uri}")
+    _print_migration_fields(
+        (
+            ("fragments:", _count(measured.live_fragments)),
+            ("live bytes:", _bytes(measured.live_bytes)),
+            ("versions:", f"{_count(depth)} retained, {_count(reclaimable)} reclaimable"),
+        )
+    )
+
+
+def _versions_line(state: MaintenanceState, *, prune: bool) -> str:
+    """What happened to the version history, whichever verb ran."""
+    if not prune:
+        return f"{_count(state.retained_versions)} retained, none pruned"
+    return (
+        f"{_count(state.versions_before)} -> {_count(state.versions_after)}"
+        f" ({_count(state.reclaimed_versions)} reclaimed)"
+    )
+
+
+def _refusal(args: argparse.Namespace, *, prune: bool) -> str | None:
+    """Why the attended rewrite may not run now, or ``None`` when it may.
 
     Both halves fail closed. The service's own off state is the operator's
     statement that nothing is serving the dataset — the same gate ``migrate``
@@ -927,16 +961,17 @@ def _refusal(args: argparse.Namespace) -> str | None:
     """
     from mnemoseed_local.daemon_state import is_disabled
 
+    verb = "prune" if prune else "compaction"
     if not is_disabled():
         return (
             "the memory service is on; run 'mnemoseed-local off' first"
-            " (the compaction rewrites the dataset under the daemon's own writer)"
+            f" (the {verb} rewrites the dataset under the daemon's own writer)"
         )
     answering = _daemon_probe(args)
     if answering is True:
         return (
             "the daemon is still running; run 'mnemoseed-local off' and wait for it to stop"
-            " (the compaction rewrites the dataset under the daemon's own writer)"
+            f" (the {verb} rewrites the dataset under the daemon's own writer)"
         )
     if answering is None:
         return (
@@ -989,6 +1024,7 @@ def _maintenance_fields(state: MaintenanceState) -> tuple[tuple[str, str], ...]:
         ("live bytes:", _bytes(state.live_bytes)),
         ("tombstones:", _count(state.live_deleted_rows)),
         ("last compact:", _compact_line(state)),
+        ("last prune:", _prune_line(state)),
         ("blocked:", state.blocked_reason or "none"),
         ("measured:", _utc(state.updated_at)),
     )
@@ -999,6 +1035,13 @@ def _compact_line(state: MaintenanceState) -> str:
         return "never"
     seconds = "unknown" if state.last_compact_s is None else f"{state.last_compact_s:.3f} s"
     return f"{_utc(state.last_compact_at)} in {seconds}"
+
+
+def _prune_line(state: MaintenanceState) -> str:
+    if state.pruned_at is None:
+        return "never"
+    depth = f"{_count(state.versions_before)} -> {_count(state.versions_after)}"
+    return f"{_utc(state.pruned_at)} ({depth}, {_count(state.reclaimed_versions)} reclaimed)"
 
 
 def _count(value: int | None) -> str:
@@ -3018,7 +3061,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_maintain = sub.add_parser(
         "maintain",
-        help="compaction: report the dataset's shape, or compact it with the daemon off",
+        help="maintenance: report the dataset's shape, or rewrite it with the daemon off",
     )
     maintain_verbs = p_maintain.add_mutually_exclusive_group(required=True)
     maintain_verbs.add_argument(
@@ -3029,7 +3072,15 @@ def build_parser() -> argparse.ArgumentParser:
     maintain_verbs.add_argument(
         "--compact",
         action="store_true",
-        help="compact the dataset's fragments (daemon off; keeps every version)",
+        help="merge the dataset's fragments in place (daemon off; keeps every version a"
+        " reader could be pinned to)",
+    )
+    maintain_verbs.add_argument(
+        "--prune",
+        action="store_true",
+        help="merge the fragments and reclaim every version but the latest (daemon off;"
+        " destructive: a reader pinned to a reclaimed version re-pins or is told the"
+        " snapshot is unavailable — same gate as --compact)",
     )
     p_maintain.add_argument("--baseurl", default=None)
 

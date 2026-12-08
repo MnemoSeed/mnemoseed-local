@@ -1273,7 +1273,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         for deg in stores.report.missing:
             logger.warning("degraded: %s - %s", deg.feature, deg.behavior)
     yield
-    clear_endpoint()
+    # The record goes last, after the stores close: it is the only witness that
+    # a daemon may be writing here, and the attended verbs act on its absence.
     # Cancel the periodic loops before the stores close (lifecycle order); the
     # idle sweeper stops before the drain lane closes.
     logger.info("teardown: stop background loops")
@@ -1329,6 +1330,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         await stores.close()
     finally:
+        clear_endpoint()
         logger.info("teardown: complete")
         _release_daemon_log_handler()
 
