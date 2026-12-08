@@ -4,14 +4,19 @@
 offset cursor makes every page re-scan the table from the top, so a walk of ``k``
 pages pays ``k`` scans; a cursor on the ordering key makes each page read only
 the rows past it. The oracle is one unbounded ordered scan: same ids, same order,
-no row read twice — and a walk that costs about what one scan costs.
+no row read twice — and a walk that costs about what one scan costs. The one-pass
+invariants carry the defect; the cost gates are calibrated per scale, published
+against two baselines of the same table, and read as the median of per-round
+ratios.
 """
 
 from __future__ import annotations
 
 import math
+import statistics
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +34,13 @@ from mnemoseed_local.storage.vector_face import face_row_from_columns
 _PROFILE = "default"
 _DIM = 4
 _LARGE_ROWS = 170_000
+_HUGE_ROWS = 300_000
+
+#: The calibrated cost gates, per measured scale: the walk against the raw
+#: projection scan, and against one pass yielding the same ids.
+_COST_BARS = {_LARGE_ROWS: (1.40, 1.30), _HUGE_ROWS: (1.60, 1.45)}
+#: The calibrated growth gate between the two measured scales.
+_GROWTH_BAR = 1.35
 
 _FACE_COLUMNS = ("chunk_id", "vector_dense", "explicit_pin", "provenance", "ingested_at", "consolidated")
 
@@ -121,11 +133,6 @@ def _seed_ordering_ids(store: LanceDbEmbeddedStore) -> None:
         store.upsert_chunk(_stamp(chunk_id, index), _vector(index), None)
 
 
-def _one_pass_ids(store: LanceDbEmbeddedStore, *, limit: int) -> list[str]:
-    """One pass that yields the ids the way the walk does: the cost baseline."""
-    return [str(row["chunk_id"]) for row in _single_scan(store, limit=limit)]
-
-
 def _record_pages(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record how many rows every read returns."""
     pages: list[int] = []
@@ -153,15 +160,78 @@ def _record_offsets(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     return offsets
 
 
-def _fastest(read: Callable[[], list[Any]], *, repeats: int = 5) -> tuple[float, list[Any]]:
-    """The cheapest of `repeats` reads: noise adds time, it cannot remove it."""
-    best = math.inf
-    result: list[Any] = []
-    for _ in range(repeats):
+def _timed(read: Callable[[], Any]) -> tuple[Any, float]:
+    began = time.perf_counter()
+    result = read()
+    return result, (time.perf_counter() - began) * 1000.0
+
+
+@dataclass(frozen=True)
+class _CostRounds:
+    """The walk and both baselines, one interleaved sample per round.
+
+    Each round pays the walk and the two baselines on the same table, so a ratio
+    is only meaningful within a round: the cheapest walk and the cheapest scan can
+    come from different rounds, and dividing one by the other flatters the walk.
+    """
+
+    walk_ms: tuple[float, ...]
+    raw_ms: tuple[float, ...]
+    one_pass_ms: tuple[float, ...]
+    ids: tuple[str, ...]
+    scan_ids: tuple[str, ...]
+
+    @property
+    def walk_median_ms(self) -> float:
+        return statistics.median(self.walk_ms)
+
+    @property
+    def over_raw(self) -> float:
+        return statistics.median(walk / raw for walk, raw in zip(self.walk_ms, self.raw_ms, strict=True))
+
+    @property
+    def over_one_pass(self) -> float:
+        return statistics.median(
+            walk / one_pass for walk, one_pass in zip(self.walk_ms, self.one_pass_ms, strict=True)
+        )
+
+    def report(self) -> str:
+        raw_median = statistics.median(self.raw_ms)
+        one_pass_median = statistics.median(self.one_pass_ms)
+        return (
+            f"walk {self.walk_median_ms:.1f} ms, raw {raw_median:.1f} ms, one pass"
+            f" {one_pass_median:.1f} ms: {self.over_raw:.2f}x raw, {self.over_one_pass:.2f}x one pass"
+        )
+
+
+def _cost_rounds(store: LanceDbEmbeddedStore, *, rows: int, rounds: int = 5) -> _CostRounds:
+    """Walk, then read both baselines of the same table, `rounds` times."""
+    admission = _admission()
+    store._admitted_ids(admission)  # noqa: SLF001 - warm the page cache for every round
+    _single_scan(store, limit=rows)
+    walk_ms: list[float] = []
+    raw_ms: list[float] = []
+    one_pass_ms: list[float] = []
+    ids: tuple[str, ...] = ()
+    scan_ids: tuple[str, ...] = ()
+    for _ in range(rounds):
+        walked, walk = _timed(lambda: store._admitted_ids(admission))  # noqa: SLF001
+        scanned, raw = _timed(lambda: _single_scan(store, limit=rows))
         began = time.perf_counter()
-        result = read()
-        best = min(best, (time.perf_counter() - began) * 1000.0)
-    return best, result
+        expected = [str(row["chunk_id"]) for row in scanned]
+        extract = (time.perf_counter() - began) * 1000.0
+        walk_ms.append(walk)
+        raw_ms.append(raw)
+        one_pass_ms.append(raw + extract)
+        ids = tuple(walked)
+        scan_ids = tuple(expected)
+    return _CostRounds(
+        walk_ms=tuple(walk_ms),
+        raw_ms=tuple(raw_ms),
+        one_pass_ms=tuple(one_pass_ms),
+        ids=ids,
+        scan_ids=scan_ids,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -171,6 +241,25 @@ def large_uri(tmp_path_factory: pytest.TempPathFactory) -> Path:
     _append_rows(store, _LARGE_ROWS)
     assert store._table.count_rows() == _LARGE_ROWS  # noqa: SLF001
     return uri
+
+
+@pytest.fixture(scope="module")
+def huge_uri(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    uri = tmp_path_factory.mktemp("keyset-huge") / "chunks.lance"
+    store = _store(uri)
+    _append_rows(store, _HUGE_ROWS)
+    assert store._table.count_rows() == _HUGE_ROWS  # noqa: SLF001
+    return uri
+
+
+@pytest.fixture(scope="module")
+def large_cost(large_uri: Path) -> _CostRounds:
+    return _cost_rounds(_store(large_uri), rows=_LARGE_ROWS)
+
+
+@pytest.fixture(scope="module")
+def huge_cost(huge_uri: Path) -> _CostRounds:
+    return _cost_rounds(_store(huge_uri), rows=_HUGE_ROWS)
 
 
 @pytest.fixture
@@ -231,29 +320,75 @@ def test_a_filter_that_already_names_ids_still_pages(
     assert ids == list(named)
 
 
-def test_the_walk_of_170k_rows_costs_about_one_full_scan(
+def test_a_filter_carrying_a_top_level_or_still_pages(
+    ordering_store: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page predicate narrows the whole filter, not its last disjunct.
+
+    A filter renders whatever clause its fields compose, and a disjunction is one
+    of them. Appending the cursor to a clause whose top-level operator is ``OR``
+    would leave the other disjunct unnarrowed, so the walk would read rows it has
+    already returned instead of the rows past the cursor.
+    """
+    monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    clause = (
+        "profile_id = 'default' AND chunk_id IN ('a00')"
+        " OR profile_id = 'default' AND chunk_id IN ('apple', 'apple0', 'apples', 'b', 'o''brien')"
+    )
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_filter_sql", lambda self, filter: clause)
+
+    ids = ordering_store._admitted_ids(_admission())  # noqa: SLF001
+    expected = [str(row["chunk_id"]) for row in _single_scan(ordering_store, limit=len(_ORDERING_IDS))]
+
+    assert ids == expected == ["a00", "apple", "apple0", "apples", "b", "o'brien"]
+    assert len(set(ids)) == len(ids)
+
+
+def test_the_walk_of_170k_rows_holds_the_one_pass_invariants(
     large_uri: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One pass, not one scan per page: the walk's pages sum to the row count.
+    """One pass, not one scan per page: no offsets, every row once, one probe page.
 
-    The baseline is the same one-shot read the walk performs, converted to ids
-    the way the walk converts them, so the ratio prices paging and nothing else.
+    The bars below price the walk; this is what carries the defect: an offset
+    cursor re-reads rows at every boundary, so the pages either repeat ids or ask
+    the engine to skip them.
     """
     store = _store(large_uri)
-    admission = _admission()
-    store._admitted_ids(admission)  # noqa: SLF001 - warm the page cache for both reads
+    offsets = _record_offsets(monkeypatch)
+    expected = [str(row["chunk_id"]) for row in _single_scan(store, limit=_LARGE_ROWS)]
     pages = _record_pages(monkeypatch)
 
-    page_rows = store._admitted_ids(admission)  # noqa: SLF001
-    assert sum(pages) == len(page_rows) == _LARGE_ROWS
-    assert max(pages) <= lancedb_embedded._SCAN_PAGE  # noqa: SLF001 - the page bound
-    pages.clear()
+    ids = store._admitted_ids(_admission())  # noqa: SLF001
+    page_bound = lancedb_embedded._SCAN_PAGE  # noqa: SLF001 - the walk's own page size
 
-    walk_ms, ids = _fastest(lambda: store._admitted_ids(admission))  # noqa: SLF001
-    scan_ms, expected = _fastest(lambda: _one_pass_ids(store, limit=_LARGE_ROWS))
-
+    assert offsets == []
+    assert sum(pages) == len(ids) == _LARGE_ROWS
+    assert max(pages) <= page_bound
+    assert len(pages) == _LARGE_ROWS // page_bound + 1, "the rows' pages plus the probe that ends them"
     assert ids == expected
-    assert walk_ms <= 1.2 * scan_ms, f"walk {walk_ms:.1f} ms over a {scan_ms:.1f} ms single pass"
+
+
+def test_the_walk_of_170k_rows_stays_within_the_calibrated_bars(large_cost: _CostRounds) -> None:
+    raw_bar, one_pass_bar = _COST_BARS[_LARGE_ROWS]
+
+    assert large_cost.ids == large_cost.scan_ids
+    assert len(large_cost.walk_ms) == 5
+    assert large_cost.over_raw <= raw_bar, large_cost.report()
+    assert large_cost.over_one_pass <= one_pass_bar, large_cost.report()
+
+
+def test_the_walk_of_300k_rows_stays_within_its_bars_and_its_growth(
+    large_cost: _CostRounds, huge_cost: _CostRounds
+) -> None:
+    raw_bar, one_pass_bar = _COST_BARS[_HUGE_ROWS]
+    exponent = math.log(huge_cost.walk_median_ms / large_cost.walk_median_ms) / math.log(
+        _HUGE_ROWS / _LARGE_ROWS
+    )
+
+    assert huge_cost.ids == huge_cost.scan_ids
+    assert huge_cost.over_raw <= raw_bar, huge_cost.report()
+    assert huge_cost.over_one_pass <= one_pass_bar, huge_cost.report()
+    assert exponent <= _GROWTH_BAR, f"{exponent:.2f}: {large_cost.report()} -> {huge_cost.report()}"
 
 
 def test_the_walk_never_asks_the_engine_to_skip_rows(

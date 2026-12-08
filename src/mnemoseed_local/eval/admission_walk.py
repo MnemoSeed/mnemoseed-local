@@ -6,14 +6,17 @@ page cost is what decides whether that walk is one pass over the table or a
 re-scan of everything before every boundary, and only a measurement separates
 the two: an offset cursor re-scans from the top on every page (cost growing with
 the row count twice over), a cursor on the ordering key reads only the rows past
-it. This instrument times every page the driver asks for — on a real corpus
-copy, and on synthetic tables of the rebuilt shape at the row counts the trigger
-rules consider.
+it. This instrument times the driver's own page query — the page it publishes is
+the page the driver asks for — on a real corpus copy, and on synthetic tables of
+the rebuilt shape at the row counts the trigger rules consider.
 
 The cost is published against two baselines of the same table: the raw
 projection scan, and that same scan converted to ids the way the walk converts
 them. The second is the like-for-like one — the walk's own id extraction is
-charged to the baseline too — and the first keeps the raw read visible.
+charged to the baseline too — and the first keeps the raw read visible. Each
+round pays the walk and both baselines, so a ratio is formed inside one round and
+published as the median over rounds; the baselines themselves are published as
+their own medians.
 
 The synthetic tables are a fresh temp home each run: the real schema, a dim-64
 dense vector and none of the content columns, which is all an id projection scan
@@ -53,7 +56,15 @@ if TYPE_CHECKING:
     from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
     from mnemoseed_local.storage.ports import StaticAdmission
 
-__all__ = ["AdmissionWalk", "PageTiming", "measure_home", "measure_synthetic", "walk_pages"]
+__all__ = [
+    "AdmissionWalk",
+    "PageTiming",
+    "WalkRound",
+    "calibrated_bar",
+    "measure_home",
+    "measure_synthetic",
+    "walk_pages",
+]
 
 _PROFILE = "default"
 
@@ -71,6 +82,18 @@ _DEFAULT_SYNTHETIC_ROWS = (170_000, 300_000)
 #: for the shipped top_k of 20.
 _HYDRATION_WINDOW = 80
 
+#: The one-pass cost a walk must hold at a measured row count. Only the
+#: calibrated scales are gated: another scale publishes its ratio ungated.
+_CALIBRATED_BARS = {170_000: 1.30, 300_000: 1.45}
+
+#: The row count the measured per-page cost is projected to.
+_MILLION_ROWS = 1_000_000
+
+
+def calibrated_bar(rows: int) -> float | None:
+    """The calibrated one-pass bar for a table of `rows` rows, if it has one."""
+    return _CALIBRATED_BARS.get(rows)
+
 
 @dataclass(frozen=True)
 class PageTiming:
@@ -82,11 +105,35 @@ class PageTiming:
 
 
 @dataclass(frozen=True)
+class WalkRound:
+    """One measurement round: the walk and both baselines of the same table."""
+
+    walk_ms: float
+    single_scan_ms: float
+    one_pass_ids_ms: float
+
+    @property
+    def walk_over_single_scan(self) -> float:
+        return self.walk_ms / self.single_scan_ms if self.single_scan_ms else 0.0
+
+    @property
+    def walk_over_one_pass(self) -> float:
+        return self.walk_ms / self.one_pass_ids_ms if self.one_pass_ids_ms else 0.0
+
+
+@dataclass(frozen=True)
 class AdmissionWalk:
-    """The whole walk: every id, every page, and the wall time it took."""
+    """The whole walk: every id, every page, and the wall time it took.
+
+    ``rounds`` is every measured round and the published total and baselines are
+    their medians. Each ratio is formed inside a round and published as the median
+    over rounds: the cheapest walk and the cheapest scan come from different
+    rounds, and dividing one by the other reports a round that never happened.
+    """
 
     ids: list[str]
     per_page: tuple[PageTiming, ...]
+    rounds: tuple[WalkRound, ...]
     total_ms: float
     single_scan_ms: float
     one_pass_ids_ms: float
@@ -99,6 +146,14 @@ class AdmissionWalk:
     def page_ms(self) -> list[float]:
         return [page.ms for page in self.per_page]
 
+    @property
+    def walk_over_single_scan(self) -> float:
+        return statistics.median(round_.walk_over_single_scan for round_ in self.rounds)
+
+    @property
+    def walk_over_one_pass(self) -> float:
+        return statistics.median(round_.walk_over_one_pass for round_ in self.rounds)
+
     def summary(self, *, name: str, rows: int, page_size: int) -> dict[str, Any]:
         """The record entry for one table's walk."""
         page_ms = self.page_ms
@@ -108,6 +163,7 @@ class AdmissionWalk:
             "page_size": page_size,
             "pages": self.pages,
             "ids": len(self.ids),
+            "rounds": len(self.rounds),
             "total_ms": round(self.total_ms, 1),
             "us_per_row": round(self.total_ms * 1000.0 / rows, 3) if rows else 0.0,
             "page_ms_median": round(statistics.median(page_ms), 1) if page_ms else 0.0,
@@ -115,12 +171,12 @@ class AdmissionWalk:
             "page_ms_last": round(page_ms[-1], 1) if page_ms else 0.0,
             "single_scan_ms": round(self.single_scan_ms, 1),
             "one_pass_ids_ms": round(self.one_pass_ids_ms, 1),
-            "walk_over_single_scan": (
-                round(self.total_ms / self.single_scan_ms, 2) if self.single_scan_ms else 0.0
-            ),
-            "walk_over_one_pass": (
-                round(self.total_ms / self.one_pass_ids_ms, 2) if self.one_pass_ids_ms else 0.0
-            ),
+            "walk_over_single_scan": round(self.walk_over_single_scan, 2),
+            "walk_over_one_pass": round(self.walk_over_one_pass, 2),
+            "round_ratios": {
+                "walk_over_single_scan": [round(round_.walk_over_single_scan, 2) for round_ in self.rounds],
+                "walk_over_one_pass": [round(round_.walk_over_one_pass, 2) for round_ in self.rounds],
+            },
             "per_page": [
                 {"cursor": page.cursor, "rows": page.rows, "ms": round(page.ms, 1)} for page in self.per_page
             ],
@@ -154,37 +210,23 @@ def _one_pass(driver: LanceDbEmbeddedStore, where: str, *, limit: int) -> tuple[
 
 
 def _walk_once(
-    driver: LanceDbEmbeddedStore, where: str, page_size: int
+    driver: LanceDbEmbeddedStore, where: str | None, page_size: int
 ) -> tuple[list[str], tuple[PageTiming, ...], float]:
-    """One full walk of the paged scan, timing every page it asks for."""
-    from lancedb.query import ColumnOrdering
-
-    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
-
+    """One full walk of the driver's own page query, timing every page it asks for."""
     ids: list[str] = []
     per_page: list[PageTiming] = []
     cursor: str | None = None
     began = time.perf_counter()
     while True:
         page_began = time.perf_counter()
-        clause = where
-        if cursor is not None:
-            clause = f"({where}) AND chunk_id > {driver_module._escape(cursor)}"  # noqa: SLF001
-        page = (
-            driver._table.search()  # noqa: SLF001
-            .where(clause)
-            .select(["chunk_id"])
-            .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
-            .limit(page_size)
-            .to_list()
-        )
+        page = driver._page_query(where, cursor=cursor, columns=("chunk_id",)).to_list()  # noqa: SLF001
         per_page.append(
             PageTiming(cursor=cursor, rows=len(page), ms=(time.perf_counter() - page_began) * 1000.0)
         )
         ids.extend(str(row["chunk_id"]) for row in page)
         if len(page) < page_size:
             break
-        cursor = str(page[-1]["chunk_id"])
+        cursor = ids[-1]
     return ids, tuple(per_page), (time.perf_counter() - began) * 1000.0
 
 
@@ -199,6 +241,33 @@ class _Sample:
     single_scan_ms: float
     one_pass_ids_ms: float
 
+    @property
+    def round_(self) -> WalkRound:
+        return WalkRound(
+            walk_ms=self.total_ms,
+            single_scan_ms=self.single_scan_ms,
+            one_pass_ids_ms=self.one_pass_ids_ms,
+        )
+
+
+def _median_pages(samples: list[_Sample]) -> tuple[PageTiming, ...]:
+    """Per-position median of the rounds: each position keeps its cursor and rows."""
+    first = samples[0].per_page
+    for sample in samples:
+        if len(sample.per_page) != len(first):
+            raise RuntimeError(
+                f"the walk asked for {len(sample.per_page)} pages in one round and {len(first)} in"
+                f" another: the instrument no longer mirrors _admitted_ids"
+            )
+    return tuple(
+        PageTiming(
+            cursor=first[position].cursor,
+            rows=first[position].rows,
+            ms=statistics.median(sample.per_page[position].ms for sample in samples),
+        )
+        for position in range(len(first))
+    )
+
 
 def walk_pages(
     driver: LanceDbEmbeddedStore,
@@ -206,19 +275,19 @@ def walk_pages(
     *,
     verify: bool = True,
     repeats: int = 5,
+    bar: float | None = None,
 ) -> AdmissionWalk:
-    """Run ``_admitted_ids``' walk, timing each page it asks for.
+    """Run the driver's paged walk, timing every page it asks for.
 
-    The page query is the driver's own: the same WHERE clause, the same id
-    projection, the same id ordering, the same page size and the same cursor on
-    the ordering key. ``verify`` compares the concatenation with what
-    ``_admitted_ids`` returns, so a change to the walk shows up as a failed run
-    instead of as a plausible timing table.
+    The page query is the driver's own ``_page_query``: whatever WHERE clause,
+    projection, ordering, page size and cursor that method issues is what gets
+    timed and published, so a driver that pages some other way publishes the cost
+    of paging that way. ``verify`` compares its ids with what ``_admitted_ids``
+    returns and with one unbounded scan of the same clause — the second check —
+    and ``bar`` refuses a walk that costs more than its calibrated one-pass gate.
 
-    The walk and its baseline are read `repeats` times in interleaved rounds, and
-    each side publishes its cheapest round: the work is fixed, so a slower round
-    is contention, and a walk within a fifth of one scan cannot be resolved from
-    a single sample.
+    The walk and its baselines are read `repeats` times in interleaved rounds; the
+    ratios are the median of the per-round ones and both baselines are published.
     """
     from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
 
@@ -240,27 +309,40 @@ def walk_pages(
                 one_pass_ids_ms=one_pass_ids_ms,
             )
         )
-    fastest_walk = min(samples, key=lambda sample: sample.total_ms)
-    fastest_pass = min(samples, key=lambda sample: sample.one_pass_ids_ms)
+    ids = samples[0].ids
     if verify:
-        expected = driver._admitted_ids(admission)  # noqa: SLF001
-        if expected != fastest_walk.ids:
+        if any(sample.ids != ids for sample in samples):
             raise RuntimeError(
-                f"the paged walk returned {len(fastest_walk.ids)} ids but the driver returned"
+                f"the walk returned {len(ids)} ids in one round and {len(samples[-1].ids)} in"
+                f" another: the instrument no longer mirrors _admitted_ids"
+            )
+        expected = driver._admitted_ids(admission)  # noqa: SLF001
+        if expected != ids:
+            raise RuntimeError(
+                f"the paged walk returned {len(ids)} ids but the driver returned"
                 f" {len(expected)}: the instrument no longer mirrors _admitted_ids"
             )
-        if fastest_pass.one_pass_ids != fastest_walk.ids:
+        if samples[0].one_pass_ids != ids:
             raise RuntimeError(
-                f"the paged walk returned {len(fastest_walk.ids)} ids but one unbounded scan of the"
-                f" same clause returned {len(fastest_pass.one_pass_ids)}: the walk is not one pass"
+                f"the paged walk returned {len(ids)} ids but one unbounded scan of the"
+                f" same clause returned {len(samples[0].one_pass_ids)}: the walk is not one pass"
             )
-    return AdmissionWalk(
-        ids=fastest_walk.ids,
-        per_page=fastest_walk.per_page,
-        total_ms=fastest_walk.total_ms,
-        single_scan_ms=fastest_pass.single_scan_ms,
-        one_pass_ids_ms=fastest_pass.one_pass_ids_ms,
+    rounds = tuple(sample.round_ for sample in samples)
+    walk = AdmissionWalk(
+        ids=ids,
+        per_page=_median_pages(samples),
+        rounds=rounds,
+        total_ms=statistics.median(round_.walk_ms for round_ in rounds),
+        single_scan_ms=statistics.median(round_.single_scan_ms for round_ in rounds),
+        one_pass_ids_ms=statistics.median(round_.one_pass_ids_ms for round_ in rounds),
     )
+    if bar is not None and walk.walk_over_one_pass > bar:
+        raise RuntimeError(
+            f"the walk cost {walk.walk_over_one_pass:.2f}x one pass yielding the same ids over"
+            f" {len(ids)} rows, past the calibrated bar of {bar:.2f}x: its pages are re-reading"
+            f" rows the earlier pages already returned"
+        )
+    return walk
 
 
 def _warm_walk(driver: LanceDbEmbeddedStore, admission: StaticAdmission) -> None:
@@ -314,7 +396,7 @@ def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri
 
     admission = _admission()
     _warm_walk(driver, admission)
-    walk = walk_pages(driver, admission)
+    walk = walk_pages(driver, admission, bar=calibrated_bar(rows))
     window = walk.ids[:_HYDRATION_WINDOW]
     hydration = hydration_ms(driver, window)
     entry = walk.summary(
@@ -509,19 +591,29 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return measured
 
 
+def _pages_with_rows(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The pages of the walk: the page it ends on carried no rows and is its probe."""
+    return [page for page in pages if int(page["rows"]) > 0]
+
+
 def _page_fit(pages: list[dict[str, Any]]) -> dict[str, float]:
     """Least-squares line through the measured pages: cost against page position.
 
     Position is the coordinate every walk has, whatever its cursor: a page that
     starts past the last id it read costs its own rows, so its fitted slope stays
     near zero, while an offset page grows with everything it walks over again.
+    Only the pages that carried rows are fitted, and the slope is published as it
+    is measured: a falling page cost is a measurement, not a reading to flatten.
     """
-    positions = [float(index) for index in range(len(pages))]
-    costs = [float(page["ms"]) for page in pages]
+    measured = _pages_with_rows(pages)
+    positions = [float(index) for index in range(len(measured))]
+    costs = [float(page["ms"]) for page in measured]
+    if not costs:
+        return {"intercept_ms": 0.0, "per_page_ms": 0.0}
     mean_position = sum(positions) / len(positions)
     mean_cost = sum(costs) / len(costs)
     spread = sum((position - mean_position) ** 2 for position in positions)
-    fitted = (
+    slope = (
         sum(
             (position - mean_position) * (cost - mean_cost)
             for position, cost in zip(positions, costs, strict=True)
@@ -530,9 +622,6 @@ def _page_fit(pages: list[dict[str, Any]]) -> dict[str, float]:
         if spread
         else 0.0
     )
-    # A page of a fixed size cannot get cheaper as the walk proceeds, so a
-    # negative fitted slope is noise and the projection stays flat.
-    slope = max(0.0, fitted)
     return {
         "intercept_ms": mean_cost - slope * mean_position,
         "per_page_ms": slope,
@@ -540,37 +629,58 @@ def _page_fit(pages: list[dict[str, Any]]) -> dict[str, float]:
 
 
 def _page_risk(series: list[dict[str, Any]], page_size: int) -> dict[str, Any] | None:
-    """Project the walk from fitted measured pages, or publish nothing.
+    """Project the walk from the per-page cost the largest measured table pays.
 
     A projection needs a measured multi-page walk: with one page per table there
-    is no per-page slope to fit, and a projection would be an assumption about
-    per-page cost dressed as a measurement.
+    is no per-page cost to carry, and a projection would be an assumption dressed
+    as a measurement. The fitted slope is published as the walk's own growth
+    signal, and the projection multiplies the page count a million rows need by
+    the per-page cost that was measured rather than extrapolating a slope past
+    the positions it was fitted on. A million-row table that this run measured is
+    published as measured, beside the projection, because per-page cost grows
+    with the table and the projection is therefore a floor.
     """
-    multi_page = [entry for entry in series if len(entry["per_page"]) >= 2]
+    multi_page = [entry for entry in series if len(_pages_with_rows(entry["per_page"])) >= 2]
     if not multi_page:
         return None
     target = max(multi_page, key=lambda entry: int(entry["rows"]))
+    pages_of_target = _pages_with_rows(target["per_page"])
     fit = _page_fit(target["per_page"])
-    pages_at_a_million = math.ceil(1_000_000 / page_size)
-    projected = sum(fit["intercept_ms"] + fit["per_page_ms"] * index for index in range(pages_at_a_million))
+    per_page_ms = statistics.median(float(page["ms"]) for page in pages_of_target)
+    pages_at_a_million = math.ceil(_MILLION_ROWS / page_size)
+    projected = per_page_ms * pages_at_a_million
+    measured = [entry for entry in series if int(entry["rows"]) >= _MILLION_ROWS]
+    measured_ms = float(max(measured, key=lambda entry: int(entry["rows"]))["total_ms"]) if measured else None
+    statement = (
+        f"the page size is the risk, not the row count: at {page_size} rows a page,"
+        f" {int(target['rows'])} rows pay {len(pages_of_target)} pages at {per_page_ms:.1f} ms a"
+        f" page for {float(target['total_ms']):.1f} ms measured, and the same per-page cost puts"
+        f" {pages_at_a_million} pages at about {projected:.0f} ms"
+    )
+    statement += (
+        f"; a table of a million rows was measured in this run at {measured_ms:.0f} ms"
+        if measured_ms is not None
+        else "; that projection is a floor: per-page cost grows with the table, so a table of a"
+        " million rows pays more a page than the largest table measured here"
+    )
     return {
-        "model": "least-squares fit of page ms on page position over the largest measured walk",
+        "model": (
+            "measured per-page cost of the largest walk times the pages a million rows need; the"
+            " fitted page slope is published beside it"
+        ),
         "fitted_from": {
             "rows": int(target["rows"]),
-            "pages": len(target["per_page"]),
+            "pages": len(pages_of_target),
             "total_ms": float(target["total_ms"]),
         },
+        "fitted_pages": len(pages_of_target),
         "intercept_ms": round(fit["intercept_ms"], 3),
         "per_page_ms": round(fit["per_page_ms"], 3),
+        "projected_per_page_ms": round(per_page_ms, 1),
         "pages_at_1m": pages_at_a_million,
-        "extrapolated_1m_ms": round(projected, 1),
-        "statement": (
-            "the page size is the risk, not the row count: at"
-            f" {page_size} rows a page, {int(target['rows'])} rows already pay"
-            f" {len(target['per_page'])} pages for {float(target['total_ms']):.1f} ms, and the page"
-            f" fit over those positions puts 1M rows at {pages_at_a_million} pages and about"
-            f" {projected:.0f} ms"
-        ),
+        "projected_1m_ms": round(projected, 1),
+        "measured_1m_ms": measured_ms,
+        "statement": statement,
     }
 
 
