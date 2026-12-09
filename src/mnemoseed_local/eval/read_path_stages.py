@@ -123,8 +123,10 @@ def staged_search(
     marks.append(time.perf_counter())
     admission = StaticAdmission.from_filter(chunk_filter)
     rank = DynamicRank.from_filter(chunk_filter)
-    banded = driver._band_covers(admission)  # noqa: SLF001 - the branch this pass prices
     ids = driver._admit_ids(face, admission)  # noqa: SLF001
+    # The branch is read after the call: an admission that fell back to the scan
+    # has already locked the band out, so the pass is published as a scan.
+    banded = driver._band_covers(admission)  # noqa: SLF001 - the branch this pass prices
     marks.append(time.perf_counter())
     scored = face.rank(ids, numpy.asarray(dense, dtype=numpy.float32))
     marks.append(time.perf_counter())

@@ -47,9 +47,12 @@ __all__ = [
 #: tuple reads a different band, so the version travels with the tuple.
 BAND_VERSION = 1
 
-#: Every column a read may take from the band. ``decay_weight`` and
-#: ``last_reinforced`` are the two the band answers from the score store's
-#: in-process copy rather than holding a second one of its own.
+#: Every column a read may take from the band — the union of two structures. The
+#: first eight the band owns: a row object, the contiguous matrix and the
+#: admission arrays. The last two are the score columns the score store's
+#: in-process copy answers, so the band holds no second one of its own. A reader
+#: is built against this tuple, and ``BAND_VERSION`` travels with it; what a
+#: filter may read from here is ``band_covers``, never this tuple.
 BAND_COLUMNS: tuple[str, ...] = (
     "chunk_id",
     "vector",
@@ -83,6 +86,9 @@ _NO_PROFILE = -1
 _chunk_id = attrgetter("chunk_id")
 
 
+#: The read-path store-check interval: at most one row count against the store
+#: per second. The score store's ``REBUILD_INTERVAL_S`` bounds a different read
+#: (its own weight snapshot), so the two are deliberately not coupled.
 def rebuild_interval_s() -> float:
     """The read-path count-check interval: at most one store count per second."""
     return 1.0
@@ -158,7 +164,9 @@ def face_row_from_columns(row: dict[str, object]) -> FaceRow:
 
     A row's pin class is the flag the driver writes, with the provenance source
     as the authoritative fallback for rows that predate the flag (the same
-    disjunct the legacy WHERE clause renders).
+    disjunct the legacy WHERE clause renders). A row that carries no ingestion
+    time keeps ``nan``: no window compares it true, which is what a NULL column
+    does under the scan's own comparison.
     """
     source = ""
     provenance = row.get("provenance")
@@ -177,7 +185,7 @@ def face_row_from_columns(row: dict[str, object]) -> FaceRow:
         explicit_pin=explicit_pin,
         source=source,
         confidence=float(raw_confidence) if isinstance(raw_confidence, (int, float)) else 0.5,
-        ingested_at=float(raw_ingested) if isinstance(raw_ingested, (int, float)) else 0.0,
+        ingested_at=float(raw_ingested) if isinstance(raw_ingested, (int, float)) else float("nan"),
         consolidated=bool(row.get("consolidated")),
         profile_id=sys.intern(str(raw_profile)) if raw_profile is not None else "",
     )
@@ -420,9 +428,13 @@ class VectorFace:
         the columns this process already holds. The order is the scan's own
         (chunk id ascending), because the ranking breaks similarity ties by it.
 
-        The window bounds are the scan's, ``>=`` and ``<=`` on a column every
-        write sets: a row without an ingestion time would compare as the epoch
-        here and be excluded by the scan, and no write path produces one.
+        The window bounds are the scan's, ``>=`` and ``<=``. A row with no
+        ingestion time carries ``nan``, which neither bound compares true, so a
+        windowed read excludes it exactly as the scan's comparison does while an
+        unwindowed read keeps it as the scan does; no write path produces one.
+        A NULL consolidation flag is the one divergence left: the band reads it
+        as false and the scan's ``= false`` comparison excludes it. No write path
+        produces one of those either.
         """
         with self._lock:
             code = self._profiles.get(admission.profile_id)
@@ -497,10 +509,17 @@ def _cosines(
 ) -> numpy.ndarray:
     """Cosine of `query` against the rows at `slots`, by the cheaper of two reads.
 
-    Both reads compute each row's own dot product, so they agree element for
-    element; which one is cheaper depends on how much of the matrix the id set
-    covers. Gathering a dense set into its own block costs far more per byte
-    than the matvec the band's contiguous matrix already answers in one pass.
+    The choice is cost, never precision: gathering a dense set into a block of
+    its own costs far more per byte than the one matvec the band's contiguous
+    matrix already answers, so a set covering a quarter of the band reads the
+    matrix whole. The two reads agree to one ulp and not element for element, so
+    on an exact vector tie this switch can change the answer: the whole-matrix
+    read keeps the tie (it sees the equality and leaves those rows in the
+    admission order, chunk id ascending, which is the ranking's tie-break), while
+    the gathered read decides it on a rounding difference — a 1-ulp artefact, and
+    the non-conformant reading. Parity is therefore asserted between the band and
+    a forced projection scan, both admitted through this same choice; never
+    between the base and the band.
     """
     if slots.size >= used * _DENSE_SELECTION_SHARE:
         denominator = norms[:used] * query_norm

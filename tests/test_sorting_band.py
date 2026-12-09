@@ -351,14 +351,53 @@ def test_an_ingestion_boundary_row_enters_at_the_boundary(tmp_path: Path) -> Non
 
     assert store._admit_ids(store.face, admission) == ["at-after", "at-before"]  # noqa: SLF001
 
+    # A write after the band is built appends a slot, and that slot's ingestion
+    # time is part of the window: a column nobody wrote reads as the epoch and
+    # the read silently loses the new row.
+    _write(store, scores, "mid-band", 0.5, decay=0.9, ingested_at=2500.0)
+    _write(store, scores, "past-band", 0.5, decay=0.9, ingested_at=3000.5)
+
+    with _forced_scan(store):
+        assert store._admit_ids(store.face, admission) == [  # noqa: SLF001
+            "at-after",
+            "at-before",
+            "mid-band",
+        ]
+
+    assert store._admit_ids(store.face, admission) == ["at-after", "at-before", "mid-band"]  # noqa: SLF001
+
+
+def test_a_row_with_no_ingestion_time_is_not_in_a_windowed_read(tmp_path: Path) -> None:
+    """A NULL ingestion time carries no window: the scan excludes it, so does the band."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    _write(store, scores, "dated", 0.5, decay=0.9, ingested_at=2500.0)
+    row = store._to_row(_stamp("undated", decay=0.9), _vector(0.5), None)  # noqa: SLF001
+    row["ingested_at"] = None
+    store._table.merge_insert("chunk_id").when_not_matched_insert_all().execute([row])  # noqa: SLF001
+    store.select_recall_path("split")
+
+    windowed = StaticAdmission(profile_id=_PROFILE, ingested_before=3000.0)
+    with _forced_scan(store):
+        assert store._admit_ids(store.face, windowed) == ["dated"]  # noqa: SLF001
+    assert store._admit_ids(store.face, windowed) == ["dated"]  # noqa: SLF001
+
+    unbounded = StaticAdmission(profile_id=_PROFILE)
+    assert store._admit_ids(store.face, unbounded) == ["dated", "undated"]  # noqa: SLF001
+
 
 def test_the_ranking_reads_agree_whether_the_set_is_dense_or_gathered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The fast read and the gathered read are the same arithmetic."""
+    """The two reads are one order and one cosine to a floating-point ulp.
+
+    They are not the same bytes: the whole-matrix read and the gathered block
+    round the last bit differently, so this asserts what actually holds — the
+    order of distinct rows and the value to one ulp.
+    """
     store, scores = _stack(tmp_path / "chunks.lance")
-    for index in range(24):
-        _write(store, scores, f"c{index:02d}", 0.9 - index * 0.01)
+    cosines = [0.9 - index * 0.01 for index in range(24)]
+    for index, cosine in enumerate(cosines):
+        _write(store, scores, f"c{index:02d}", cosine)
     store.select_recall_path("split")
     face = store.face
     assert face is not None
@@ -372,10 +411,35 @@ def test_the_ranking_reads_agree_whether_the_set_is_dense_or_gathered(
     monkeypatch.setattr(vector_face, "_DENSE_SELECTION_SHARE", 2.0)
     gathered = face.rank(ids, query)
 
-    assert [(row.chunk_id, similarity) for row, similarity in dense] == [
-        (row.chunk_id, similarity) for row, similarity in gathered
-    ]
-    assert dense[0][1] == pytest.approx(0.9)  # a cosine: the query's norm cancels
+    assert [row.chunk_id for row, _ in dense] == list(ids)
+    assert [row.chunk_id for row, _ in gathered] == [row.chunk_id for row, _ in dense]
+    assert [similarity for _, similarity in dense] == pytest.approx(cosines, abs=1e-6)
+    assert [similarity for _, similarity in gathered] == pytest.approx(cosines, abs=1e-6)
+
+
+def test_a_dense_read_breaks_an_exact_tie_by_the_id_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Identical vectors tie exactly, and an exact tie is the ranking's id order.
+
+    The gathered read may split such a tie on a rounding difference; the
+    whole-matrix read is the one that keeps the admission order, so it is the
+    read whose answer is the ranking contract's.
+    """
+    store, scores = _stack(tmp_path / "chunks.lance")
+    _write(store, scores, "tie-b", 0.5)
+    store.select_recall_path("split")
+    _write(store, scores, "tie-a", 0.5)  # the same vector, appended after the build
+    face = store.face
+    assert face is not None
+    ids = [row.chunk_id for row in face.select(StaticAdmission(profile_id=_PROFILE))]
+    assert ids == ["tie-a", "tie-b"]  # admission order is chunk id ascending
+
+    monkeypatch.setattr(vector_face, "_DENSE_SELECTION_SHARE", 0.0)
+    hits = face.rank(ids, numpy.asarray(_QUERY, dtype=numpy.float32))
+
+    assert [row.chunk_id for row, _ in hits] == ["tie-a", "tie-b"]
+    assert hits[0][1] == hits[1][1]  # an exact tie, not a rounding difference
 
 
 # ------------------------------------------------------- staleness (weights)
@@ -423,6 +487,37 @@ def test_a_foreign_consolidation_rebuilds_the_band_before_it_serves(tmp_path: Pa
 
     assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == ["c00"]
     assert store.face_rebuilds == 2
+
+
+def test_the_band_returns_after_a_foreign_write_rebuilds_the_face(tmp_path: Path) -> None:
+    """A band failure lasts until the face it belongs to is rebuilt."""
+    clock = _Clock()
+    store, scores = _stack(tmp_path / "chunks.lance", clock=clock)
+    _write(store, scores, "c00", 0.9, decay=0.9)
+    store.select_recall_path("split")
+    chunk_filter = ChunkFilter(profile_id=_PROFILE)
+    admission = StaticAdmission(profile_id=_PROFILE)
+    expected = [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)]
+    face = store.face
+    assert face is not None
+
+    def explode(candidate: StaticAdmission) -> list[FaceRow]:
+        raise RuntimeError("simulated band failure")
+
+    face.select = explode  # type: ignore[method-assign]
+    assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == expected
+    assert store._band_covers(admission) is False  # noqa: SLF001
+
+    other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    other.upsert_chunk(_stamp("c01", decay=0.9), _vector(0.5), None)
+    clock.at += 5.0
+
+    assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == ["c00", "c01"]
+    assert store.face_rebuilds == 2
+    assert store._band_covers(admission) is True  # noqa: SLF001
+    with _forced_scan(store):
+        assert store._admit_ids(store.face, admission) == ["c00", "c01"]  # noqa: SLF001
+    assert store._admit_ids(store.face, admission) == ["c00", "c01"]  # noqa: SLF001
 
 
 # ---------------------------------------------------------------- fail-open
@@ -479,6 +574,25 @@ def test_the_stage_record_names_the_branch_it_measured(corpus: LanceDbEmbeddedSt
     assert scanned.counts["banded"] == 0
     assert _signature(list(banded.hits)) == _signature(list(scanned.hits))
     assert banded.counts["admitted_ids"] == scanned.counts["admitted_ids"]
+
+
+def test_the_stage_record_does_not_publish_a_failed_band(corpus: LanceDbEmbeddedStore) -> None:
+    """A select that fails is answered by the scan, so the pass is not banded."""
+    store = corpus
+    face = store.face
+    assert face is not None
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, **_RECALL)
+
+    def explode(admission: StaticAdmission) -> list[FaceRow]:
+        raise RuntimeError("simulated band failure")
+
+    face.select = explode  # type: ignore[method-assign]
+    staged = stages.staged_search(store, _QUERY, None, chunk_filter, _TOP_K)
+
+    assert staged.counts["banded"] == 0
+    with _forced_scan(store):
+        scanned = stages.staged_search(store, _QUERY, None, chunk_filter, _TOP_K)
+    assert staged.counts["admitted_ids"] == scanned.counts["admitted_ids"]
 
 
 # ------------------------------------------------------------ incremental upkeep
