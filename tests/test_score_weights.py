@@ -6,18 +6,22 @@ store therefore keeps one immutable copy of the table in process: this
 process's own writes are folded into it, and another process's write is picked
 up by rebuilding from one statement once the sequence says the table moved.
 
-The oracles below pin the three things that make the copy safe: it answers
-exactly what the table holds (values, counters, quantization, and absent ids),
-it is rebuilt only when the sequence moved and never more than once per
-``REBUILD_INTERVAL_S``, and a copy that cannot be read answers from the table
-instead of answering nothing.
+The oracles below pin what makes the copy safe: it answers exactly what the
+table holds (values, counters, quantization, and absent ids), it is refreshed
+only when the sequence moved and never more than once per
+``REBUILD_INTERVAL_S`` of elapsed time, this process's own writes are in it at
+once (folded when small, dropped when the batch is corpus-sized), and a copy
+that cannot be kept current answers from the table instead of answering stale
+rows.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +29,9 @@ import numpy
 import pytest
 
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Provenance
+from mnemoseed_local.storage import score_store
 from mnemoseed_local.storage.score_store import (
+    _FOLD_LIMIT,
     REBUILD_INTERVAL_S,
     ChunkScore,
     ScoreStore,
@@ -91,9 +97,12 @@ def _table_rows(path: Path) -> dict[str, ChunkScore]:
     }
 
 
-def _corpus(tmp_path: Path, *, clock: Any = None) -> tuple[ScoreStore, dict[str, ChunkScore], list[str]]:
+def _corpus(
+    tmp_path: Path, *, clock: Any = None, monotonic: Any = None
+) -> tuple[ScoreStore, dict[str, ChunkScore], list[str]]:
     """A store holding every row shape the join can meet, plus ids it lacks."""
-    store = ScoreStore(tmp_path / "scores.db", clock=clock)
+    interval = monotonic if monotonic is not None else clock
+    store = ScoreStore(tmp_path / "scores.db", clock=clock, monotonic=interval)
     store.apply(
         [
             ScoreUpdate(chunk_id="plain", decay_weight=0.5, last_reinforced=100.0),
@@ -206,6 +215,69 @@ def test_this_process_s_own_write_is_in_the_copy_at_once(tmp_path: Path) -> None
     assert [statement for statement in _table_reads(statements) if "WHERE" not in statement] == []
 
 
+def test_a_write_on_a_real_clock_is_in_the_copy_without_a_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Our own write is the copy's, so even a join past the interval must not rebuild."""
+    monkeypatch.setattr(score_store, "REBUILD_INTERVAL_S", 0.001)
+    store = ScoreStore(tmp_path / "scores.db")
+    store.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.5, last_reinforced=1.0)])
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    statements: list[str] = []
+    store._conn().set_trace_callback(statements.append)
+
+    store.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.25, last_reinforced=2.0)])
+    time.sleep(0.02)
+    served = store.get_many(["plain"])["plain"]
+    store._conn().set_trace_callback(None)
+
+    assert served.decay_weight == pytest.approx(0.25)
+    assert served.last_reinforced == pytest.approx(2.0)
+    assert [statement for statement in _table_reads(statements) if "WHERE" not in statement] == []
+
+
+def test_a_recall_sized_write_folds_the_batch_and_never_reads_the_table(tmp_path: Path) -> None:
+    """A recall's hits fold into the copy: the batch is read back, the table is not."""
+    store, _expected, _ids = _corpus(tmp_path)
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    hits = [f"hit-{index}" for index in range(64)]
+    statements: list[str] = []
+    store._conn().set_trace_callback(statements.append)
+
+    store.apply([ScoreUpdate(chunk_id=chunk_id, decay_weight=0.25, last_reinforced=1.0) for chunk_id in hits])
+    served = store.get_many(["plain", *hits])
+    store._conn().set_trace_callback(None)
+
+    assert [statement for statement in _table_reads(statements) if "WHERE" not in statement] == []
+    assert set(served) == {"plain", *hits}
+    assert all(served[chunk_id].decay_weight == pytest.approx(0.25) for chunk_id in hits)
+
+
+def test_a_corpus_sized_write_drops_the_copy_instead_of_reading_it_back(tmp_path: Path) -> None:
+    """A sweep writes the whole corpus: it forgets the copy, one join rebuilds it."""
+    store, _expected, _ids = _corpus(tmp_path)
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    updates = [
+        ScoreUpdate(chunk_id=f"bulk-{index}", decay_weight=0.5, last_reinforced=1.0)
+        for index in range(_FOLD_LIMIT)
+    ]
+    statements: list[str] = []
+    store._conn().set_trace_callback(statements.append)
+
+    store.apply(updates)
+    written = _table_reads(statements)
+    served = store.get_many(["plain", "bulk-0", f"bulk-{_FOLD_LIMIT - 1}"])
+    store._conn().set_trace_callback(None)
+
+    assert written == []
+    reads = _table_reads(statements)
+    assert len(reads) == 1
+    assert "WHERE" not in reads[0].upper()
+    assert served["bulk-0"].decay_weight == pytest.approx(0.5)
+    table = _table_rows(store.path)
+    assert served == {chunk_id: score for chunk_id, score in table.items() if chunk_id in served}
+
+
 def test_a_write_from_another_handle_is_visible_within_one_interval(tmp_path: Path) -> None:
     """0.9 s inside the interval is stale; 1.0 s is fresh."""
     clock = _Clock()
@@ -235,6 +307,48 @@ def test_without_a_sequence_move_the_table_is_never_reread(tmp_path: Path) -> No
     store._conn().set_trace_callback(None)
 
     assert _table_reads(statements) == []
+
+
+def test_a_backward_wall_clock_step_does_not_freeze_the_copy(tmp_path: Path) -> None:
+    """The interval is elapsed time: a calendar step back is not a long wait."""
+    wall = _Clock(at=1_700_000_000.0)
+    elapsed = _Clock()
+    store, _expected, _ids = _corpus(tmp_path, clock=wall, monotonic=elapsed)
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    writer = ScoreStore(store.path, clock=wall)
+    writer.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.25, last_reinforced=101.0)])
+
+    wall.at = -1_700_000_000.0
+    elapsed.at = REBUILD_INTERVAL_S
+
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.25)
+
+
+def test_a_write_during_the_table_read_is_picked_up_by_the_next_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copy claims the sequence it read, so a write mid-read cannot hide."""
+    clock = _Clock()
+    store, _expected, _ids = _corpus(tmp_path, clock=clock)
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    writer = ScoreStore(store.path)
+    writer.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.25, last_reinforced=101.0)])
+    original = store._read_table
+
+    def read_then_write() -> dict[str, ChunkScore]:
+        rows = original()
+        writer.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.125, last_reinforced=102.0)])
+        return rows
+
+    monkeypatch.setattr(store, "_read_table", read_then_write)
+    clock.at = REBUILD_INTERVAL_S
+
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.25)
+
+    monkeypatch.setattr(store, "_read_table", original)
+    clock.at = REBUILD_INTERVAL_S * 2
+
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.125)
 
 
 def test_a_refresh_reads_the_whole_table_in_one_statement(tmp_path: Path) -> None:
@@ -276,6 +390,59 @@ def test_a_snapshot_that_cannot_be_read_answers_from_the_table(
     assert fresh.get_many(ids)
 
 
+def test_a_failed_refresh_answers_from_the_table_not_the_stale_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A copy that could not refresh is dropped: the table answers the interval."""
+    clock = _Clock()
+    store, expected, ids = _corpus(tmp_path, clock=clock)
+    assert store.get_many(ids) == expected
+    writer = ScoreStore(store.path)
+    writer.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.25, last_reinforced=101.0)])
+    original = store._read_table
+
+    def refuse() -> dict[str, ChunkScore]:
+        raise sqlite3.OperationalError("cannot read the score table")
+
+    monkeypatch.setattr(store, "_read_table", refuse)
+    clock.at = REBUILD_INTERVAL_S
+
+    for _ in range(3):
+        assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.25)
+
+    monkeypatch.setattr(store, "_read_table", original)
+    clock.at = REBUILD_INTERVAL_S * 2
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.25)
+
+    writer.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.125, last_reinforced=102.0)])
+    clock.at = REBUILD_INTERVAL_S * 3
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.125)
+
+
+def test_a_counter_that_cannot_be_read_warns_once_and_answers_from_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A degraded counter is not silent, and it never distorts a value."""
+    store, expected, ids = _corpus(tmp_path)
+    assert store.get_many(ids) == expected
+
+    def refuse() -> int:
+        raise sqlite3.OperationalError("no such column: change_seq")
+
+    monkeypatch.setattr(store, "change_seq", refuse)
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        for _ in range(3):
+            assert store.get_many(ids) == expected
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "mnemoseed_local.storage.score_store" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "no such column: change_seq" in warnings[0].getMessage()
+
+
 def test_a_write_that_cannot_be_folded_leaves_the_copy_to_rebuild(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -292,6 +459,26 @@ def test_a_write_that_cannot_be_folded_leaves_the_copy_to_rebuild(
     monkeypatch.setattr(store, "_read_many", original)
 
     assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.25)
+
+
+def test_a_delete_whose_copy_update_fails_still_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delete commits first: a copy that cannot follow it never fails it."""
+    store, _expected, _ids = _corpus(tmp_path)
+    assert store.get_many(["swept"])["swept"].decay_weight == pytest.approx(0.001)
+    original = store._swap
+
+    def refuse(written: Mapping[str, ChunkScore], *, removed: Sequence[str] = ()) -> None:
+        raise RuntimeError("copy update failed")
+
+    monkeypatch.setattr(store, "_swap", refuse)
+
+    store.delete_scores(["swept"])
+
+    assert "swept" not in _table_rows(store.path)
+    monkeypatch.setattr(store, "_swap", original)
+    assert store.get_many(["swept"]) == {}
 
 
 def test_readers_on_several_threads_share_one_snapshot(tmp_path: Path) -> None:

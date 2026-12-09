@@ -33,9 +33,10 @@ older home needs no migration.
 The store keeps one immutable copy of the table in process and serves
 ``get_many`` from it, because a ranking join asks for the weight of every
 admitted row and a bound ``IN`` list over that set is what made the join
-expensive. This process's own writes are folded into the copy; another
-process's are picked up by re-reading the whole table once its counter moved,
-at most once per ``REBUILD_INTERVAL_S``.
+expensive. This process's own writes are folded into the copy; a batch past
+``_FOLD_LIMIT`` ids drops it instead of reading itself back, and another
+process's writes are picked up by re-reading the whole table once its counter
+moved, at most once per ``REBUILD_INTERVAL_S`` of elapsed time.
 """
 
 from __future__ import annotations
@@ -144,6 +145,13 @@ _CHANGE_SEQ_KEY = "change_seq"
 #: A shorter interval buys no visible freshness: the sequence check costs a meta
 #: read, not a table read, and the whole table is re-read only when it moved.
 REBUILD_INTERVAL_S = 1.0
+
+#: Batch size at which a write drops the copy instead of folding it. A fold
+#: re-reads every written row through a bound ``IN`` list — 0.14 ms for one id,
+#: 31 ms for 8,192, 94 ms for a whole 21,894-row corpus — while dropping costs
+#: the next join one whole-table read instead (58 ms at that size). From here up
+#: the write refuses to carry a read that is closing on the whole table's.
+_FOLD_LIMIT = 8_192
 
 _BUMP_CHANGE_SEQ = """
 INSERT INTO score_meta (key, value) VALUES (?, '1')
@@ -396,10 +404,19 @@ class _Snapshot:
 class ScoreStore:
     """Current state of every chunk's score, in its own SQLite file."""
 
-    def __init__(self, path: Path, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        clock: Callable[[], float] | None = None,
+        monotonic: Callable[[], float] | None = None,
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._clock = clock if clock is not None else time.time
+        # Elapsed time for the copy's refresh interval, never a calendar
+        # reading: a wall clock that steps backwards must not freeze the copy.
+        self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._conns = ThreadLocalConnections(self.path)
         self._seed_lock = threading.Lock()
         self._seed_thread: threading.Thread | None = None
@@ -407,6 +424,7 @@ class ScoreStore:
         self._snapshot: _Snapshot | None = None
         self._snapshot_lock = threading.Lock()
         self._snapshot_at = float("-inf")
+        self._degraded_reason: str | None = None
         self._ensure_schema()
 
     # ------------------------------------------------------------- schema
@@ -436,7 +454,15 @@ class ScoreStore:
         return int(raw) if raw is not None else 0
 
     def change_seq(self) -> int:
-        """How many transactions have mutated ``chunk_score`` (0: none yet)."""
+        """How many transactions have mutated ``chunk_score`` (0: none yet).
+
+        Counted per transaction, not per changed row: a delete whose ids were
+        already gone and an insert that collided with an existing row both bump
+        it, which costs at most one needless rebuild. A writer that issues its
+        own SQL against ``chunk_score`` bypasses the counter, so the rows it
+        writes stay invisible to a copy that believes itself current; every
+        writer in this package goes through this store.
+        """
         raw = self._meta_value(_CHANGE_SEQ_KEY)
         return int(raw) if raw is not None else 0
 
@@ -537,23 +563,32 @@ class ScoreStore:
         """The snapshot to answer from, or ``None`` when the table must answer.
 
         The counter is read on every call and the table only on a move, so a
-        quiet store pays one meta lookup per join and a store another process
+        quiet store pays one meta lookup per join, and a store another process
         just wrote pays one whole-table read — never more than once per
-        ``REBUILD_INTERVAL_S``.
+        ``REBUILD_INTERVAL_S`` for that process's writes.
         """
         try:
             seq = self.change_seq()
-        except Exception:
+        except Exception as exc:
             # A store that cannot read its own counter cannot serve a copy of it
-            # either; the table read below is the same fallback a stale copy has.
+            # either; the table read the caller falls back to has the same values.
+            self._report_degraded(f"{type(exc).__name__}: {exc}")
             return None
+        self._degraded_reason = None
         current = self._snapshot
         if current is not None and current.seq == seq:
             return current.rows
-        now = self._clock()
+        now = self._monotonic()
         if now - self._snapshot_at < REBUILD_INTERVAL_S:
             return current.rows if current is not None else None
         return self._rebuild(seq, now)
+
+    def _report_degraded(self, reason: str) -> None:
+        """Say once why the table is answering instead of the copy."""
+        if reason == self._degraded_reason:
+            return
+        self._degraded_reason = reason
+        logger.warning("score copy unavailable (%s); answering from the table", reason)
 
     def _rebuild(self, seq: int, now: float) -> Mapping[str, ChunkScore] | None:
         """Re-read the whole table once, unless another thread already did."""
@@ -565,6 +600,11 @@ class ScoreStore:
             try:
                 rows = self._read_table()
             except Exception:
+                # The copy this attempt was going to replace is behind the
+                # counter, so it must not answer the rest of the interval: the
+                # table does. ``_forget`` is not used here — it takes the lock
+                # this method already holds.
+                self._snapshot = None
                 logger.warning("score snapshot unreadable; answering from the table", exc_info=True)
                 return None
             # The snapshot claims the sequence it read, never a later one: a
@@ -585,27 +625,41 @@ class ScoreStore:
 
         The copy is immutable, so the write rebuilds it and swaps the reference:
         a reader holding the previous one keeps reading a consistent table. A
-        fold that cannot be read drops the copy instead of failing a write that
-        already committed; the next join rebuilds it.
+        batch of ``_FOLD_LIMIT`` ids or more drops the copy instead of being
+        read back: at that size the fold's own read is a fair share of the
+        whole-table read the next join pays to rebuild it.
         """
         if self._snapshot is None:
             return
-        try:
-            self._swap(self._read_many(chunk_ids))
-        except Exception:
-            logger.warning("score snapshot update failed; it rebuilds on the next read", exc_info=True)
+        if len(chunk_ids) >= _FOLD_LIMIT:
             self._forget()
+            return
+        self._update_copy(lambda: self._swap(self._read_many(chunk_ids)))
 
     def _drop(self, chunk_ids: Sequence[str]) -> None:
         """Fold this process's committed deletions into the snapshot."""
-        if self._snapshot is None:
-            return
-        self._swap({}, removed=chunk_ids)
+        self._update_copy(lambda: self._swap({}, removed=chunk_ids))
+
+    def _update_copy(self, update: Callable[[], None]) -> None:
+        """Run one incremental copy update; a copy that cannot follow is lost.
+
+        The write it follows has already committed, so no copy failure may reach
+        it: the copy is dropped and the next join rebuilds from the table.
+        """
+        try:
+            update()
+        except Exception:
+            logger.warning("score snapshot update failed; it rebuilds on the next read", exc_info=True)
+            self._forget()
 
     def _forget(self) -> None:
         """Discard the copy: the next join rebuilds it from the table."""
         with self._snapshot_lock:
             self._snapshot = None
+            # A dropped copy has no interval left to respect: one whole-table
+            # read brings it back, and a bound ``IN`` list over the admission
+            # set is the read the copy exists to avoid.
+            self._snapshot_at = float("-inf")
 
     def _swap(self, written: Mapping[str, ChunkScore], *, removed: Sequence[str] = ()) -> None:
         with self._snapshot_lock:
