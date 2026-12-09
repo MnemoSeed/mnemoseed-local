@@ -469,7 +469,7 @@ def test_a_delete_whose_copy_update_fails_still_commits(
     assert store.get_many(["swept"])["swept"].decay_weight == pytest.approx(0.001)
     original = store._swap
 
-    def refuse(written: Mapping[str, ChunkScore], *, removed: Sequence[str] = ()) -> None:
+    def refuse(written: Mapping[str, ChunkScore], *, removed: Sequence[str] = (), committed: int) -> None:
         raise RuntimeError("copy update failed")
 
     monkeypatch.setattr(store, "_swap", refuse)
@@ -498,3 +498,101 @@ def test_readers_on_several_threads_share_one_snapshot(tmp_path: Path) -> None:
 
     assert len(results) == 4
     assert all(result == expected for result in results)
+
+
+def test_a_fold_that_races_a_rebuild_never_tags_the_copy_past_the_counter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rebuild between the commit and the fold already holds the written rows.
+
+    The copy is served whenever its tag equals the counter, so a tag one past
+    the counter is not a lag: the next external write takes the counter to
+    exactly that value, the join sees a match, answers the copy, and never
+    rebuilds — no warning, no staleness bound.
+    """
+    clock = _Clock()
+    store, _expected, _ids = _corpus(tmp_path, clock=clock)
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    original = store._read_many
+
+    def read_after_a_rebuild(chunk_ids: Sequence[str]) -> dict[str, ChunkScore]:
+        rows = original(chunk_ids)
+        assert store._rebuild(store.change_seq(), store._monotonic()) is not None
+        return rows
+
+    monkeypatch.setattr(store, "_read_many", read_after_a_rebuild)
+    store.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.25, last_reinforced=101.0)])
+
+    assert store._snapshot is not None
+    assert store._snapshot.seq <= store.change_seq()
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.25)
+
+    writer = ScoreStore(store.path)
+    writer.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.125, last_reinforced=102.0)])
+    for at in (REBUILD_INTERVAL_S, REBUILD_INTERVAL_S * 2, REBUILD_INTERVAL_S * 60):
+        clock.at = at
+        assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.125)
+
+
+def test_a_write_of_one_id_many_times_folds_instead_of_dropping_the_copy(tmp_path: Path) -> None:
+    """The fold threshold counts the ids a write touches, not the rows it sends."""
+    store, _expected, _ids = _corpus(tmp_path)
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    statements: list[str] = []
+    store._conn().set_trace_callback(statements.append)
+
+    store.apply(
+        [ScoreUpdate(chunk_id="plain", decay_weight=0.25, last_reinforced=101.0) for _ in range(_FOLD_LIMIT)]
+    )
+    served = store.get_many(["plain", "rounded"])
+    store._conn().set_trace_callback(None)
+
+    assert [statement for statement in _table_reads(statements) if "WHERE" not in statement] == []
+    assert served["plain"].decay_weight == pytest.approx(0.25)
+    assert served["plain"].last_reinforced == pytest.approx(101.0)
+
+
+def test_a_duplicate_heavy_read_asks_the_copy_once_per_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeat ids are collapsed before the copy is consulted, not after."""
+    store, expected, _ids = _corpus(tmp_path)
+    assert store.get_many(list(expected)) == expected
+    asked: list[str] = []
+
+    class _Recording(dict[str, ChunkScore]):
+        def get(self, key: str, default: ChunkScore | None = None) -> ChunkScore | None:
+            asked.append(key)
+            return super().get(key, default)
+
+    monkeypatch.setattr(store, "_snapshot_rows", lambda: _Recording(expected))
+
+    served = store.get_many(["plain", "plain", "rounded", "plain"])
+
+    assert served == {"plain": expected["plain"], "rounded": expected["rounded"]}
+    assert asked == ["plain", "rounded"]
+
+
+def test_a_counter_that_fails_with_a_new_message_each_time_still_warns_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning is one per failure kind, whatever its message says."""
+    store, expected, ids = _corpus(tmp_path)
+    assert store.get_many(ids) == expected
+    attempts = iter(range(1, 100))
+
+    def refuse() -> int:
+        raise sqlite3.OperationalError(f"database is locked (attempt {next(attempts)})")
+
+    monkeypatch.setattr(store, "change_seq", refuse)
+    with caplog.at_level(logging.WARNING, logger="mnemoseed_local.storage.score_store"):
+        for _ in range(3):
+            assert store.get_many(ids) == expected
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "mnemoseed_local.storage.score_store" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "database is locked (attempt 1)" in warnings[0].getMessage()
