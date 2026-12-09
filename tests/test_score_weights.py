@@ -21,7 +21,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -532,6 +532,85 @@ def test_a_fold_that_races_a_rebuild_never_tags_the_copy_past_the_counter(
     for at in (REBUILD_INTERVAL_S, REBUILD_INTERVAL_S * 2, REBUILD_INTERVAL_S * 60):
         clock.at = at
         assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.125)
+
+
+def _assert_served_within_the_interval(
+    store: ScoreStore, clock: _Clock, chunk_id: str, decay_weight: float
+) -> None:
+    """The value the table holds is the one served once an interval of elapsed time passes."""
+    for multiple in (1, 2, 60):
+        clock.at = REBUILD_INTERVAL_S * multiple
+        served = store.get_many([chunk_id])[chunk_id]
+        assert served.decay_weight == pytest.approx(decay_weight)
+
+
+def test_a_replayed_fold_never_claims_a_counter_it_did_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rebuild absorbs one write's rows, a second commit lands, then the first fold replays.
+
+    The rebuild claimed the first write's commit and the second write took the
+    counter past it, so a replay that counts its own commit again lands exactly
+    on that newer counter. The join that matches it answers the copy as current,
+    so the second write's row is never served: no rebuild, no warning, and no
+    interval that expires.
+    """
+    clock = _Clock()
+    store, _expected, _ids = _corpus(tmp_path, clock=clock)
+    assert store.get_many(["plain"])["plain"].decay_weight == pytest.approx(0.5)
+    original = store._swap
+    deferred: list[Callable[[], None]] = []
+
+    def defer(written: Mapping[str, ChunkScore], *, removed: Sequence[str] = (), committed: int) -> None:
+        deferred.append(lambda: original(written, removed=removed, committed=committed))
+
+    monkeypatch.setattr(store, "_swap", defer)
+    store.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.25, last_reinforced=101.0)])
+    assert store._rebuild(store.change_seq(), store._monotonic()) is not None
+    store.apply([ScoreUpdate(chunk_id="plain", decay_weight=0.125, last_reinforced=102.0)])
+
+    assert len(deferred) == 2
+    deferred[0]()
+
+    assert store._snapshot is not None
+    assert store._snapshot.seq <= store.change_seq()
+    # the copy holds neither the second write's row nor its commit, so it is behind
+    assert store._snapshot.seq < store.change_seq()
+    _assert_served_within_the_interval(store, clock, "plain", 0.125)
+
+
+def test_a_delete_that_races_a_rebuild_never_tags_the_copy_past_the_counter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delete twin: the dropped copy counts no commit the rebuild already claimed.
+
+    A rebuild between the delete's commit and its copy update already holds the
+    table without the deleted row. A copy that steps its tag there claims one
+    commit too many, and the next external write takes the counter to exactly
+    that value: the join matches, serves the copy, and the written row stays
+    invisible for as long as nothing else writes.
+    """
+    clock = _Clock()
+    store, _expected, _ids = _corpus(tmp_path, clock=clock)
+    assert store.get_many(["swept"])["swept"].decay_weight == pytest.approx(0.001)
+    original = store._drop
+
+    def drop_after_a_rebuild(chunk_ids: Sequence[str], *, committed: int) -> None:
+        assert store._rebuild(store.change_seq(), store._monotonic()) is not None
+        original(chunk_ids, committed=committed)
+
+    monkeypatch.setattr(store, "_drop", drop_after_a_rebuild)
+
+    store.delete_scores(["swept"])
+
+    assert "swept" not in _table_rows(store.path)
+    assert store._snapshot is not None
+    assert store._snapshot.seq <= store.change_seq()
+
+    writer = ScoreStore(store.path)
+    writer.apply([ScoreUpdate(chunk_id="swept", decay_weight=0.25, last_reinforced=600.0)])
+
+    _assert_served_within_the_interval(store, clock, "swept", 0.25)
 
 
 def test_a_write_of_one_id_many_times_folds_instead_of_dropping_the_copy(tmp_path: Path) -> None:
