@@ -42,7 +42,15 @@ _COST_BARS = {_LARGE_ROWS: (1.40, 1.30), _HUGE_ROWS: (1.60, 1.45)}
 #: The calibrated growth gate between the two measured scales.
 _GROWTH_BAR = 1.35
 
-_FACE_COLUMNS = ("chunk_id", "vector_dense", "explicit_pin", "provenance", "ingested_at", "consolidated")
+_FACE_COLUMNS = (
+    "chunk_id",
+    "vector_dense",
+    "explicit_pin",
+    "provenance",
+    "ingested_at",
+    "consolidated",
+    "profile_id",
+)
 
 #: ids that break a naive cursor: shared prefixes, variable length, digits against
 #: letters, the empty id, a quote the WHERE clause must escape, non-ASCII.

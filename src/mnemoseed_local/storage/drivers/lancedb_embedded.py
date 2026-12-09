@@ -86,6 +86,7 @@ from mnemoseed_local.storage.score_store import (
 from mnemoseed_local.storage.vector_face import (
     FaceRow,
     VectorFace,
+    band_covers,
     face_row_from_columns,
     rebuild_interval_s,
 )
@@ -280,6 +281,7 @@ class LanceDbEmbeddedStore:
         self._face_build_failures = 0
         self._face_retry_at = 0.0
         self._face_retry_delay_s = _FACE_RETRY_BASE_S
+        self._band_failures = 0
         created = self._ensure_table()
         self._vector_schema_version = self._reconcile_vector_schema(created=created)
 
@@ -1295,6 +1297,7 @@ class LanceDbEmbeddedStore:
         self._face_build_failures = 0
         self._face_retry_at = 0.0
         self._face_retry_delay_s = _FACE_RETRY_BASE_S
+        self._band_failures = 0
         self._face_version = int(self._table.version)
         logger.info(
             "vector face built (%s) in %.2f s: %d rows, %.1f MiB vectors, process commit %s -> %s MB",
@@ -1329,8 +1332,8 @@ class LanceDbEmbeddedStore:
         face = self._current_face()
         admission = StaticAdmission.from_filter(filter)
         rank = DynamicRank.from_filter(filter)
-        # 1. static admission: ids only, the vector table's own semantics.
-        ids = self._admitted_ids(admission)
+        # 1. static admission: the band's own columns when it covers the filter.
+        ids = self._admit_ids(face, admission)
         if not ids:
             return []
         # 2. exact cosine over the admission set (the in-process face).
@@ -1372,6 +1375,31 @@ class LanceDbEmbeddedStore:
             )
         hits.sort(key=_rank_key)
         return hits[:top_k]
+
+    def _admit_ids(self, face: VectorFace, admission: StaticAdmission) -> list[str]:
+        """Step 1: the ids the static admission selects, in chunk-id order.
+
+        The band answers from its own columns whenever ``band_covers`` says it
+        materializes every field the filter sets: same predicate, same order, no
+        store walk. Otherwise — and whenever the band cannot answer — the
+        projection scan does the same work against the store. The two are one
+        algorithm at two speeds, never two answers.
+
+        A band that fails to answer is the one failure this path hides: step 1
+        has a slower branch with the same result, so the read takes it, logs
+        once, and does not try the band again until the face is rebuilt.
+        """
+        if self._band_covers(admission):
+            try:
+                return [row.chunk_id for row in face.select(admission)]
+            except Exception:
+                self._band_failures += 1
+                logger.error("the sorting band could not answer step 1; taking the scan", exc_info=True)
+        return self._admitted_ids(admission)
+
+    def _band_covers(self, admission: StaticAdmission) -> bool:
+        """Whether step 1 may take the band's answer for this admission."""
+        return self._band_failures == 0 and band_covers(admission)
 
     def _page_clause(self, where: str | None, cursor: str | None) -> str | None:
         """The page predicate: the filter, narrowed to the rows past the cursor."""
@@ -1420,7 +1448,7 @@ class LanceDbEmbeddedStore:
     # ------------------------------------------------------------- the face
 
     def _build_face(self) -> VectorFace:
-        """Read every row's vector and admission columns into a new face.
+        """Read every row's vector and admission columns into a new band.
 
         The same one-pass walk as the admission scan: each page starts past the
         last id it read, so no row's vector is fetched twice.
@@ -1439,6 +1467,7 @@ class LanceDbEmbeddedStore:
                     "provenance",
                     "ingested_at",
                     "consolidated",
+                    "profile_id",
                 ),
             ).to_arrow()
             page = table.num_rows
@@ -1449,6 +1478,7 @@ class LanceDbEmbeddedStore:
             provenance = table.column("provenance").to_pylist()
             ingested = table.column("ingested_at").to_pylist()
             consolidated = table.column("consolidated").to_pylist()
+            profiles = table.column("profile_id").to_pylist()
             flat = table.column("vector_dense").combine_chunks().flatten()
             vectors = numpy.frombuffer(
                 flat.buffers()[1],
@@ -1466,6 +1496,7 @@ class LanceDbEmbeddedStore:
                                 "provenance": provenance[position],
                                 "ingested_at": ingested[position],
                                 "consolidated": consolidated[position],
+                                "profile_id": profiles[position],
                             }
                         ),
                         vectors[position],

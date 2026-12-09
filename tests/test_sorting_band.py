@@ -1,0 +1,540 @@
+"""The sorting band: step 1 and step 2 off one in-process structure.
+
+The band is the process's copy of the rows the read path admits and ranks. It
+answers the static admission out of columns it already holds, so a read no
+longer walks the vector table's id projection to learn what the store would
+have said. Two things make that safe, and both are oracles here:
+
+- it answers exactly what the projection scan answers — the same ids, in the
+  same order, whichever branch serves the read; a filter it cannot answer takes
+  the scan, and a band that fails takes the scan, so no filter ever gets a
+  second answer;
+- it is never staler than the face it belongs to: a foreign write rebuilds it on
+  the ``(version, count)`` tripwire and a foreign weight change reaches the
+  bands through the score store's own sequence.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import numpy
+import pytest
+from score_support import seed_scores
+
+from mnemoseed_local.eval import read_path_stages as stages
+from mnemoseed_local.schema.stamp import (
+    EXPLICIT_PIN_SOURCE,
+    ChunkStamp,
+    CognitiveTier,
+    Cues,
+    Provenance,
+)
+from mnemoseed_local.storage import vector_face
+from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+from mnemoseed_local.storage.ports import ChunkFilter, StaticAdmission
+from mnemoseed_local.storage.score_store import REBUILD_INTERVAL_S, ScoreStore, ScoreUpdate
+from mnemoseed_local.storage.vector_face import BAND_COLUMNS, BAND_VERSION, FaceRow, band_covers
+
+_DIM = 16
+_PROFILE = "alice"
+_QUERY = [1.0] + [0.0] * (_DIM - 1)
+_TOP_K = 20
+#: The recall surface's own filter: the shape every measurement uses.
+_RECALL = dict(min_decay=0.4, pin_min_decay=0.15, consolidated=False)
+
+
+def _vector(cosine: float) -> list[float]:
+    """A unit vector whose cosine to the query is exactly `cosine`."""
+    rest = max(0.0, 1.0 - cosine * cosine) ** 0.5
+    return [cosine, rest] + [0.0] * (_DIM - 2)
+
+
+def _stamp(
+    chunk_id: str,
+    *,
+    decay: float = 1.0,
+    profile: str = _PROFILE,
+    source: str = "capture.session",
+    session_id: str | None = "s1",
+    ingested_at: float = 1.0,
+    consolidated: bool = False,
+) -> ChunkStamp:
+    return ChunkStamp(
+        chunk_id=chunk_id,
+        profile_id=profile,
+        text=f"body of {chunk_id}",
+        cognitive_tier=CognitiveTier.TIER_1,
+        model_id="test",
+        cues=Cues(entities=["AtlasDb"]),
+        provenance=Provenance(
+            asserted_by="capture",
+            session_id=session_id,
+            source=source,
+            confidence=1.0,
+        ),
+        decay_weight=decay,
+        ingested_at=ingested_at,
+        consolidated=consolidated,
+    )
+
+
+class _Clock:
+    """A clock the test moves by hand: the intervals are time the test owns."""
+
+    def __init__(self, at: float = 1000.0) -> None:
+        self.at = at
+
+    def __call__(self) -> float:
+        return self.at
+
+
+def _stack(
+    path: Path, *, clock: _Clock | None = None, monotonic: _Clock | None = None
+) -> tuple[LanceDbEmbeddedStore, ScoreStore]:
+    store = LanceDbEmbeddedStore(uri=path, dimensions=_DIM, clock=clock)
+    scores = ScoreStore(path.parent / "scores.db", monotonic=monotonic)
+    store.attach_scores(scores)
+    return store, scores
+
+
+def _write(
+    store: LanceDbEmbeddedStore,
+    scores: ScoreStore,
+    chunk_id: str,
+    cosine: float,
+    **kwargs: Any,
+) -> None:
+    stamp = _stamp(chunk_id, **kwargs)
+    store.upsert_chunk(stamp, _vector(cosine), None)
+    seed_scores(scores, [stamp])
+
+
+@contextmanager
+def _forced_scan(driver: LanceDbEmbeddedStore) -> Iterator[None]:
+    """Step 1 by the projection scan: the parity oracle's reference branch."""
+    setattr(driver, "_band_covers", lambda admission: False)  # noqa: B010 - the switch
+    try:
+        yield
+    finally:
+        del driver.__dict__["_band_covers"]
+
+
+def _hits(
+    store: LanceDbEmbeddedStore, chunk_filter: ChunkFilter, query: list[float] | None = None
+) -> list[Any]:
+    return store.search(query if query is not None else _QUERY, None, chunk_filter, _TOP_K)
+
+
+def _signature(hits: list[Any]) -> list[tuple[Any, float]]:
+    """The whole hit: the stamp's every field plus the fused score, in order."""
+    return [(hit.chunk, hit.similarity) for hit in hits]
+
+
+def _digest(hits: list[tuple[Any, float]]) -> str:
+    """A byte-level fingerprint of a whole result: "identical" with no rounding."""
+    payload = [[chunk.model_dump(mode="json"), similarity] for chunk, similarity in hits]
+    text = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(text).hexdigest()
+
+
+# ----------------------------------------------------------- the band itself
+
+
+def test_the_band_declares_the_columns_and_the_version_it_answers() -> None:
+    """The column tuple is the contract a reader is built against."""
+    assert BAND_COLUMNS == (
+        "chunk_id",
+        "vector",
+        "explicit_pin",
+        "source",
+        "confidence",
+        "ingested_at",
+        "consolidated",
+        "profile_id",
+        "decay_weight",
+        "last_reinforced",
+    )
+    assert BAND_VERSION >= 1
+    # Two of the ten are answered by the score store's copy, not held twice.
+    assert {"decay_weight", "last_reinforced"} <= set(BAND_COLUMNS)
+
+
+def test_the_band_covers_every_field_it_materializes() -> None:
+    assert band_covers(StaticAdmission(profile_id=_PROFILE))
+    assert band_covers(
+        StaticAdmission(
+            profile_id=_PROFILE,
+            ingested_after=1.0,
+            ingested_before=2.0,
+            consolidated=False,
+            chunk_ids=("a", "b"),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "admission",
+    [
+        StaticAdmission(profile_id=_PROFILE, session_id="s1"),
+        StaticAdmission(profile_id=_PROFILE, turn_start=1),
+        StaticAdmission(profile_id=_PROFILE, turn_end=2),
+        StaticAdmission(profile_id=_PROFILE, entities=("AtlasDb",)),
+        StaticAdmission(profile_id=_PROFILE, needs_reconcile=True),
+        StaticAdmission(profile_id=_PROFILE, rules_not_null=True),
+    ],
+    ids=["session", "turn_start", "turn_end", "entities", "reconcile", "rules"],
+)
+def test_a_field_the_band_does_not_hold_sends_the_read_to_the_scan(
+    admission: StaticAdmission,
+) -> None:
+    """A field the band cannot answer would be a different answer, not a slower one."""
+    assert not band_covers(admission)
+
+
+def test_a_filter_the_band_does_not_cover_answers_through_the_scan(tmp_path: Path) -> None:
+    store, scores = _stack(tmp_path / "chunks.lance")
+    _write(store, scores, "c00", 0.9)
+    _write(store, scores, "c01", 0.5)
+    store.select_recall_path("split")
+    admission = StaticAdmission(profile_id=_PROFILE, session_id="s1")
+
+    with _forced_scan(store):
+        scanned = store._admit_ids(store.face, admission)  # noqa: SLF001
+
+    assert store._admit_ids(store.face, admission) == scanned  # noqa: SLF001
+    assert scanned == store._admitted_ids(admission)  # noqa: SLF001
+
+
+def test_the_band_reports_the_arrays_it_holds(tmp_path: Path) -> None:
+    """The band's own cost above the matrix is the admission columns."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    for index in range(8):
+        _write(store, scores, f"c{index:02d}", 0.5)
+    store.select_recall_path("split")
+    face = store.face
+    assert face is not None
+
+    assert face.band_bytes > face.vectors_bytes
+    assert face.band_bytes - face.vectors_bytes < 32 * len(face)
+
+
+# ------------------------------------------------------------------ parity
+
+
+def _corpus(store: LanceDbEmbeddedStore, scores: ScoreStore) -> None:
+    """A corpus where every band column and every tie-break can bite."""
+    for index in range(40):
+        _write(store, scores, f"warm{index:02d}", 0.9 - index * 0.01, decay=0.9)
+    for index in range(30):
+        _write(store, scores, f"cold{index:02d}", 0.95 - index * 0.01, decay=0.2)
+    for index in range(5):
+        _write(
+            store,
+            scores,
+            f"pin{index}",
+            0.85 - index * 0.01,
+            decay=0.2,
+            source=EXPLICIT_PIN_SOURCE,
+            session_id=None,
+        )
+    for index in range(6):
+        _write(store, scores, f"merged{index}", 0.4, decay=0.9, consolidated=True)
+    for index in range(4):
+        _write(store, scores, f"other{index}", 0.99, decay=0.9, profile="bob")
+    # Rows at the ingestion boundaries the filters below use, and one tick
+    # outside each: an inclusive comparison keeps the first, a strict one drops it.
+    _write(store, scores, "at-after", 0.3, decay=0.9, ingested_at=2000.0)
+    _write(store, scores, "past-after", 0.31, decay=0.9, ingested_at=1999.9)
+    _write(store, scores, "at-before", 0.32, decay=0.9, ingested_at=3000.0)
+    _write(store, scores, "past-before", 0.33, decay=0.9, ingested_at=3000.1)
+    # Exact vector ties: the ranking's order among them is the admission order.
+    for chunk_id in ("tie-b", "tie-a"):
+        _write(store, scores, chunk_id, 0.5, decay=0.9)
+
+
+#: The filter surface, and how many queries each is read with: the recall
+#: surface's own filter carries the full 120-query set, the rest are read with
+#: enough queries to cross their boundaries.
+_FILTERS: dict[str, tuple[ChunkFilter, int]] = {
+    "recall": (ChunkFilter(profile_id=_PROFILE, **_RECALL), 120),
+    "no-floor": (ChunkFilter(profile_id=_PROFILE, consolidated=False), 24),
+    "pin-band": (ChunkFilter(profile_id=_PROFILE, min_decay=0.5, pin_min_decay=0.15), 24),
+    "other-profile": (ChunkFilter(profile_id="bob", min_decay=0.4), 24),
+    "ingested-window": (ChunkFilter(profile_id=_PROFILE, ingested_after=2000.0, ingested_before=3000.0), 24),
+    "id-set": (ChunkFilter(profile_id=_PROFILE, chunk_ids=("warm00", "cold29", "at-after", "absent")), 24),
+    # Not covered: both branches scan, and they must still agree.
+    "session": (ChunkFilter(profile_id=_PROFILE, session_id="s1", min_decay=0.4), 24),
+}
+
+
+@pytest.fixture(scope="module")
+def corpus_home(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One corpus for the readings: ninety writes, many read-only visitors."""
+    path = tmp_path_factory.mktemp("band-corpus") / "chunks.lance"
+    store, scores = _stack(path)
+    _corpus(store, scores)
+    return path
+
+
+@pytest.fixture
+def corpus(corpus_home: Path) -> LanceDbEmbeddedStore:
+    """A read path over that corpus: a fresh band, never a fresh write."""
+    store, _scores = _stack(corpus_home)
+    store.select_recall_path("split")
+    return store
+
+
+@pytest.mark.parametrize("name", sorted(_FILTERS))
+def test_both_branches_serve_byte_identical_results(name: str, corpus: LanceDbEmbeddedStore) -> None:
+    """The real oracle: the band and the scan are one answer at two speeds."""
+    store = corpus
+    chunk_filter, count = _FILTERS[name]
+    rng = numpy.random.default_rng(20261209)
+    queries = [list(rng.normal(size=_DIM)) for _ in range(count)]
+
+    with _forced_scan(store):
+        scanned = [_signature(_hits(store, chunk_filter, query)) for query in queries]
+
+    banded = [_signature(_hits(store, chunk_filter, query)) for query in queries]
+
+    assert banded == scanned
+    assert [_digest(hits) for hits in banded] == [_digest(hits) for hits in scanned]
+    statics = len(store._admitted_ids(StaticAdmission.from_filter(chunk_filter)))  # noqa: SLF001
+    cap = min(_TOP_K, statics)
+    assert max(len(hits) for hits in scanned) == cap
+    assert all(0 < len(hits) <= cap for hits in scanned)
+
+
+def test_the_band_keeps_the_order_the_scan_returns(tmp_path: Path) -> None:
+    """The ranking breaks similarity ties by the admission order, so it must match.
+
+    The band's own order is its slot order, and an incremental write appends: a
+    row that sorts before the built ones is the case the sort exists for.
+    """
+    store, scores = _stack(tmp_path / "chunks.lance")
+    for chunk_id in ("tie-b", "tie-c"):
+        _write(store, scores, chunk_id, 0.5, decay=0.9)
+    store.select_recall_path("split")
+    _write(store, scores, "tie-a", 0.5, decay=0.9)  # appended last, sorts first
+    admission = StaticAdmission(profile_id=_PROFILE)
+
+    with _forced_scan(store):
+        scanned = store._admit_ids(store.face, admission)  # noqa: SLF001
+
+    assert scanned == ["tie-a", "tie-b", "tie-c"]
+    assert store._admit_ids(store.face, admission) == scanned  # noqa: SLF001
+    assert [hit.chunk.chunk_id for hit in _hits(store, ChunkFilter(profile_id=_PROFILE))] == scanned
+
+
+def test_an_ingestion_boundary_row_enters_at_the_boundary(tmp_path: Path) -> None:
+    """The scan's comparison is inclusive; a strict one would drop a row."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    for chunk_id, ingested in (
+        ("past-after", 1999.9),
+        ("at-after", 2000.0),
+        ("at-before", 3000.0),
+        ("past-before", 3000.1),
+    ):
+        _write(store, scores, chunk_id, 0.5, decay=0.9, ingested_at=ingested)
+    store.select_recall_path("split")
+    admission = StaticAdmission(profile_id=_PROFILE, ingested_after=2000.0, ingested_before=3000.0)
+
+    with _forced_scan(store):
+        assert store._admit_ids(store.face, admission) == ["at-after", "at-before"]  # noqa: SLF001
+
+    assert store._admit_ids(store.face, admission) == ["at-after", "at-before"]  # noqa: SLF001
+
+
+def test_the_ranking_reads_agree_whether_the_set_is_dense_or_gathered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fast read and the gathered read are the same arithmetic."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    for index in range(24):
+        _write(store, scores, f"c{index:02d}", 0.9 - index * 0.01)
+    store.select_recall_path("split")
+    face = store.face
+    assert face is not None
+    ids = [f"c{index:02d}" for index in range(24)]
+    # A query of norm 2, so a read that forgot the query's norm cannot agree by
+    # accident: the whole point is that both reads scale the same way.
+    query = [2.0] + [0.0] * (_DIM - 1)
+
+    monkeypatch.setattr(vector_face, "_DENSE_SELECTION_SHARE", 0.0)
+    dense = face.rank(ids, query)
+    monkeypatch.setattr(vector_face, "_DENSE_SELECTION_SHARE", 2.0)
+    gathered = face.rank(ids, query)
+
+    assert [(row.chunk_id, similarity) for row, similarity in dense] == [
+        (row.chunk_id, similarity) for row, similarity in gathered
+    ]
+    assert dense[0][1] == pytest.approx(0.9)  # a cosine: the query's norm cancels
+
+
+# ------------------------------------------------------- staleness (weights)
+
+
+def test_a_foreign_weight_change_reaches_the_admission_within_one_interval(tmp_path: Path) -> None:
+    """No store commit, no rebuild: the bands read the score copy."""
+    elapsed = _Clock(at=0.0)
+    store, scores = _stack(tmp_path / "chunks.lance", monotonic=elapsed)
+    _write(store, scores, "faded", 0.9, decay=0.2)
+    store.select_recall_path("split")
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, min_decay=0.4)
+    assert _hits(store, chunk_filter) == []
+    rebuilds = store.face_rebuilds
+
+    writer = ScoreStore(scores.path)
+    writer.apply([ScoreUpdate(chunk_id="faded", decay_weight=0.9, last_reinforced=1001.0)])
+
+    elapsed.at = REBUILD_INTERVAL_S - 0.1
+    assert _hits(store, chunk_filter) == []  # inside the interval: the copy is behind
+
+    elapsed.at = REBUILD_INTERVAL_S
+    assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == ["faded"]
+    assert store.face_rebuilds == rebuilds  # the vector table never moved
+
+
+# ------------------------------------------------------ staleness (the store)
+
+
+def test_a_foreign_consolidation_rebuilds_the_band_before_it_serves(tmp_path: Path) -> None:
+    """A same-count rewrite is the version half of the tripwire."""
+    clock = _Clock()
+    store, scores = _stack(tmp_path / "chunks.lance", clock=clock)
+    _write(store, scores, "c00", 0.9, decay=0.9)
+    _write(store, scores, "c01", 0.8, decay=0.9)
+    store.select_recall_path("split")
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, consolidated=True)
+    assert _hits(store, chunk_filter) == []
+    assert len(store.face) == 2  # the read above ran the count check, opening the window
+
+    other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    other.mark_consolidated(["c00"])
+
+    clock.at += 5.0
+
+    assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == ["c00"]
+    assert store.face_rebuilds == 2
+
+
+# ---------------------------------------------------------------- fail-open
+
+
+def test_a_band_that_cannot_answer_takes_the_scan_and_says_so_once(
+    corpus: LanceDbEmbeddedStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The band has a slower branch with the same answer, so a failure degrades."""
+    store = corpus
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, **_RECALL)
+    expected = _signature(_hits(store, chunk_filter))
+    face = store.face
+    assert face is not None
+
+    def explode(admission: StaticAdmission) -> list[FaceRow]:
+        raise RuntimeError("simulated band failure")
+
+    face.select = explode  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR, logger="mnemoseed_local.storage.drivers.lancedb_embedded"):
+        assert _signature(_hits(store, chunk_filter)) == expected
+        assert _signature(_hits(store, chunk_filter)) == expected
+
+    assert store._band_covers(StaticAdmission(profile_id=_PROFILE)) is False  # noqa: SLF001
+    assert len([record for record in caplog.records if "band" in record.message]) == 1
+    assert _signature(_hits(store, chunk_filter)) == expected
+
+
+# ------------------------------------------------------------- the instrument
+
+
+def test_the_stage_record_names_the_branch_it_measured(corpus: LanceDbEmbeddedStore) -> None:
+    """A decomposition has to say which step 1 it priced, and mean it."""
+    store = corpus
+    face = store.face
+    assert face is not None
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, **_RECALL)
+    answered: list[int] = []
+    real_select = face.select
+
+    def spy(admission: StaticAdmission) -> list[FaceRow]:
+        answered.append(1)
+        return real_select(admission)
+
+    face.select = spy  # type: ignore[method-assign]
+
+    banded = stages.staged_search(store, _QUERY, None, chunk_filter, _TOP_K)
+    assert answered == [1]
+    with _forced_scan(store):
+        scanned = stages.staged_search(store, _QUERY, None, chunk_filter, _TOP_K)
+    assert answered == [1]  # the forced pass did not touch the band
+
+    assert banded.counts["banded"] == 1
+    assert scanned.counts["banded"] == 0
+    assert _signature(list(banded.hits)) == _signature(list(scanned.hits))
+    assert banded.counts["admitted_ids"] == scanned.counts["admitted_ids"]
+
+
+# ------------------------------------------------------------ incremental upkeep
+
+
+def test_the_face_build_reads_the_profile_column(tmp_path: Path) -> None:
+    """The band's profile scope comes from the store, like every other column."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    _write(store, scores, "a", 0.5, profile="alice")
+    _write(store, scores, "b", 0.5, profile="bob")
+    store.select_recall_path("split")
+    face = store.face
+    assert face is not None
+
+    assert [row.chunk_id for row in face.select(StaticAdmission(profile_id="bob"))] == ["b"]
+    assert [row.chunk_id for row in face.select(StaticAdmission(profile_id="alice"))] == ["a"]
+    assert face.select(StaticAdmission(profile_id="nobody")) == []
+
+
+def test_a_new_row_carries_its_profile_into_the_band(tmp_path: Path) -> None:
+    """An incremental write must fill the admission columns, not only the vector."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    _write(store, scores, "seed", 0.2, profile="alice")
+    store.select_recall_path("split")
+    rebuilds = store.face_rebuilds
+
+    _write(store, scores, "fresh", 0.9, profile="bob")
+
+    assert store.face_rebuilds == rebuilds
+    assert [hit.chunk.chunk_id for hit in _hits(store, ChunkFilter(profile_id="bob"))] == ["fresh"]
+    assert [hit.chunk.chunk_id for hit in _hits(store, ChunkFilter(profile_id="alice"))] == ["seed"]
+
+
+def test_a_consolidation_flag_reaches_the_band_column(tmp_path: Path) -> None:
+    """The flag has two homes: the row and the array the admission reads."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    _write(store, scores, "c00", 0.9)
+    store.select_recall_path("split")
+    merged = StaticAdmission(profile_id=_PROFILE, consolidated=True)
+
+    assert store._admit_ids(store.face, merged) == []  # noqa: SLF001
+
+    store.mark_consolidated(["c00"])
+
+    assert store._admit_ids(store.face, merged) == ["c00"]  # noqa: SLF001
+
+
+def test_the_band_leaves_a_deleted_row_unreachable(tmp_path: Path) -> None:
+    """A tombstone keeps its slot; its cleared profile code keeps it out."""
+    store, scores = _stack(tmp_path / "chunks.lance")
+    _write(store, scores, "gone", 0.9)
+    _write(store, scores, "kept", 0.5)
+    store.select_recall_path("split")
+
+    store.delete_chunk("gone")
+
+    admission = StaticAdmission(profile_id=_PROFILE)
+    assert store._admit_ids(store.face, admission) == ["kept"]  # noqa: SLF001
+    assert [hit.chunk.chunk_id for hit in _hits(store, ChunkFilter(profile_id=_PROFILE))] == ["kept"]

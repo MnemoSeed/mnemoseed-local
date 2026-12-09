@@ -123,7 +123,8 @@ def staged_search(
     marks.append(time.perf_counter())
     admission = StaticAdmission.from_filter(chunk_filter)
     rank = DynamicRank.from_filter(chunk_filter)
-    ids = driver._admitted_ids(admission)  # noqa: SLF001
+    banded = driver._band_covers(admission)  # noqa: SLF001 - the branch this pass prices
+    ids = driver._admit_ids(face, admission)  # noqa: SLF001
     marks.append(time.perf_counter())
     scored = face.rank(ids, numpy.asarray(dense, dtype=numpy.float32))
     marks.append(time.perf_counter())
@@ -172,6 +173,7 @@ def staged_search(
             "gated": len(admitted),
             "candidates": len(candidates),
             "hits": len(hits),
+            "banded": int(banded),
         },
     )
 
@@ -333,7 +335,7 @@ def measure_stores(
         "sum_check": sum_check(residual_stats, total_stats),
         "counts": {
             key: int(statistics.median([entry[key] for entry in counts]))
-            for key in ("admitted_ids", "scored", "gated", "candidates", "hits")
+            for key in ("admitted_ids", "scored", "gated", "candidates", "hits", "banded")
         },
         "face_probe_ms": _face_probe_ms(driver),
         "fidelity": fidelity,
