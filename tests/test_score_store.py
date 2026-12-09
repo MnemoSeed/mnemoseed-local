@@ -25,6 +25,7 @@ from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Provenance
 from mnemoseed_local.storage.score_store import (
     SCORE_SCHEMA_VERSION,
     ChunkScore,
+    ChunkScores,
     InvalidSourceScoreError,
     ScoreStore,
     ScoreUpdate,
@@ -740,3 +741,94 @@ def test_store_is_usable_from_several_threads(tmp_path: Path) -> None:
 
     assert store.count() == 4
     assert isinstance(store._conn(), sqlite3.Connection)
+
+
+# --------------------------------------------------------- change sequence
+
+
+def test_a_fresh_store_carries_no_change_sequence(tmp_path: Path) -> None:
+    """A home that never mutated ``chunk_score`` has no counter row and reads 0."""
+    store = _store(tmp_path)
+    assert store.change_seq() == 0
+    meta, _count = _meta_of(tmp_path / "scores.db")
+    assert "change_seq" not in meta
+
+
+def test_change_seq_is_strictly_increasing_across_every_mutation(tmp_path: Path) -> None:
+    """One bump per mutating transaction; a write with nothing in it counts nothing."""
+    store = _store(tmp_path)
+    seen = [store.change_seq()]
+    store.apply([ScoreUpdate(chunk_id="a", decay_weight=0.5, last_reinforced=1.0)])
+    seen.append(store.change_seq())
+    store.record_new([ScoreUpdate(chunk_id="b", decay_weight=0.5, last_reinforced=1.0)])
+    seen.append(store.change_seq())
+    store.delete_scores(["a"])
+    seen.append(store.change_seq())
+    store.apply([])
+    seen.append(store.change_seq())
+    assert store.seed(_Source([_row("c"), _row("d"), _row("e")]), page_size=2) == 3
+    seen.append(store.change_seq())
+
+    assert seen == [0, 1, 2, 3, 3, 5]
+
+
+def test_reseeding_never_resets_the_sequence(tmp_path: Path) -> None:
+    """A second copy over the same table goes on counting, never back to zero."""
+    store = _store(tmp_path)
+    store.seed(_Source([_row("a")]))
+    first = store.change_seq()
+    store.seed(_Source([_row("a")]))
+
+    assert first == 1
+    assert store.change_seq() > first
+
+
+def test_change_seq_is_stored_as_text_like_every_meta_value(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.apply([ScoreUpdate(chunk_id="a", decay_weight=0.5, last_reinforced=1.0)])
+
+    raw = sqlite3.connect(tmp_path / "scores.db")
+    try:
+        stored = raw.execute(
+            "SELECT value, typeof(value) FROM score_meta WHERE key = 'change_seq'"
+        ).fetchone()
+    finally:
+        raw.close()
+
+    assert stored == ("1", "text")
+
+
+def test_a_rolled_back_write_leaves_the_rows_and_the_sequence_unchanged(tmp_path: Path) -> None:
+    """The bump rides the write's transaction: a refused write carries neither."""
+    store = _store(tmp_path)
+    store.apply([ScoreUpdate(chunk_id="a", decay_weight=0.5, last_reinforced=1.0)])
+    before = store.change_seq()
+
+    # A NaN weight binds as NULL, which the NOT NULL column refuses.
+    with pytest.raises(sqlite3.IntegrityError):
+        store.apply([ScoreUpdate(chunk_id="b", decay_weight=math.nan, last_reinforced=1.0)])
+
+    assert store.change_seq() == before
+    assert store.count() == 1
+
+
+def test_a_second_thread_sees_the_committed_sequence(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.apply([ScoreUpdate(chunk_id="a", decay_weight=0.5, last_reinforced=1.0)])
+    seen: list[int] = []
+
+    def read() -> None:
+        seen.append(store.change_seq())
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    thread.join(timeout=30)
+
+    assert seen == [1]
+
+
+def test_the_score_port_carries_the_change_sequence(tmp_path: Path) -> None:
+    """The read side asks the port for the counter, so it never learns sqlite."""
+    assert hasattr(ChunkScores, "change_seq")
+    port: ChunkScores = _store(tmp_path)
+    assert port.change_seq() == 0
