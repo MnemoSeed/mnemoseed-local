@@ -22,4 +22,4 @@ v1 §3 写「band 构建失败 → 回退投影扫描」，QA 注入后实测为
 
 - **测量记录**：本片此前只有 commit message 与报告里的数字（`bec102bd…`、29.2→3.0、94.46 MiB）。本节即其记录：21,894 行 compacted 形状下 admit 29.21 → **2.97**、face_rank 48.29 → **22.43**、search 总计 166.01 → **108.82**（p50 ms）；未 compacted：admit 203.42 → 3.95、总计 860.65 → 610.03（hydrate 565 未动）；band **94.46 MiB**（矩阵 94.07 + 列数组 0.39 = 矩阵之上 18.7 B/行），构建 0.43 s；170k 合成投影 **733.5 MiB**、`select` 37.2 ms、`rank` 401 ms（S5h 的触发输入）。
 - **两条缺失 oracle**：增量写之后 `ingested_at` 列必须进入 band（删掉那一行赋值会让带摄取窗的读**静默丢新行**），以及 band 在一次重建后必须恢复（`_band_failures` 复位）。二者当前都是绿着可删的。
-- **两处措辞**：`vector_face` 的「逐元素相同」按 R11 更正；epoch 一句按实测更正（NULL 摄取时间的行 band 会纳入、SQL 会排除——产品路径不产生 NULL，但句子的断言是错的）。
+- **两处措辞**：`vector_face` 的「逐元素相同」按 R11 更正；epoch 一句按实测更正——NULL 摄取时间**已修成一致**：`FaceRow` 存 `nan`，带窗的两种比较都不成立，所以带窗读排除它、无窗读保留它，与 SQL 完全相同（一条 `nan` 赋值，不新增数组）。**残留一处**：NULL 的 `consolidated` 旗标 band 读作 false 而扫描 `= false` 排除它——需要 `FaceRow.consolidated` 之外的三态，产品路径不产生，句子改为如实标注该分歧。
