@@ -674,7 +674,12 @@ def test_a_grow_carries_every_admission_column_forward(tmp_path: Path) -> None:
 
 
 def test_the_band_leaves_a_deleted_row_unreachable(tmp_path: Path) -> None:
-    """A tombstone keeps its slot; its cleared profile code keeps it out."""
+    """A tombstone keeps its slot; the materialized row list drops it.
+
+    The cleared profile code additionally makes the tombstone unreachable to
+    every profile, so it is defence in depth rather than the load-bearing guard:
+    the row filter on a ``None`` slot is what an admission actually relies on.
+    """
     store, scores = _stack(tmp_path / "chunks.lance")
     _write(store, scores, "gone", 0.9)
     _write(store, scores, "kept", 0.5)
