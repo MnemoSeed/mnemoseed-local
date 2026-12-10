@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -40,7 +41,13 @@ from mnemoseed_local.storage import vector_face
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import ChunkFilter, StaticAdmission
 from mnemoseed_local.storage.score_store import REBUILD_INTERVAL_S, ScoreStore, ScoreUpdate
-from mnemoseed_local.storage.vector_face import BAND_COLUMNS, BAND_VERSION, FaceRow, band_covers
+from mnemoseed_local.storage.vector_face import (
+    BAND_COLUMNS,
+    BAND_VERSION,
+    FaceRow,
+    VectorFace,
+    band_covers,
+)
 
 _DIM = 16
 _PROFILE = "alice"
@@ -652,3 +659,139 @@ def test_the_band_leaves_a_deleted_row_unreachable(tmp_path: Path) -> None:
     admission = StaticAdmission(profile_id=_PROFILE)
     assert store._admit_ids(store.face, admission) == ["kept"]  # noqa: SLF001
     assert [hit.chunk.chunk_id for hit in _hits(store, ChunkFilter(profile_id=_PROFILE))] == ["kept"]
+
+
+# ------------------------------------------- one read, one committed version
+
+
+#: How long the injected writer and the read wait for each other. The handshake
+#: is a pair of events, not a race: the writer commits or is shut out at once, so
+#: the bound only keeps a broken harness from hanging the suite.
+_HANDSHAKE_TIMEOUT_S = 10.0
+
+
+def _band_row(chunk_id: str, *, ingested_at: float, consolidated: bool, profile: str = _PROFILE) -> FaceRow:
+    return FaceRow(
+        chunk_id=chunk_id,
+        explicit_pin=False,
+        source="capture.session",
+        confidence=1.0,
+        ingested_at=ingested_at,
+        consolidated=consolidated,
+        profile_id=profile,
+    )
+
+
+def _band_entry(row: FaceRow) -> tuple[FaceRow, numpy.ndarray]:
+    return row, numpy.asarray(_vector(0.5), dtype=numpy.float32)
+
+
+def _admits(row: FaceRow, admission: StaticAdmission) -> bool:
+    """Whether a row's own column values satisfy `admission`."""
+    if row.profile_id != admission.profile_id:
+        return False
+    if admission.ingested_after is not None and row.ingested_at < admission.ingested_after:
+        return False
+    if admission.ingested_before is not None and row.ingested_at > admission.ingested_before:
+        return False
+    if admission.consolidated is not None and row.consolidated != admission.consolidated:
+        return False
+    return True
+
+
+class _UpsertBetweenTheLines:
+    """A same-id re-upsert that commits between two lines of one admission.
+
+    The ingestion column is handed over wrapped, so the comparison that ends the
+    ingestion window hands control here once it has produced its own result: the
+    mask already holds that window's verdict while the consolidation line is
+    still ahead. That is the window the predicate is torn in when a read
+    evaluates it against columns a write can still change. The commit takes the
+    face's own write path, so it lands only while the read holds no face lock.
+    """
+
+    def __init__(self, face: VectorFace, entry: tuple[FaceRow, numpy.ndarray]) -> None:
+        self._face = face
+        self._entry = entry
+        self._wanted = threading.Event()
+        self._reported = threading.Event()
+        self._writer: threading.Thread | None = None
+        self.landed: bool | None = None
+
+    def __enter__(self) -> _UpsertBetweenTheLines:
+        trigger = self._trigger
+
+        class _IngestionColumn(numpy.ndarray):
+            def __le__(self, other: Any) -> numpy.ndarray:
+                comparison = numpy.ndarray.__le__(self, other)
+                trigger()
+                return comparison
+
+        column = self._face._ingested.view(_IngestionColumn)  # noqa: SLF001
+        self._face._ingested = column  # noqa: SLF001
+        self._writer = threading.Thread(target=self._commit, daemon=True)
+        self._writer.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._wanted.set()  # a read that never reached the window releases the writer
+        self._reported.wait(_HANDSHAKE_TIMEOUT_S)
+        if self._writer is not None:
+            self._writer.join(_HANDSHAKE_TIMEOUT_S)
+
+    def _trigger(self) -> None:
+        if self.landed is not None:
+            return
+        self._wanted.set()
+        self._reported.wait(_HANDSHAKE_TIMEOUT_S)
+
+    def _commit(self) -> None:
+        self._wanted.wait()
+        lock = self._face._lock  # noqa: SLF001
+        if lock.acquire(blocking=False):
+            try:
+                self._face.add([self._entry])
+                self.landed = True
+            finally:
+                lock.release()
+        else:
+            self.landed = False
+        self._reported.set()
+
+
+def test_a_select_never_answers_with_a_row_the_admission_does_not_admit() -> None:
+    """A re-upsert inside the predicate must not leak a row past both versions.
+
+    The first committed version carries the window but not the flag; the second
+    carries the flag but not the window. Neither is admitted, so the band's
+    answer is empty — and a read that evaluates the window against one version
+    and the flag against the next admits the second on the first's verdict.
+    """
+    first = _band_row("row", ingested_at=10.0, consolidated=True)
+    second = _band_row("row", ingested_at=20.0, consolidated=False)
+    admission = StaticAdmission(profile_id=_PROFILE, ingested_before=15.0, consolidated=False)
+    face = VectorFace(dimensions=_DIM)
+    face.load([_band_entry(first)])
+
+    with _UpsertBetweenTheLines(face, _band_entry(second)) as upsert:
+        admitted = face.select(admission)
+
+    assert upsert.landed is not None, "the injected re-upsert never reported"
+    assert [row for row in admitted if not _admits(row, admission)] == []
+    assert admitted == []
+
+
+def test_a_select_still_serves_a_row_a_committed_version_admits() -> None:
+    """The same interleaving, with a version the admission does admit."""
+    first = _band_row("row", ingested_at=10.0, consolidated=True)
+    second = _band_row("row", ingested_at=20.0, consolidated=False)
+    admission = StaticAdmission(profile_id=_PROFILE, ingested_before=15.0, consolidated=True)
+    face = VectorFace(dimensions=_DIM)
+    face.load([_band_entry(first)])
+
+    with _UpsertBetweenTheLines(face, _band_entry(second)) as upsert:
+        admitted = face.select(admission)
+
+    assert upsert.landed is not None, "the injected re-upsert never reported"
+    assert [row for row in admitted if not _admits(row, admission)] == []
+    assert admitted == [first]

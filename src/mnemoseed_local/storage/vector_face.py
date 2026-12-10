@@ -210,8 +210,9 @@ class VectorFace:
         self._used = 0
         self._live = 0
         self._rebuilds = 0
-        # Mutations replace or resize the containers a read snapshots; the lock
-        # makes "grab a consistent set of four references" atomic.
+        # Mutations replace or resize the containers a read walks, and a write to
+        # an existing id changes their elements in place; the lock keeps a read
+        # on one committed version of them for its whole answer.
         self._lock = threading.RLock()
 
     def __len__(self) -> int:
@@ -435,38 +436,39 @@ class VectorFace:
         A NULL consolidation flag is the one divergence left: the band reads it
         as false and the scan's ``= false`` comparison excludes it. No write path
         produces one of those either.
+
+        The predicate and the rows it materializes are both read under the face
+        lock, because a write to an existing id mutates those columns in place
+        and not only replaces their containers. One read therefore answers from
+        one committed version of the columns, which is what makes its answer the
+        scan's answer and not a third one assembled from two.
         """
         with self._lock:
             code = self._profiles.get(admission.profile_id)
             if code is None:
                 return []
             used = self._used
-            codes = self._profile_codes
-            ingested = self._ingested
-            consolidated = self._consolidated
-            slots = self._slots
-            index = self._index
-        mask = codes[:used] == code
-        if admission.ingested_after is not None:
-            mask &= ingested[:used] >= admission.ingested_after
-        if admission.ingested_before is not None:
-            mask &= ingested[:used] <= admission.ingested_before
-        if admission.consolidated is not None:
-            mask &= consolidated[:used] == (1 if admission.consolidated else 0)
-        if admission.chunk_ids:
-            wanted = numpy.zeros(used, dtype=bool)
-            for chunk_id in admission.chunk_ids:
-                slot = index.get(chunk_id)
-                if slot is not None and slot < used:
-                    wanted[slot] = True
-            mask &= wanted
-        rows = [
-            row
-            for row in (slots[position] for position in numpy.nonzero(mask)[0].tolist())
-            if row is not None
-        ]
-        rows.sort(key=_chunk_id)
-        return rows
+            mask = self._profile_codes[:used] == code
+            if admission.ingested_after is not None:
+                mask &= self._ingested[:used] >= admission.ingested_after
+            if admission.ingested_before is not None:
+                mask &= self._ingested[:used] <= admission.ingested_before
+            if admission.consolidated is not None:
+                mask &= self._consolidated[:used] == (1 if admission.consolidated else 0)
+            if admission.chunk_ids:
+                wanted = numpy.zeros(used, dtype=bool)
+                for chunk_id in admission.chunk_ids:
+                    slot = self._index.get(chunk_id)
+                    if slot is not None and slot < used:
+                        wanted[slot] = True
+                mask &= wanted
+            rows = [
+                row
+                for row in (self._slots[position] for position in numpy.nonzero(mask)[0].tolist())
+                if row is not None
+            ]
+            rows.sort(key=_chunk_id)
+            return rows
 
     def rank(self, chunk_ids: list[str], query: numpy.ndarray) -> list[tuple[FaceRow, float]]:
         """Exact cosine of `query` against `chunk_ids`, dense similarity desc.
