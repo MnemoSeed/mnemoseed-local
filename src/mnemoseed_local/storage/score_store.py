@@ -144,6 +144,8 @@ _CHANGE_SEQ_KEY = "change_seq"
 #: Seconds the in-process weight snapshot may lag when another process wrote.
 #: A shorter interval buys no visible freshness: the sequence check costs a meta
 #: read, not a table read, and the whole table is re-read only when it moved.
+#: This bounds that snapshot alone; the vector face's read-path store check has
+#: an interval of its own and the two are deliberately not coupled.
 REBUILD_INTERVAL_S = 1.0
 
 #: Distinct id count at which a write drops the copy instead of folding it. A

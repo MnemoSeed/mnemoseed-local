@@ -1,40 +1,123 @@
-"""In-process vector face: the vectors exact scan ranks against.
+"""In-process band: the rows static admission selects and exact scan ranks.
 
-The face is the process-local copy of every row's dense vector plus the few
-admission columns the ranking gate needs. It has no persisted identity: the
+The band is the process-local copy of every row's dense vector plus the few
+columns the read path needs to admit and rank it: the static admission
+(``BAND_COLUMNS``) and the dense similarity. It has no persisted identity: the
 process that owns the vector store builds it from the store at startup, keeps it
 in step with its own writes, and re-checks it against the store's live row count
 at most once per second on the read path. A count mismatch means some other
-writer reached the store, so the face rebuilds before serving.
+writer reached the store, so the band rebuilds before serving.
 
-Storage is one contiguous f32 matrix (so a query is a single matmul) plus a
-parallel list of admission rows. Deleted ids leave a tombstone slot which the
-matrix keeps until a compaction rebuild; ids only ever resolve through the live
-index, so a tombstone is unreachable.
+Step 1 of a read (the static admission) and step 2 (the exact cosine) are both
+answered from these arrays: the admission is a column predicate over columns the
+process already holds, and the ranking is one matvec over the matrix it already
+holds. A filter the band cannot answer takes the projection scan instead — the
+same admission set, computed by the store, only slower.
+
+Storage is one contiguous f32 matrix (so a query is a single matvec) plus a
+parallel list of admission rows and one array per numeric admission column.
+Deleted ids leave a tombstone slot which the matrix keeps until a compaction
+rebuild; ids only ever resolve through the live index, so a tombstone is
+unreachable, and its profile code is cleared so no admission can reach it.
 """
 
 from __future__ import annotations
 
+import sys
 import threading
 from dataclasses import dataclass
+from operator import attrgetter
 
 import numpy
 
 from mnemoseed_local.schema.stamp import EXPLICIT_PIN_SOURCE
+from mnemoseed_local.storage.ports import StaticAdmission
 
-__all__ = ["FaceRow", "VectorFace", "face_row_from_columns", "rebuild_interval_s"]
+__all__ = [
+    "BAND_COLUMNS",
+    "BAND_VERSION",
+    "FaceRow",
+    "VectorFace",
+    "band_covers",
+    "face_row_from_columns",
+    "rebuild_interval_s",
+]
 
-#: Slots of headroom per row the face reserves on a full build, so the ordinary
+#: Version of the band's column contract. A reader built against a different
+#: tuple reads a different band, so the version travels with the tuple.
+BAND_VERSION = 1
+
+#: Every column a read may take from the band — the union of two structures. The
+#: first eight the band owns: a row object, the contiguous matrix and the
+#: admission arrays. The last two are the score columns the score store's
+#: in-process copy answers, so the band holds no second one of its own. A reader
+#: is built against this tuple, and ``BAND_VERSION`` travels with it; what a
+#: filter may read from here is ``band_covers``, never this tuple.
+BAND_COLUMNS: tuple[str, ...] = (
+    "chunk_id",
+    "vector",
+    "explicit_pin",
+    "source",
+    "confidence",
+    "ingested_at",
+    "consolidated",
+    "profile_id",
+    "decay_weight",
+    "last_reinforced",
+)
+
+#: Slots of headroom per row the band reserves on a full build, so the ordinary
 #: ingest trickle does not pay a matrix copy on its first write.
 _BUILD_HEADROOM = 0.1
 
 #: Tombstone ratio at which a mutation compacts the matrix back down.
 _COMPACT_RATIO = 4
 
+#: How much of the band an id set covers before one matvec over the whole matrix
+#: beats gathering that set into a block of its own: the gather is ~1.9 ms/MiB
+#: and the matvec ~4.9 ms for the whole 21,894-row band, so the crossover sits
+#: near a tenth of the band and this keeps the wider margin.
+_DENSE_SELECTION_SHARE = 0.25
 
+#: A slot's profile code once the slot is a tombstone, and with it the code that
+#: no admission's profile can match.
+_NO_PROFILE = -1
+
+_chunk_id = attrgetter("chunk_id")
+
+
+#: The read-path store-check interval: at most one row count against the store
+#: per second. The score store's ``REBUILD_INTERVAL_S`` bounds a different read
+#: (its own weight snapshot), so the two are deliberately not coupled.
 def rebuild_interval_s() -> float:
     """The read-path count-check interval: at most one store count per second."""
     return 1.0
+
+
+def band_covers(admission: StaticAdmission) -> bool:
+    """Whether the band's columns answer this admission (the coverage rule).
+
+    The band materializes the profile scope, the ingestion window, the
+    consolidation flag and an id set; the score bands are resolved from the
+    score store, which every read path requires. A field it does not
+    materialize is not a slower answer but a different one, so setting a
+    session, a turn window, entity cues, the reconcile flag or the rules
+    predicate sends the read to the projection scan.
+
+    ``entities_allow_missing`` is a tolerance of the entity predicate and
+    carries no constraint on its own, so only ``entities`` decides.
+    """
+    if admission.session_id is not None:
+        return False
+    if admission.turn_start is not None or admission.turn_end is not None:
+        return False
+    if admission.entities:
+        return False
+    if admission.needs_reconcile is not None:
+        return False
+    if admission.rules_not_null:
+        return False
+    return True
 
 
 def _norm_of(vector: numpy.ndarray) -> float:
@@ -47,12 +130,24 @@ def _norms_of(vectors: numpy.ndarray) -> numpy.ndarray:
     return norms  # type: ignore[no-any-return]
 
 
+def _profile_code(profile_id: str, codes: dict[str, int], names: list[str]) -> int:
+    """The interned code of one profile id: the band stores a code per row."""
+    code = codes.get(profile_id)
+    if code is None:
+        code = len(names)
+        codes[profile_id] = code
+        names.append(profile_id)
+    return code
+
+
 @dataclass(frozen=True, slots=True)
 class FaceRow:
     """The admission columns exact scan needs, without the vector itself.
 
     ``explicit_pin`` is the row's pin class: the stored flag, or — for rows that
     predate the flag — the provenance source the flag is derived from.
+    ``profile_id`` is interned at construction, so a band of one profile holds
+    one string for all of its rows.
     """
 
     chunk_id: str
@@ -61,14 +156,17 @@ class FaceRow:
     confidence: float
     ingested_at: float
     consolidated: bool
+    profile_id: str = ""
 
 
 def face_row_from_columns(row: dict[str, object]) -> FaceRow:
-    """One stored row as a face row.
+    """One stored row as a band row.
 
     A row's pin class is the flag the driver writes, with the provenance source
     as the authoritative fallback for rows that predate the flag (the same
-    disjunct the legacy WHERE clause renders).
+    disjunct the legacy WHERE clause renders). A row that carries no ingestion
+    time keeps ``nan``: no window compares it true, which is what a NULL column
+    does under the scan's own comparison.
     """
     source = ""
     provenance = row.get("provenance")
@@ -81,13 +179,15 @@ def face_row_from_columns(row: dict[str, object]) -> FaceRow:
     if raw_confidence is None and isinstance(provenance, dict):
         raw_confidence = provenance.get("confidence")
     raw_ingested = row.get("ingested_at")
+    raw_profile = row.get("profile_id")
     return FaceRow(
         chunk_id=str(row["chunk_id"]),
         explicit_pin=explicit_pin,
         source=source,
         confidence=float(raw_confidence) if isinstance(raw_confidence, (int, float)) else 0.5,
-        ingested_at=float(raw_ingested) if isinstance(raw_ingested, (int, float)) else 0.0,
+        ingested_at=float(raw_ingested) if isinstance(raw_ingested, (int, float)) else float("nan"),
         consolidated=bool(row.get("consolidated")),
+        profile_id=sys.intern(str(raw_profile)) if raw_profile is not None else "",
     )
 
 
@@ -102,11 +202,17 @@ class VectorFace:
         self._norms = numpy.zeros(0, dtype=numpy.float32)
         self._slots: list[FaceRow | None] = []
         self._index: dict[str, int] = {}
+        self._profile_codes = numpy.zeros(0, dtype=numpy.int32)
+        self._ingested = numpy.zeros(0, dtype=numpy.float64)
+        self._consolidated = numpy.zeros(0, dtype=numpy.int8)
+        self._profiles: dict[str, int] = {}
+        self._profile_names: list[str] = []
         self._used = 0
         self._live = 0
         self._rebuilds = 0
-        # Mutations replace or resize the containers a read snapshots; the lock
-        # makes "grab a consistent set of four references" atomic.
+        # Mutations replace or resize the containers a read walks, and a write to
+        # an existing id changes their elements in place; the lock keeps a read
+        # on one committed version of them for its whole answer.
         self._lock = threading.RLock()
 
     def __len__(self) -> int:
@@ -122,6 +228,22 @@ class VectorFace:
     def vectors_bytes(self) -> int:
         """Bytes the dense matrix holds, its reserved capacity included."""
         return int(self._vectors.nbytes)
+
+    @property
+    def band_bytes(self) -> int:
+        """Bytes the band's arrays hold: matrix, norms and the admission columns.
+
+        The row objects and the id index are the process's own, and a band is
+        the store's rows in memory either way; these arrays are what a band
+        costs above the matrix.
+        """
+        return (
+            int(self._vectors.nbytes)
+            + int(self._norms.nbytes)
+            + int(self._profile_codes.nbytes)
+            + int(self._ingested.nbytes)
+            + int(self._consolidated.nbytes)
+        )
 
     def set_consolidated(self, chunk_ids: list[str]) -> None:
         """Follow a consolidation flag written on the vector row."""
@@ -143,7 +265,9 @@ class VectorFace:
                 confidence=row.confidence,
                 ingested_at=row.ingested_at,
                 consolidated=True,
+                profile_id=row.profile_id,
             )
+            self._consolidated[slot] = 1
 
     @property
     def dimensions(self) -> int:
@@ -152,7 +276,7 @@ class VectorFace:
     # ------------------------------------------------------------- mutation
 
     def load(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
-        """Replace the whole face with `entries` (startup build / rebuild)."""
+        """Replace the whole band with `entries` (startup build / rebuild)."""
         with self._lock:
             self._load(entries)
 
@@ -171,9 +295,33 @@ class VectorFace:
         self._norms = norms
         self._slots = slots
         self._index = index
+        profiles: dict[str, int] = {}
+        names: list[str] = []
+        codes, ingested, consolidated = self._mask_columns(slots, profiles, names)
+        self._profile_codes = codes
+        self._ingested = ingested
+        self._consolidated = consolidated
+        self._profiles = profiles
+        self._profile_names = names
         self._used = len(entries)
         self._live = len(entries)
         self._rebuilds += 1
+
+    @staticmethod
+    def _mask_columns(
+        slots: list[FaceRow | None], profiles: dict[str, int], names: list[str]
+    ) -> tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+        """The vectorized view of a slot list: profile code, ingestion, flag."""
+        codes = numpy.full(len(slots), _NO_PROFILE, dtype=numpy.int32)
+        ingested = numpy.zeros(len(slots), dtype=numpy.float64)
+        consolidated = numpy.full(len(slots), _NO_PROFILE, dtype=numpy.int8)
+        for position, row in enumerate(slots):
+            if row is None:
+                continue
+            codes[position] = _profile_code(row.profile_id, profiles, names)
+            ingested[position] = row.ingested_at
+            consolidated[position] = 1 if row.consolidated else 0
+        return codes, ingested, consolidated
 
     def add(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
         """Record rows the vector store just wrote (append or replace in place)."""
@@ -187,6 +335,7 @@ class VectorFace:
                 self._vectors[slot] = vector
                 self._norms[slot] = _norm_of(vector)
                 self._slots[slot] = row
+                self._set_columns(slot, row)
                 continue
             slot = self._used
             if slot >= len(self._slots):
@@ -194,9 +343,16 @@ class VectorFace:
             self._vectors[slot] = vector
             self._norms[slot] = _norm_of(vector)
             self._slots[slot] = row
+            self._set_columns(slot, row)
             self._index[row.chunk_id] = slot
             self._used += 1
             self._live += 1
+
+    def _set_columns(self, slot: int, row: FaceRow) -> None:
+        """Record the admission columns of one slot's row."""
+        self._profile_codes[slot] = _profile_code(row.profile_id, self._profiles, self._profile_names)
+        self._ingested[slot] = row.ingested_at
+        self._consolidated[slot] = 1 if row.consolidated else 0
 
     def discard(self, chunk_ids: list[str]) -> None:
         """Drop rows the vector store no longer carries."""
@@ -210,6 +366,8 @@ class VectorFace:
             if slot is None:
                 continue
             self._slots[slot] = None
+            self._profile_codes[slot] = _NO_PROFILE
+            self._consolidated[slot] = _NO_PROFILE
             removed += 1
         self._live -= removed
         if removed and self._used > 64 and self._live * _COMPACT_RATIO <= self._used:
@@ -221,8 +379,17 @@ class VectorFace:
         vectors[: self._used] = self._vectors[: self._used]
         norms = numpy.zeros(capacity, dtype=numpy.float32)
         norms[: self._used] = self._norms[: self._used]
+        codes = numpy.full(capacity, _NO_PROFILE, dtype=numpy.int32)
+        codes[: self._used] = self._profile_codes[: self._used]
+        ingested = numpy.zeros(capacity, dtype=numpy.float64)
+        ingested[: self._used] = self._ingested[: self._used]
+        consolidated = numpy.full(capacity, _NO_PROFILE, dtype=numpy.int8)
+        consolidated[: self._used] = self._consolidated[: self._used]
         self._vectors = vectors
         self._norms = norms
+        self._profile_codes = codes
+        self._ingested = ingested
+        self._consolidated = consolidated
         self._slots.extend([None] * (capacity - len(self._slots)))
 
     def _compact(self) -> None:
@@ -241,17 +408,74 @@ class VectorFace:
         self._norms = norms
         self._slots = slots
         self._index = index
+        profiles: dict[str, int] = {}
+        names: list[str] = []
+        codes, ingested, consolidated = self._mask_columns(slots, profiles, names)
+        self._profile_codes = codes
+        self._ingested = ingested
+        self._consolidated = consolidated
+        self._profiles = profiles
+        self._profile_names = names
         self._used = len(kept)
         self._live = len(kept)
 
     # ----------------------------------------------------------------- read
+
+    def select(self, admission: StaticAdmission) -> list[FaceRow]:
+        """Step 1 from the band: the rows static admission selects, by chunk id.
+
+        The predicate is the one the projection scan renders into SQL — profile
+        scope, ingestion window, consolidation flag, an id set — evaluated over
+        the columns this process already holds. The order is the scan's own
+        (chunk id ascending), because the ranking breaks similarity ties by it.
+
+        The window bounds are the scan's, ``>=`` and ``<=``. A row with no
+        ingestion time carries ``nan``, which neither bound compares true, so a
+        windowed read excludes it exactly as the scan's comparison does while an
+        unwindowed read keeps it as the scan does; no write path produces one.
+        A NULL consolidation flag is the one divergence left: the band reads it
+        as false and the scan's ``= false`` comparison excludes it. No write path
+        produces one of those either.
+
+        The predicate and the rows it materializes are both read under the face
+        lock, because a write to an existing id mutates those columns in place
+        and not only replaces their containers. One read therefore answers from
+        one committed version of the columns, which is what makes its answer the
+        scan's answer and not a third one assembled from two.
+        """
+        with self._lock:
+            code = self._profiles.get(admission.profile_id)
+            if code is None:
+                return []
+            used = self._used
+            mask = self._profile_codes[:used] == code
+            if admission.ingested_after is not None:
+                mask &= self._ingested[:used] >= admission.ingested_after
+            if admission.ingested_before is not None:
+                mask &= self._ingested[:used] <= admission.ingested_before
+            if admission.consolidated is not None:
+                mask &= self._consolidated[:used] == (1 if admission.consolidated else 0)
+            if admission.chunk_ids:
+                wanted = numpy.zeros(used, dtype=bool)
+                for chunk_id in admission.chunk_ids:
+                    slot = self._index.get(chunk_id)
+                    if slot is not None and slot < used:
+                        wanted[slot] = True
+                mask &= wanted
+            rows = [
+                row
+                for row in (self._slots[position] for position in numpy.nonzero(mask)[0].tolist())
+                if row is not None
+            ]
+            rows.sort(key=_chunk_id)
+            return rows
 
     def rank(self, chunk_ids: list[str], query: numpy.ndarray) -> list[tuple[FaceRow, float]]:
         """Exact cosine of `query` against `chunk_ids`, dense similarity desc.
 
         Ids with no live slot are skipped. The dense descending order is stable
         over the caller's id order, so equal similarities keep the order the
-        admission scan produced.
+        admission returned.
         """
         query = numpy.asarray(query, dtype=numpy.float32)
         with self._lock:
@@ -259,6 +483,7 @@ class VectorFace:
             vectors = self._vectors
             norms = self._norms
             face_slots = self._slots
+            used = self._used
         slots = numpy.fromiter(
             (index[chunk_id] for chunk_id in chunk_ids if chunk_id in index),
             dtype=numpy.int64,
@@ -266,10 +491,7 @@ class VectorFace:
         )
         if slots.size == 0:
             return []
-        query_norm = float(numpy.linalg.norm(query)) or 1.0
-        denominator = norms[slots] * query_norm
-        denominator[denominator == 0.0] = 1.0
-        similarities = (vectors[slots] @ query / denominator).astype(numpy.float64)
+        similarities = _cosines(vectors, norms, slots, used, query, float(numpy.linalg.norm(query)) or 1.0)
         order = numpy.argsort(-similarities, kind="stable")
         hits: list[tuple[FaceRow, float]] = []
         for position in order.tolist():
@@ -277,3 +499,34 @@ class VectorFace:
             if row is not None:
                 hits.append((row, float(similarities[position])))
         return hits
+
+
+def _cosines(
+    vectors: numpy.ndarray,
+    norms: numpy.ndarray,
+    slots: numpy.ndarray,
+    used: int,
+    query: numpy.ndarray,
+    query_norm: float,
+) -> numpy.ndarray:
+    """Cosine of `query` against the rows at `slots`, by the cheaper of two reads.
+
+    The choice is cost, never precision: gathering a dense set into a block of
+    its own costs far more per byte than the one matvec the band's contiguous
+    matrix already answers, so a set covering a quarter of the band reads the
+    matrix whole. The two reads agree to one ulp and not element for element, so
+    on an exact vector tie this switch can change the answer: the whole-matrix
+    read keeps the tie (it sees the equality and leaves those rows in the
+    admission order, chunk id ascending, which is the ranking's tie-break), while
+    the gathered read decides it on a rounding difference — a 1-ulp artefact, and
+    the non-conformant reading. Parity is therefore asserted between the band and
+    a forced projection scan, both admitted through this same choice; never
+    between the base and the band.
+    """
+    if slots.size >= used * _DENSE_SELECTION_SHARE:
+        denominator = norms[:used] * query_norm
+        denominator[denominator == 0.0] = 1.0
+        return (vectors[:used] @ query / denominator)[slots].astype(numpy.float64)  # type: ignore[no-any-return]
+    denominator = norms[slots] * query_norm
+    denominator[denominator == 0.0] = 1.0
+    return (vectors[slots] @ query / denominator).astype(numpy.float64)  # type: ignore[no-any-return]

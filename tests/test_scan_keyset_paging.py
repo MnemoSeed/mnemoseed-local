@@ -42,7 +42,15 @@ _COST_BARS = {_LARGE_ROWS: (1.40, 1.30), _HUGE_ROWS: (1.60, 1.45)}
 #: The calibrated growth gate between the two measured scales.
 _GROWTH_BAR = 1.35
 
-_FACE_COLUMNS = ("chunk_id", "vector_dense", "explicit_pin", "provenance", "ingested_at", "consolidated")
+_FACE_COLUMNS = (
+    "chunk_id",
+    "vector_dense",
+    "explicit_pin",
+    "provenance",
+    "ingested_at",
+    "consolidated",
+    "profile_id",
+)
 
 #: ids that break a naive cursor: shared prefixes, variable length, digits against
 #: letters, the empty id, a quote the WHERE clause must escape, non-ASCII.
@@ -128,8 +136,8 @@ def _vector(index: int) -> list[float]:
     return [math.cos(angle), math.sin(angle), (index % 5) / 5.0, 1.0]
 
 
-def _seed_ordering_ids(store: LanceDbEmbeddedStore) -> None:
-    for index, chunk_id in enumerate(_ORDERING_IDS):
+def _seed_ordering_ids(store: LanceDbEmbeddedStore, ids: tuple[str, ...] = _ORDERING_IDS) -> None:
+    for index, chunk_id in enumerate(ids):
         store.upsert_chunk(_stamp(chunk_id, index), _vector(index), None)
 
 
@@ -401,6 +409,29 @@ def test_the_walk_never_asks_the_engine_to_skip_rows(
 
     assert len(ids) == len(_ORDERING_IDS)
     assert offsets == []
+
+
+def test_the_band_admits_the_order_the_scan_returns(tmp_path: Path) -> None:
+    """The admission's order is the scan's own ORDER BY, on the ids that break ties.
+
+    The ranking breaks a similarity tie by the admission order, so the order has
+    to be the engine's and not the slot order: the empty id arrives last and
+    sorts first, and the space, the quoted id and the non-ASCII ids are where a
+    hand-rolled ordering and a byte-wise one part ways.
+    """
+    store = _store(tmp_path / "chunks.lance")
+    assert "" in _ORDERING_IDS, "the fixture no longer carries the id that sorts before all"
+    _seed_ordering_ids(store, tuple(reversed(tuple(ids for ids in _ORDERING_IDS if ids))))
+    store._face = store._build_face()  # noqa: SLF001 - the band a store keeps
+    _seed_ordering_ids(store, ("",))  # appended last, sorts first
+    face = store._face
+    assert face is not None
+
+    expected = [str(row["chunk_id"]) for row in _single_scan(store, limit=len(_ORDERING_IDS))]
+    admitted = [row.chunk_id for row in face.select(_admission())]
+
+    assert len(admitted) == len(_ORDERING_IDS)
+    assert admitted == expected
 
 
 def test_the_face_build_reads_every_row_once(
