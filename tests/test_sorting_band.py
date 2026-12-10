@@ -647,6 +647,32 @@ def test_a_consolidation_flag_reaches_the_band_column(tmp_path: Path) -> None:
     assert store._admit_ids(store.face, merged) == ["c00"]  # noqa: SLF001
 
 
+def test_a_grow_carries_every_admission_column_forward(tmp_path: Path) -> None:
+    """A write past the reserved capacity reallocates the columns, not just the matrix.
+
+    The band is built with a reserve and grows by doubling. A grow that carried
+    the matrix and the slots forward and left a column at its default would make
+    every row written before it invisible to a read filtering on that column,
+    while the projection scan still returns them.
+    """
+    store, scores = _stack(tmp_path / "chunks.lance")
+    before = [f"c{index:02d}" for index in range(4)]
+    for chunk_id in before:
+        _write(store, scores, chunk_id, 0.5, decay=0.9)
+    store.select_recall_path("split")
+
+    after = [f"c{index:02d}" for index in range(4, 24)]
+    for chunk_id in after:
+        _write(store, scores, chunk_id, 0.5, decay=0.9)
+
+    admission = StaticAdmission(profile_id=_PROFILE, consolidated=False)
+    with _forced_scan(store):
+        scanned = store._admit_ids(store.face, admission)  # noqa: SLF001
+
+    assert scanned == before + after
+    assert store._admit_ids(store.face, admission) == scanned  # noqa: SLF001
+
+
 def test_the_band_leaves_a_deleted_row_unreachable(tmp_path: Path) -> None:
     """A tombstone keeps its slot; its cleared profile code keeps it out."""
     store, scores = _stack(tmp_path / "chunks.lance")
@@ -664,10 +690,15 @@ def test_the_band_leaves_a_deleted_row_unreachable(tmp_path: Path) -> None:
 # ------------------------------------------- one read, one committed version
 
 
-#: How long the injected writer and the read wait for each other. The handshake
-#: is a pair of events, not a race: the writer commits or is shut out at once, so
-#: the bound only keeps a broken harness from hanging the suite.
-_HANDSHAKE_TIMEOUT_S = 10.0
+#: How long a read waits inside the predicate for the injected write. The write
+#: it waits for takes microseconds, so this is three orders of magnitude of
+#: headroom: a read that owns the face waits it out and finishes on the version
+#: it started from, and a read that does not is overtaken by the write.
+_WINDOW_WAIT_S = 0.4
+
+#: A harness bound only: the writer always reports, so this keeps a thread that
+#: failed to start from hanging the suite.
+_JOIN_TIMEOUT_S = 10.0
 
 
 def _band_row(chunk_id: str, *, ingested_at: float, consolidated: bool, profile: str = _PROFILE) -> FaceRow:
@@ -700,14 +731,16 @@ def _admits(row: FaceRow, admission: StaticAdmission) -> bool:
 
 
 class _UpsertBetweenTheLines:
-    """A same-id re-upsert that commits between two lines of one admission.
+    """A same-id re-upsert that tries to commit between two lines of one admission.
 
     The ingestion column is handed over wrapped, so the comparison that ends the
     ingestion window hands control here once it has produced its own result: the
     mask already holds that window's verdict while the consolidation line is
-    still ahead. That is the window the predicate is torn in when a read
-    evaluates it against columns a write can still change. The commit takes the
-    face's own write path, so it lands only while the read holds no face lock.
+    still ahead. That is the window the predicate is torn in when a write can
+    still reach the columns. The write takes the face's public path, so what
+    orders it against the read is the face's own locking at both ends and not
+    this harness: a reader that owns the face waits the write out and keeps the
+    version it started from, and one that does not is overtaken mid-predicate.
     """
 
     def __init__(self, face: VectorFace, entry: tuple[FaceRow, numpy.ndarray]) -> None:
@@ -716,7 +749,7 @@ class _UpsertBetweenTheLines:
         self._wanted = threading.Event()
         self._reported = threading.Event()
         self._writer: threading.Thread | None = None
-        self.landed: bool | None = None
+        self.landed = False
 
     def __enter__(self) -> _UpsertBetweenTheLines:
         trigger = self._trigger
@@ -735,27 +768,19 @@ class _UpsertBetweenTheLines:
 
     def __exit__(self, *exc: object) -> None:
         self._wanted.set()  # a read that never reached the window releases the writer
-        self._reported.wait(_HANDSHAKE_TIMEOUT_S)
         if self._writer is not None:
-            self._writer.join(_HANDSHAKE_TIMEOUT_S)
+            self._writer.join(_JOIN_TIMEOUT_S)
 
     def _trigger(self) -> None:
-        if self.landed is not None:
+        if self._wanted.is_set():
             return
         self._wanted.set()
-        self._reported.wait(_HANDSHAKE_TIMEOUT_S)
+        self._reported.wait(_WINDOW_WAIT_S)
 
     def _commit(self) -> None:
         self._wanted.wait()
-        lock = self._face._lock  # noqa: SLF001
-        if lock.acquire(blocking=False):
-            try:
-                self._face.add([self._entry])
-                self.landed = True
-            finally:
-                lock.release()
-        else:
-            self.landed = False
+        self._face.add([self._entry])
+        self.landed = True
         self._reported.set()
 
 
@@ -776,7 +801,7 @@ def test_a_select_never_answers_with_a_row_the_admission_does_not_admit() -> Non
     with _UpsertBetweenTheLines(face, _band_entry(second)) as upsert:
         admitted = face.select(admission)
 
-    assert upsert.landed is not None, "the injected re-upsert never reported"
+    assert upsert.landed, "the injected re-upsert never committed"
     assert [row for row in admitted if not _admits(row, admission)] == []
     assert admitted == []
 
@@ -792,6 +817,6 @@ def test_a_select_still_serves_a_row_a_committed_version_admits() -> None:
     with _UpsertBetweenTheLines(face, _band_entry(second)) as upsert:
         admitted = face.select(admission)
 
-    assert upsert.landed is not None, "the injected re-upsert never reported"
+    assert upsert.landed, "the injected re-upsert never committed"
     assert [row for row in admitted if not _admits(row, admission)] == []
     assert admitted == [first]
