@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -23,15 +24,19 @@ import maintenance_support as fixture
 import pytest
 from fastapi.testclient import TestClient
 
+from mnemoseed_local.config import DEFAULT_INSTANCE
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.schema.turn import HostId
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-from mnemoseed_local.storage.ports import ChunkFilter
+from mnemoseed_local.storage.factory import Stores
+from mnemoseed_local.storage.ports import ChunkFilter, ValidationReport
 from mnemoseed_local.storage.score_store import REBUILD_INTERVAL_S, ScoreStore, ScoreUpdate
 from mnemoseed_local.storage.version_gate import read_marker
 
 _PROFILE = "default"
 _DIM = fixture.DIM
+#: The platforms whose private-commit probe answers (``process_memory``).
+_COMMIT_PROBE_PLATFORMS = frozenset({"win32", "linux"})
 _INDEX_FIELDS = {
     "path",
     "identity",
@@ -127,7 +132,12 @@ def test_the_index_block_reports_the_band_it_serves(tmp_path: Path) -> None:
         assert block["band_bytes"] == face.band_bytes > 0
         assert block["band_build_us_per_row"] > 0
         assert block["band_built_at"] > 0
-        assert block["band_commit_mib"] is None or block["band_commit_mib"] > 0
+        commit_mib = block["band_commit_mib"]
+        if sys.platform in _COMMIT_PROBE_PLATFORMS:
+            assert commit_mib is not None, "the private-commit probe answers on this platform"
+            assert commit_mib > 0
+        else:
+            assert commit_mib is None, "this platform has no private-commit probe"
         assert block["change_seq_lag"] == 0, "the boot's own reads left the copy current"
 
 
@@ -157,6 +167,40 @@ def test_an_empty_band_reports_a_build_with_no_per_row_cost(tmp_path: Path) -> N
         assert block["band_bytes"] > 0, "the band reserves capacity even when empty"
         assert block["band_build_us_per_row"] is None
         assert block["band_built_at"] > 0
+
+
+def test_the_per_row_figure_is_the_build_cost_divided_by_its_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Per-row, never the whole build: the two differ by exactly the row count.
+
+    The build's own elapsed time is pinned, so the figure has one arithmetic
+    reading: microseconds per row, not the microseconds the build took.
+    """
+    rows = 4
+    elapsed_us = 250_000.0
+    driver = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    for index in range(rows):
+        _one_row(driver, f"c{index}")
+    scores = ScoreStore(tmp_path / "scores.db")
+    driver.attach_scores(scores)
+    stores = Stores(instances={"vector": {DEFAULT_INSTANCE: driver}}, report=ValidationReport(ok=True))
+    started = 1_000.0
+    readings: list[float] = []
+
+    def perf_counter() -> float:
+        readings.append(started)
+        return started if len(readings) == 1 else started + elapsed_us / 1_000_000.0
+
+    try:
+        monkeypatch.setattr("time.perf_counter", perf_counter)
+        driver.select_recall_path("split")
+        block = stores.index_state
+    finally:
+        scores.close()
+
+    assert block["band_rows"] == rows
+    assert block["band_build_us_per_row"] * block["band_rows"] == pytest.approx(elapsed_us)
 
 
 # --------------------------------------------------------------- it builds nothing

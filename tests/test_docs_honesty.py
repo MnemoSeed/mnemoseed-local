@@ -225,6 +225,11 @@ def test_guide_documents_the_dataset_identity_section() -> None:
     assert "scores.db" in section
     assert "mnemoseed-local migrate" in section
     assert "Nothing in the product re-pairs this" in section, "the mismatch has no automatic remedy"
+    # The store that no longer matches its dataset is not repaired by the
+    # migration, which refuses an already-rebuilt dataset.
+    assert "restoring the paired `scores.db`" in section
+    # A self-check builds the stack, so it can perform the startup adoption.
+    assert "self-check that can pair an unpaired home" in section
 
 
 def test_zh_mvp_does_not_claim_manual_only_dream() -> None:

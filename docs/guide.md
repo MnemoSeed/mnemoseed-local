@@ -452,15 +452,20 @@ comparison has three outcomes, reported as `index.identity` by `/healthz` and by
   `scores.db` that was paired with this dataset (a backup copy) is the only way
   back, and `dataset_id_paired_at` in that file's `score_meta` says when the
   pairing was recorded.
-- `unknown`: at least one side records no id. A dataset older than this record
-  has none until `mnemoseed-local migrate` runs; that migration records the
-  pairing on both sides. A store short of the rows the dataset holds stays
-  unpaired, and the `score coverage` line above names that state instead.
+- `unknown`: at least one side records no id, so there is nothing to compare. A
+  dataset that predates its identity record has none until a
+  `mnemoseed-local migrate` run records the pairing on both sides. A store older
+  than this record is paired at the next start, without a migration, when every
+  vector row already has a score row. A store short of the rows the dataset
+  holds stays unpaired, and the `score coverage` line above names that state;
+  restoring the paired `scores.db` is the way back for it, because the migration
+  refuses a dataset that has already been rebuilt.
 
 `mnemoseed-local status` prints one `dataset identity:` line for either of the
 last two states, and `mnemoseed-local doctor` fails the same row. A store older
 than this record adopts the dataset's id at startup, and only when every vector
-row already has a score row.
+row already has a score row. `doctor` builds the storage stack itself, so
+running it is a self-check that can pair an unpaired home.
 
 ### Recent recall work
 

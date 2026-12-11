@@ -628,12 +628,14 @@ class ScoreStore:
     def snapshot_seq(self) -> int | None:
         """The sequence the in-process weight copy was built at, if there is one.
 
-        This bounds no promise. The copy advances only when a read rebuilds it,
-        so a difference against ``change_seq`` is the number of transactions the
-        next join has to pay for, not a staleness budget: an idle process carries
-        a non-zero difference by construction, and nothing may turn it into a
-        fault. A negative one means the counter went backwards — the store was
-        replaced by a copy of the same home taken earlier.
+        This bounds no promise. The copy is rebuilt by a read that finds the
+        counter moved, and a write this process makes is folded into it, so its
+        own transactions leave the difference at zero; what the difference
+        counts is the transactions another process committed since that read.
+        An idle process therefore carries a non-zero difference whenever another
+        process wrote and nothing here has read since, and nothing may turn that
+        into a fault. A negative one means the counter went backwards — the
+        store was replaced by a copy of the same home taken earlier.
         """
         snapshot = self._snapshot
         return None if snapshot is None else snapshot.seq

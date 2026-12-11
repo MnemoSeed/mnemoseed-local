@@ -69,10 +69,12 @@ _REPLACED = (
 )
 
 _UNKNOWN = (
-    "this home records no pairing between scores.db and the vector dataset: either the dataset"
-    " predates its identity record, or the score store is short of the rows this dataset holds (the"
-    " score coverage line names that gap). 'mnemoseed-local migrate' records the pairing on both"
-    " sides; the guide's Dataset identity section has the steps"
+    "this home records no pairing between scores.db and the vector dataset. A dataset older than"
+    " its identity record has none: 'mnemoseed-local migrate' records the pairing on both sides. A"
+    " store short of the rows the dataset holds is a replaced or interrupted copy, and that"
+    " migration refuses a dataset that has already been rebuilt: restore the scores.db that was"
+    " paired with this dataset, or take the pre-migration snapshot back where one was kept. The"
+    " guide's Dataset identity section has both"
 )
 
 logger = logging.getLogger(__name__)

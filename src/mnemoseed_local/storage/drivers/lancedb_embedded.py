@@ -1271,10 +1271,13 @@ class LanceDbEmbeddedStore:
 
         A record that exists but cannot be read is not an identity either, and it
         must not take the boot down with it: the pairing is an observation here.
+        It is named once with its traceback, because a record edited out of band
+        is otherwise indistinguishable from a dataset that never had one.
         """
         try:
             marker = read_marker(self._uri)
         except Exception:
+            logger.warning("the dataset's identity record could not be read", exc_info=True)
             return None
         return None if marker is None else marker.dataset_id
 

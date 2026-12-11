@@ -32,10 +32,11 @@ from mnemoseed_local.storage.dataset_identity import (
 )
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.score_store import ScoreStore
-from mnemoseed_local.storage.version_gate import read_marker
+from mnemoseed_local.storage.version_gate import marker_path, read_marker
 
 _PROFILE = "default"
 _IDENTITY_LOGGER = "mnemoseed_local.storage.dataset_identity"
+_CHUNK_LOGGER = "mnemoseed_local.storage.drivers.lancedb_embedded"
 
 
 def _home(tmp_path: Path) -> Path:
@@ -82,6 +83,21 @@ def _forget_pairing(home: Path) -> None:
 
 def _signals(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [record for record in caplog.records if "dataset identity:" in record.getMessage()]
+
+
+def _identity_errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """ERROR records the identity path produced — ``unknown`` must contribute none.
+
+    ``unknown`` is the state every upgrade reaches, so a fault line there would
+    fire on a healthy legacy boot. The filter catches the message under any
+    logger as well as any record a report made on its own logger.
+    """
+    return [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and (record.name == _IDENTITY_LOGGER or "dataset identity:" in record.getMessage())
+    ]
 
 
 # ------------------------------------------------------------------- the pairing
@@ -187,7 +203,9 @@ def test_an_unpaired_store_adopts_the_dataset_it_covers(tmp_path: Path) -> None:
     assert _meta_value(home, "dataset_id_paired_at") is not None
 
 
-def test_an_unpaired_store_with_a_gap_stays_unknown_and_writes_nothing(tmp_path: Path) -> None:
+def test_an_unpaired_store_with_a_gap_stays_unknown_and_writes_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Adoption is conditional on coverage: a short store proves no pairing."""
     home = _home(tmp_path)
     with auth_support.boot(home) as client:
@@ -198,9 +216,11 @@ def test_an_unpaired_store_with_a_gap_stays_unknown_and_writes_nothing(tmp_path:
     with sqlite3.connect(home / "scores.db") as conn:
         conn.execute("DELETE FROM chunk_score WHERE rowid IN (SELECT rowid FROM chunk_score LIMIT 1)")
 
-    with auth_support.boot(home, credential=credential) as client:
-        assert _identity(client) == DATASET_IDENTITY_UNKNOWN
+    with caplog.at_level(logging.ERROR, logger=_IDENTITY_LOGGER):
+        with auth_support.boot(home, credential=credential) as client:
+            assert _identity(client) == DATASET_IDENTITY_UNKNOWN
 
+    assert _identity_errors(caplog) == [], "unknown is the common upgrade state and stays quiet"
     assert _meta_value(home, "dataset_id") is None
     assert _meta_value(home, "dataset_id_paired_at") is None
 
@@ -227,7 +247,9 @@ def test_a_pairing_that_cannot_be_written_leaves_the_home_unpaired(
         scores.close()
 
 
-def test_a_legacy_dataset_has_no_identity_to_compare(tmp_path: Path) -> None:
+def test_a_legacy_dataset_has_no_identity_to_compare(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """A dataset that predates its record is unknown, and none is invented for it."""
     uri = tmp_path / "chunks.lance"
     make_legacy_dataset(LanceDbEmbeddedStore(uri=uri, dimensions=fixture.DIM))
@@ -235,12 +257,41 @@ def test_a_legacy_dataset_has_no_identity_to_compare(tmp_path: Path) -> None:
     scores = ScoreStore(tmp_path / "scores.db")
     try:
         driver.attach_scores(scores)
-        driver.select_recall_path("split")
+        with caplog.at_level(logging.ERROR, logger=_IDENTITY_LOGGER):
+            driver.select_recall_path("split")
 
         assert driver.dataset_identity == DATASET_IDENTITY_UNKNOWN
         assert scores.dataset_id() is None
     finally:
         scores.close()
+
+    assert _identity_errors(caplog) == [], "a legacy boot is not a fault"
+
+
+def test_an_unreadable_identity_record_is_reported_and_leaves_the_home_unknown(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A record edited after the store opened says so, and does not refuse the boot."""
+    driver = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=fixture.DIM)
+    scores = ScoreStore(tmp_path / "scores.db")
+    marker_path(driver.uri).write_text("{not a record", encoding="utf-8")
+    try:
+        driver.attach_scores(scores)
+        with caplog.at_level(logging.WARNING, logger=_CHUNK_LOGGER):
+            driver.select_recall_path("split")
+
+        assert driver.dataset_identity == DATASET_IDENTITY_UNKNOWN
+        assert scores.dataset_id() is None
+        assert driver.face is not None, "an unreadable record is an observation, not a refusal"
+    finally:
+        scores.close()
+
+    warnings = [
+        record for record in caplog.records if "identity record could not be read" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert warnings[0].exc_info is not None, "the traceback is the only account of why"
 
 
 # ------------------------------------------------------------------ the invariants
@@ -279,16 +330,22 @@ def test_opening_the_score_store_never_writes_an_identity(tmp_path: Path) -> Non
 
 
 def test_the_mismatch_sentence_points_at_a_recovery_that_exists() -> None:
-    """One sentence, shared by the log, ``status`` and ``doctor``."""
-    sentence = identity_sentence(DATASET_IDENTITY_REPLACED)
+    """One sentence per state, shared by the log, ``status`` and ``doctor``."""
+    replaced = identity_sentence(DATASET_IDENTITY_REPLACED)
+    unknown = identity_sentence(DATASET_IDENTITY_UNKNOWN)
 
-    assert "scores.db" in sentence
-    assert "restore the scores.db" in sentence
-    assert "Dataset identity" in sentence
-    assert "score coverage:" not in sentence, "the identity signal keeps its own wording"
-    assert identity_sentence(DATASET_IDENTITY_UNKNOWN) != sentence
-    assert "mnemoseed-local migrate" in identity_sentence(DATASET_IDENTITY_UNKNOWN)
-    assert "Dataset identity" in identity_sentence(DATASET_IDENTITY_UNKNOWN)
+    assert "scores.db" in replaced
+    assert "restore the scores.db" in replaced
+    assert "Dataset identity" in replaced
+    assert "score coverage:" not in replaced, "the identity signal keeps its own wording"
+
+    assert unknown != replaced
+    # A legacy home is paired by the migration; a store short of rows is not,
+    # because that migration refuses an already-rebuilt dataset: the gap branch
+    # must point at the copy an operator can put back.
+    assert "'mnemoseed-local migrate' records the pairing" in unknown
+    assert "restore the scores.db that was paired with this dataset" in unknown
+    assert "Dataset identity" in unknown
     assert identity_sentence(DATASET_IDENTITY_MATCH) == ""
 
 
