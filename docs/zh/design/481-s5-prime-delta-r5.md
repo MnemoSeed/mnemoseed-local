@@ -91,7 +91,10 @@
 4. `change_seq_lag` 三态：外部写一事务 → `≥1`（过 `REBUILD_INTERVAL_S`）；一次 join 重建 → `0`；换更旧的 `scores.db` → `<0`。
 5. **不变量反证**：身份写入后 `change_seq` 不变；`_ensure_schema` 不写身份（每次打开都跑）。
 
-## 待 owner 追认的两处（§4.2 冻结字段）
+## owner 追认（2026-12-11）
 
-1. `band_us_per_row`（读成本口径）**改名** `band_build_us_per_row`（构建成本口径），读成本移出 payload 归 S5h。
-2. `band_rss_mib`（无 RSS 源，恒 `null`）**改名** `band_commit_mib`（私有提交，macOS 为 `null`）。
+1. `band_us_per_row`（读成本口径）**改名** `band_build_us_per_row`（构建成本口径），读成本移出 payload 归 S5h —— **已追认**。
+2. `band_rss_mib`（无 RSS 源，恒 `null`）**改名** `band_commit_mib`（私有提交，macOS 为 `null`）—— **已追认**。
+3. 身份 adopt：缺失且 `score_coverage.missing == 0` 时 adopt，mismatch 永不自动修复 —— **已追认**。
+
+**本版即冻结版**：R16–R21 与此处三行裁定共同构成 S5f 的契约；实现与 oracle 必须逐条对应，任何偏离先回到设计。
