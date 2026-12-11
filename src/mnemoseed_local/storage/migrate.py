@@ -26,7 +26,8 @@ Order, and why:
    forward and counted, never compared: they are the newer value by construction.
 4. **rebuild** — one Lance transaction drops the five columns.
 5. **stamp** — the dataset gets a fresh storage identity: the same bytes in a
-   new shape are not the same dataset.
+   new shape are not the same dataset, and the score store records that identity
+   too, so the two can be compared from the next boot on.
 6. **verify_post** — the shape and the row count are what the snapshot copied.
 """
 
@@ -342,6 +343,21 @@ def _fire(inject: Callable[[str], None] | None, stage: str) -> None:
         inject(stage)
 
 
+def _pair_score_store(score_db: Path, dataset_id: str, *, clock: Callable[[], float] | None) -> None:
+    """Record the identity the stamp just minted on the score side too.
+
+    The score handle is closed before the rebuild starts, so this opens one more
+    after the stamp: the pairing has to be written where the weights live, and
+    the id it records exists only once the dataset has been stamped. A failure
+    here fails the stage, and the snapshot restores both sides together.
+    """
+    scores = ScoreStore(score_db, clock=clock)
+    try:
+        scores.pair_dataset(dataset_id)
+    finally:
+        scores.close()
+
+
 def _copy_tree(source: Path, destination: Path) -> None:
     if destination.exists():
         shutil.rmtree(destination)
@@ -602,6 +618,7 @@ def run_migration(
 
         stage = "stamp"
         marker = stamp_dataset(plan.vector_uri)
+        _pair_score_store(plan.score_db, marker.dataset_id, clock=clock)
         _fire(inject, "stamp")
 
         stage = "verify_post"

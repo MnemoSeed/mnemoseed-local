@@ -24,6 +24,7 @@ from mnemoseed_local.config import (
     Config,
 )
 from mnemoseed_local.retrieve.readview import ScoreReader
+from mnemoseed_local.storage.dataset_identity import DATASET_IDENTITY_UNKNOWN
 from mnemoseed_local.storage.maintenance import MaintenanceState, MaintenanceSurface
 from mnemoseed_local.storage.ports import (
     CapabilityStartupError,
@@ -45,6 +46,18 @@ logger = logging.getLogger(__name__)
 #: The score database lives beside the vector layer's directory, so a relocated
 #: home (or an isolated test home) keeps the two stores together.
 SCORE_DB_NAME = "scores.db"
+
+
+def _measured[T](read: Callable[[], T], default: T) -> T:
+    """Read one observability value; a read that fails reports the default.
+
+    A report is not a check: whatever this build or this platform cannot answer
+    at this instant is reported as unknown, never as an exception on the route.
+    """
+    try:
+        return read()
+    except Exception:
+        return default
 
 
 class ClaimedStore(Protocol):
@@ -154,6 +167,48 @@ class Stores:
                 "retry_in_s": float(getattr(driver, "face_retry_in_s", 0.0)),
             },
         }
+
+    @property
+    def index_state(self) -> dict[str, Any]:
+        """The band and the dataset identity, as ``/healthz`` publishes them.
+
+        Every read is a cache read. The band comes from the face the read path
+        already holds and is never rebuilt here: this route is not a load source,
+        and a report that rebuilt would pay a full walk of the table and could
+        fail instead of answering. A value that cannot be computed at this
+        instant is ``None``, and the identity is published as its state only —
+        the route is unauthenticated, so no identity value and no dataset
+        location leaves through it.
+        """
+        driver = self._vector_driver()
+        face = _measured(lambda: driver.face, None)
+        return {
+            "path": self.recall_path,
+            "identity": _measured(lambda: driver.dataset_identity, DATASET_IDENTITY_UNKNOWN),
+            "band_rows": None if face is None else _measured(lambda: len(face), None),
+            "band_bytes": None if face is None else _measured(lambda: int(face.band_bytes), None),
+            "band_build_us_per_row": _measured(lambda: driver.band_build_us_per_row, None),
+            "band_built_at": _measured(lambda: driver.band_built_at, None),
+            "band_commit_mib": _measured(lambda: driver.band_commit_mib, None),
+            "change_seq_lag": self._change_seq_lag(),
+        }
+
+    def _change_seq_lag(self) -> int | None:
+        """How many score transactions the in-process weight copy is behind.
+
+        Signed and unclamped: a store that went backwards reports a negative
+        lag, which is the one state the counter alone cannot express. The copy
+        advances on reads only, so this is a snapshot of what the next join has
+        to pay for and never an alarm.
+        """
+        store = self.score_store
+        if store is None:
+            return None
+        try:
+            snapshot = store.snapshot_seq()
+            return None if snapshot is None else store.change_seq() - snapshot
+        except Exception:
+            return None
 
     @property
     def score_coverage(self) -> dict[str, int] | None:

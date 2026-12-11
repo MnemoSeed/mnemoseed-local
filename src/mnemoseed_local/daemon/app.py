@@ -1426,6 +1426,10 @@ def create_app(
             # weigh.
             "recall": stores.recall_state,
             "score_coverage": stores.score_coverage,
+            # The band this process serves and the identity state of the data it
+            # serves it from: cached reads only, so asking costs a request and
+            # never a build.
+            "index": stores.index_state,
             # The cached compaction snapshot: this block is a cache read, so a
             # fragmented dataset costs the handler nothing to report it.
             "maintenance": _maintenance_payload(stores, getattr(app.state, "maintenance_loop", None)),

@@ -213,6 +213,25 @@ def test_guide_documents_the_score_coverage_troubleshooting_entry() -> None:
     assert "restore the weights" not in section
 
 
+def test_guide_documents_the_dataset_identity_section() -> None:
+    """The mismatch sentence points here, so the recovery has to be written here."""
+    assert "### Dataset identity" in GUIDE
+    section = GUIDE.split("### Dataset identity", 1)[1].split("\n### ", 1)[0]
+    for state in ("match", "replaced", "unknown"):
+        assert state in section
+    assert "mnemoseed-local status" in section
+    assert "mnemoseed-local doctor" in section
+    assert "/healthz" in section
+    assert "scores.db" in section
+    assert "mnemoseed-local migrate" in section
+    assert "Nothing in the product re-pairs this" in section, "the mismatch has no automatic remedy"
+    # The store that no longer matches its dataset is not repaired by the
+    # migration, which refuses an already-rebuilt dataset.
+    assert "restoring the paired `scores.db`" in section
+    # A self-check builds the stack, so it can perform the startup adoption.
+    assert "self-check that can pair an unpaired home" in section
+
+
 def test_zh_mvp_does_not_claim_manual_only_dream() -> None:
     assert "dream --once（手动）" not in ZH_MVP
 

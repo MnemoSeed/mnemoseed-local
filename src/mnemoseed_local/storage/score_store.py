@@ -141,6 +141,12 @@ ON CONFLICT(chunk_id) DO NOTHING
 #: serialized, so a committed value is never behind a committed row.
 _CHANGE_SEQ_KEY = "change_seq"
 
+#: The dataset these weights belong to, and when that was recorded. Written by
+#: creation, by the migration's stamp and by the startup pairing, never by the
+#: schema check: that one runs on every open and would pair unconditionally.
+_DATASET_ID_KEY = "dataset_id"
+_DATASET_ID_PAIRED_AT_KEY = "dataset_id_paired_at"
+
 #: Seconds the in-process weight snapshot may lag when another process wrote.
 #: A shorter interval buys no visible freshness: the sequence check costs a meta
 #: read, not a table read, and the whole table is re-read only when it moved.
@@ -619,6 +625,21 @@ class ScoreStore:
         self._degraded_kind = kind
         logger.warning("score copy unavailable (%s: %s); answering from the table", kind, exc)
 
+    def snapshot_seq(self) -> int | None:
+        """The sequence the in-process weight copy was built at, if there is one.
+
+        This bounds no promise. The copy is rebuilt by a read that finds the
+        counter moved, and a write this process makes is folded into it, so its
+        own transactions leave the difference at zero; what the difference
+        counts is the transactions another process committed since that read.
+        An idle process therefore carries a non-zero difference whenever another
+        process wrote and nothing here has read since, and nothing may turn that
+        into a fault. A negative one means the counter went backwards — the
+        store was replaced by a copy of the same home taken earlier.
+        """
+        snapshot = self._snapshot
+        return None if snapshot is None else snapshot.seq
+
     def _rebuild(self, seq: int, now: float) -> Mapping[str, ChunkScore] | None:
         """Re-read the whole table once, unless another thread already did."""
         with self._snapshot_lock:
@@ -724,6 +745,27 @@ class ScoreStore:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+    def dataset_id(self) -> str | None:
+        """The dataset these weights belong to; ``None`` for an unpaired store."""
+        return self._meta_value(_DATASET_ID_KEY)
+
+    def dataset_id_paired_at(self) -> float | None:
+        """When the pairing was recorded; ``None`` until one is."""
+        raw = self._meta_value(_DATASET_ID_PAIRED_AT_KEY)
+        return float(raw) if raw is not None else None
+
+    def pair_dataset(self, dataset_id: str) -> None:
+        """Record which dataset these weights belong to, and when.
+
+        One transaction for both keys, and no chunk_score write: the pairing is
+        not a score change, so the counter it is compared against stays where it
+        was. A mismatched pairing is never rewritten here — see the caller.
+        """
+        conn = self._conn()
+        with _transaction(conn):
+            self._write_meta(conn, _DATASET_ID_KEY, dataset_id)
+            self._write_meta(conn, _DATASET_ID_PAIRED_AT_KEY, repr(self._clock()))
 
     @property
     def seed_state(self) -> str | None:

@@ -49,6 +49,12 @@ from mnemoseed_local.schema.stamp import (
     ProvenanceEvent,
     is_explicit_pin,
 )
+from mnemoseed_local.storage.dataset_identity import (
+    DATASET_IDENTITY_UNKNOWN,
+    identity_of,
+    pairing_due,
+    report_mismatch,
+)
 from mnemoseed_local.storage.maintenance import (
     MaintenanceMeasure,
     MaintenanceResult,
@@ -81,6 +87,7 @@ from mnemoseed_local.storage.score_store import (
     ChunkScore,
     ChunkScores,
     ScoreSeedIncompleteError,
+    ScoreStore,
     default_score,
 )
 from mnemoseed_local.storage.vector_face import (
@@ -282,6 +289,12 @@ class LanceDbEmbeddedStore:
         self._face_retry_at = 0.0
         self._face_retry_delay_s = _FACE_RETRY_BASE_S
         self._band_failures = 0
+        # What the last full build cost and left behind. A report reads these
+        # instead of measuring, so it never pays for a build of its own.
+        self._band_build_us_per_row: float | None = None
+        self._band_built_at: float | None = None
+        self._band_commit_mib: float | None = None
+        self._dataset_identity = DATASET_IDENTITY_UNKNOWN
         created = self._ensure_table()
         self._vector_schema_version = self._reconcile_vector_schema(created=created)
 
@@ -1154,6 +1167,30 @@ class LanceDbEmbeddedStore:
         """The exact-scan face, or ``None`` when it is not serving."""
         return self._face
 
+    @property
+    def dataset_identity(self) -> str:
+        """How the score store and this dataset compare: match, replaced, unknown.
+
+        Resolved at startup and cached: it is a boot-time judgement about which
+        data the weights belong to, not a per-read measurement.
+        """
+        return self._dataset_identity
+
+    @property
+    def band_build_us_per_row(self) -> float | None:
+        """Microseconds one row cost the last full build; ``None`` without rows."""
+        return self._band_build_us_per_row
+
+    @property
+    def band_built_at(self) -> float | None:
+        """When the last full build completed (wall clock); ``None`` before one."""
+        return self._band_built_at
+
+    @property
+    def band_commit_mib(self) -> float | None:
+        """Private commit right after the last full build; ``None`` when unreadable."""
+        return self._band_commit_mib
+
     def attach_scores(self, scores: ChunkScores) -> None:
         """Wire the score store: row removal co-deletes, the ranking reads it."""
         self._scores = scores
@@ -1181,9 +1218,68 @@ class LanceDbEmbeddedStore:
             )
         self._require_complete_scores()
         # The coverage line goes first: a face build that raises refuses the boot,
-        # and the record of which rows lost their weights must outlive it.
+        # and the record of which rows lost their weights must outlive it. The
+        # identity line follows for the same reason.
         self._report_score_coverage()
+        self._pair_dataset_identity()
         self._face = self._rebuild_face("startup")
+
+    def _pair_dataset_identity(self) -> None:
+        """Compare the score store's identity with the dataset's, and pair once.
+
+        A store older than the identity record holds no id; with every vector
+        row covered, the two can only be the same data, so the dataset's own id
+        is adopted and stamped with when that happened. The other direction is
+        never written: a store holding a different id was replaced or edited,
+        and rewriting it would make the next start report a pairing nobody
+        established.
+
+        Nothing here refuses the boot. A dataset without a record, an unreadable
+        record and a mismatched store are all states the service keeps serving;
+        the mismatch is named in the log once per process.
+        """
+        scores = self._scores if isinstance(self._scores, ScoreStore) else None
+        marker_id = self._marker_dataset_id()
+        score_id = scores.dataset_id() if scores is not None else None
+        if scores is not None and marker_id is not None and score_id is None:
+            if pairing_due(score_id, marker_id, missing=self.score_coverage["missing"]):
+                if self._record_pairing(scores, marker_id):
+                    score_id = marker_id
+        self._dataset_identity = identity_of(score_id, marker_id)
+        report_mismatch(self._uri, self._dataset_identity)
+
+    def _record_pairing(self, scores: ScoreStore, dataset_id: str) -> bool:
+        """Record the adopted id, and report whether the store took it.
+
+        A store that cannot write this row is still a store that serves, so the
+        boot continues and the home reports no pairing: the pairing is retried
+        on the next start, and ``status`` keeps naming the state until then.
+        """
+        try:
+            scores.pair_dataset(dataset_id)
+        except Exception:
+            logger.warning("scores.db could not record its dataset id", exc_info=True)
+            return False
+        logger.info(
+            "scores.db paired with its dataset: every one of %d vector rows has a score row",
+            self.score_coverage["rows"],
+        )
+        return True
+
+    def _marker_dataset_id(self) -> str | None:
+        """The id the dataset's own record carries; ``None`` when it has none.
+
+        A record that exists but cannot be read is not an identity either, and it
+        must not take the boot down with it: the pairing is an observation here.
+        It is named once with its traceback, because a record edited out of band
+        is otherwise indistinguishable from a dataset that never had one.
+        """
+        try:
+            marker = read_marker(self._uri)
+        except Exception:
+            logger.warning("the dataset's identity record could not be read", exc_info=True)
+            return None
+        return None if marker is None else marker.dataset_id
 
     def _report_score_coverage(self) -> None:
         """Name a gap between vector rows and score rows, once per boot.
@@ -1293,17 +1389,23 @@ class LanceDbEmbeddedStore:
             ) from exc
         elapsed = time.perf_counter() - started
         after_mb = process_commit_mb()
+        rows = len(face)
         self._face_rebuilds += 1
         self._face_build_failures = 0
         self._face_retry_at = 0.0
         self._face_retry_delay_s = _FACE_RETRY_BASE_S
         self._band_failures = 0
         self._face_version = int(self._table.version)
+        # The one-shot cost of this build and what it left resident, kept for the
+        # report that must not measure them again.
+        self._band_built_at = time.time()
+        self._band_build_us_per_row = round(elapsed * 1_000_000.0 / rows, 3) if rows else None
+        self._band_commit_mib = after_mb
         logger.info(
             "vector face built (%s) in %.2f s: %d rows, %.1f MiB vectors, process commit %s -> %s MB",
             reason,
             elapsed,
-            len(face),
+            rows,
             face.vectors_bytes / (1024.0 * 1024.0),
             "n/a" if before_mb is None else f"{before_mb:.0f}",
             "n/a" if after_mb is None else f"{after_mb:.0f}",
