@@ -251,6 +251,27 @@ def test_the_run_seeds_the_scores_bit_for_bit(work: Path) -> None:
         scores.close()
 
 
+def test_the_run_pairs_the_score_store_with_the_dataset_it_stamped(work: Path) -> None:
+    """Both sides record one identity: the store is written before the run ends.
+
+    The score handle is closed before the rebuild, so the pairing is written by
+    a handle opened after the stamp — and the migration report carries the id it
+    wrote, which is the dataset's own.
+    """
+    home = _legacy_home(work)
+    report = run_migration(home.targets())
+
+    marker = read_marker(home.uri)
+    assert marker is not None
+    assert marker.dataset_id == report.dataset_id
+    scores = ScoreStore(home.score_db)
+    try:
+        assert scores.dataset_id() == marker.dataset_id
+        assert scores.dataset_id_paired_at() is not None
+    finally:
+        scores.close()
+
+
 def test_the_run_never_overwrites_an_advanced_score_row(work: Path) -> None:
     """A reinforcement that landed while the vector row was frozen wins."""
     home = _legacy_home(work)

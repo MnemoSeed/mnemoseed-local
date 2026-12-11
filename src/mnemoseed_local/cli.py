@@ -1060,6 +1060,11 @@ def _utc(value: float | None) -> str:
 
 def cmd_status(args: argparse.Namespace) -> int:
     from mnemoseed_local.rest_client import resolve_client
+    from mnemoseed_local.storage.dataset_identity import (
+        DATASET_IDENTITY_MATCH,
+        identity_line,
+        measured_identity,
+    )
     from mnemoseed_local.storage.score_coverage import gap_sentence, measured_coverage
 
     client = resolve_client(args)
@@ -1100,6 +1105,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     coverage = measured_coverage(health.get("score_coverage"))
     if coverage is not None and coverage["missing"] > 0:
         print(f"score coverage: {gap_sentence(coverage)}")
+    identity = measured_identity(health.get("index"))
+    if identity is not None and identity != DATASET_IDENTITY_MATCH:
+        print(identity_line(identity))
     if refinement is None:
         print("refinement: unknown (the config could not be loaded)")
     else:
@@ -1147,6 +1155,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks.append(_hardware_tier_check(config))
 
     from mnemoseed_local.llm import LLMError, RoleRouter
+    from mnemoseed_local.storage.dataset_identity import measured_identity
     from mnemoseed_local.storage.factory import build_stores
     from mnemoseed_local.storage.ports import StorageError
     from mnemoseed_local.storage.score_coverage import measured_coverage
@@ -1154,6 +1163,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     unregistered_profiles: list[str] = []
     coverage: dict[str, int] | None = None
     coverage_error: str | None = None
+    identity: str | None = None
     try:
         stores = build_stores(config)
         checks.append(("storage", True, "all layers resolved; capability gate passed"))
@@ -1162,6 +1172,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             coverage = measured_coverage(getattr(stores, "score_coverage", None))
         except Exception as exc:
             coverage_error = str(exc) or type(exc).__name__
+        identity = measured_identity(_index_block(stores))
     except StorageError as exc:
         checks.append(("storage", False, str(exc)))
         return _doctor_report(checks)
@@ -1176,6 +1187,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         checks.append(("score coverage", False, f"could not be read: {coverage_error}"))
     elif coverage is not None:
         checks.append(_score_coverage_check(coverage))
+    if identity is not None:
+        checks.append(_dataset_identity_check(identity))
 
     router = RoleRouter(routes=config.llm, audit=None)
     dream_route = config.llm.get("dream")
@@ -1258,6 +1271,35 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ):
         print(line)
     return _doctor_report(checks, warnings)
+
+
+def _index_block(stores: object) -> object:
+    """The index block a storage stack reports, or ``None`` when it reports none.
+
+    A stack that does not publish one measured nothing about its dataset, and a
+    verb that fails on a read an observability surface could not answer would
+    report a fault the daemon itself does not have.
+    """
+    try:
+        return getattr(stores, "index_state", None)
+    except Exception:
+        return None
+
+
+def _dataset_identity_check(identity: str) -> tuple[str, bool, str]:
+    """The checklist row for the pairing between scores.db and the dataset.
+
+    Anything but a match fails: an unpaired or mismatched store is a state the
+    operator closes, not one the service closes on its own.
+    """
+    from mnemoseed_local.storage.dataset_identity import (
+        DATASET_IDENTITY_MATCH,
+        identity_sentence,
+    )
+
+    if identity != DATASET_IDENTITY_MATCH:
+        return ("dataset identity", False, identity_sentence(identity))
+    return ("dataset identity", True, "scores.db records this dataset's id")
 
 
 def _score_coverage_check(coverage: dict[str, int]) -> tuple[str, bool, str]:

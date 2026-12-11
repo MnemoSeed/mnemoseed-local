@@ -435,6 +435,33 @@ came from an interrupted capture, that discard is the price of a dataset whose
 every row is weighable again. When no snapshot was kept there is nothing to roll
 back to, and the gaps keep serving at their decay-curve default.
 
+### Dataset identity
+
+A score row is the only copy of its row's weight, so `scores.db` has to belong
+to the dataset it is read beside. Both sides record the dataset's id, and the
+comparison has three outcomes, reported as `index.identity` by `/healthz` and by
+`mnemoseed-local status`:
+
+- `match`: the two record the same id. The pairing starts at the moment it was
+  recorded; whether a swap older than that happened cannot be told by these
+  records or by the counts.
+- `replaced`: both record an id and they differ. The weights may belong to
+  another dataset or to another copy of this one. Recall keeps serving, the
+  daemon logs the mismatch once, and `mnemoseed-local doctor` fails its
+  `dataset identity` row. Nothing in the product re-pairs this: restoring the
+  `scores.db` that was paired with this dataset (a backup copy) is the only way
+  back, and `dataset_id_paired_at` in that file's `score_meta` says when the
+  pairing was recorded.
+- `unknown`: at least one side records no id. A dataset older than this record
+  has none until `mnemoseed-local migrate` runs; that migration records the
+  pairing on both sides. A store short of the rows the dataset holds stays
+  unpaired, and the `score coverage` line above names that state instead.
+
+`mnemoseed-local status` prints one `dataset identity:` line for either of the
+last two states, and `mnemoseed-local doctor` fails the same row. A store older
+than this record adopts the dataset's id at startup, and only when every vector
+row already has a score row.
+
 ### Recent recall work
 
 - Recall can bridge some differences in wording using semantic signals, and

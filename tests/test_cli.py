@@ -13,6 +13,12 @@ from mnemoseed_local.cli import _opencode_mcp_registered, build_parser, main, mo
 from mnemoseed_local.config import default_config_toml, load_config
 from mnemoseed_local.hardware import recommended_tier
 from mnemoseed_local.llm.types import HealthReport
+from mnemoseed_local.storage.dataset_identity import (
+    DATASET_IDENTITY_MATCH,
+    DATASET_IDENTITY_REPLACED,
+    DATASET_IDENTITY_UNKNOWN,
+    identity_sentence,
+)
 from mnemoseed_local.storage.score_coverage import gap_sentence
 
 
@@ -666,6 +672,105 @@ def test_doctor_omits_the_row_when_coverage_is_not_measured(cli_home: Path, monk
 
     assert main(["doctor"]) == 0
     assert "score coverage" not in capsys.readouterr().out
+
+
+# --------------------------------------- dataset identity on status and doctor
+
+
+def _with_index(health: dict, identity: str) -> dict:
+    health["index"] = {"path": "split", "identity": identity}
+    return health
+
+
+def test_status_names_a_replaced_dataset_identity(monkeypatch, capsys) -> None:
+    """The operator's verb prints the shared sentence, not a paraphrase of it."""
+    code, out = _run_status(monkeypatch, capsys, _with_index(_status_health(None), DATASET_IDENTITY_REPLACED))
+
+    assert code == 0
+    line = next(line for line in out.splitlines() if line.startswith("dataset identity:"))
+    assert line == f"dataset identity: {identity_sentence(DATASET_IDENTITY_REPLACED)}"
+
+
+def test_status_names_an_unpaired_home(monkeypatch, capsys) -> None:
+    code, out = _run_status(monkeypatch, capsys, _with_index(_status_health(None), DATASET_IDENTITY_UNKNOWN))
+
+    assert code == 0
+    line = next(line for line in out.splitlines() if line.startswith("dataset identity:"))
+    assert line == f"dataset identity: {identity_sentence(DATASET_IDENTITY_UNKNOWN)}"
+
+
+def test_status_is_silent_when_the_dataset_is_paired(monkeypatch, capsys) -> None:
+    code, out = _run_status(monkeypatch, capsys, _with_index(_status_health(None), DATASET_IDENTITY_MATCH))
+
+    assert code == 0
+    assert "dataset identity" not in out
+
+
+def test_status_is_silent_without_an_index_block(monkeypatch, capsys) -> None:
+    code, out = _run_status(monkeypatch, capsys, _status_health(None))
+
+    assert code == 0
+    assert "dataset identity" not in out
+
+
+class _IdentityDoctorStores:
+    """A stores object whose coverage and index block live only while it is open."""
+
+    def __init__(self, identity: str) -> None:
+        self._identity = identity
+        self._open = True
+
+    @property
+    def score_coverage(self) -> dict[str, int]:
+        assert self._open
+        return {"rows": 2, "score_rows": 2, "missing": 0}
+
+    @property
+    def index_state(self) -> dict:
+        assert self._open, "the index block must be read before the stores are closed"
+        return {"path": "split", "identity": self._identity}
+
+    async def close(self) -> None:
+        self._open = False
+
+
+def _doctor_with_identity(cli_home: Path, monkeypatch: pytest.MonkeyPatch, identity: str) -> None:
+    _write_doctor_config(cli_home)
+    _mock_doctor_backend(cli_home, monkeypatch)
+    monkeypatch.setattr(
+        "mnemoseed_local.storage.factory.build_stores",
+        lambda config: _IdentityDoctorStores(identity),
+    )
+
+
+def test_doctor_fails_a_replaced_dataset_identity(cli_home: Path, monkeypatch, capsys) -> None:
+    """A failing checklist row, right after the coverage row it qualifies."""
+    _doctor_with_identity(cli_home, monkeypatch, DATASET_IDENTITY_REPLACED)
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("[FAIL] dataset identity"))
+    assert row == f"[FAIL] dataset identity: {identity_sentence(DATASET_IDENTITY_REPLACED)}"
+    assert out.index("] score coverage:") < out.index("] dataset identity:") < out.index("] dream llm:")
+
+
+def test_doctor_fails_an_unpaired_dataset_identity(cli_home: Path, monkeypatch, capsys) -> None:
+    """Anything that is not a pairing is a state the operator has to close."""
+    _doctor_with_identity(cli_home, monkeypatch, DATASET_IDENTITY_UNKNOWN)
+
+    assert main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("[FAIL] dataset identity"))
+    assert "mnemoseed-local migrate" in row
+
+
+def test_doctor_passes_a_paired_dataset_identity(cli_home: Path, monkeypatch, capsys) -> None:
+    _doctor_with_identity(cli_home, monkeypatch, DATASET_IDENTITY_MATCH)
+
+    assert main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("[  ok] dataset identity"))
+    assert "records this dataset's id" in row
 
 
 # ------------------------------------------- B1 T3: doctor "ensemble verifier" check
