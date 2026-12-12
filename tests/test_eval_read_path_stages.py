@@ -226,6 +226,44 @@ def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
         },
         "fidelity": {"compared": 2, "mismatches": 0, "mismatch_example": None},
         "face_probe_ms": 1.0,
+        "shape": {
+            "rows": _ROWS,
+            "dim": _DIM,
+            "fragments": 1,
+            "tombstones": 0,
+            "compacted": True,
+            "live_bytes": 1024 * 1024,
+            "retained_versions": 2,
+            "change_seq": 1,
+            "pre": {
+                "rows": _ROWS,
+                "fragments": 1,
+                "tombstones": 0,
+                "live_bytes": 1024 * 1024,
+                "retained_versions": 2,
+                "change_seq": 1,
+            },
+            "changed_during_run": [],
+            "instrument": {"profile_id": "default"},
+            "instrument_sha256": "0123456789abcdef",
+            "code_rev": "0123456789ab",
+            "package_version": "0.1.0",
+        },
+        "index": {
+            "path": "split",
+            "identity": "match",
+            "band_rows": _ROWS,
+            "band_bytes": 1024 * 1024,
+            "band_build_us_per_row": 1.0,
+            "band_built_at": 0.0,
+            "band_commit_mib": 12.5,
+            "change_seq_lag": 0,
+            "commit_builds": 1,
+            "commit_pair_matched": True,
+            "commit_pair_note": "the pair is the published build's: build 1 of 1 logged in the window",
+            "commit_before_mib": 10.0,
+            "marginal_commit_mib": 2.5,
+        },
         "disclosures": ["a disclosure the record carries"],
     }
 
@@ -333,6 +371,12 @@ def test_the_markdown_carries_the_verdict_the_shares_and_the_tail_note() -> None
     assert "- tail: the p95 is reported, not gated" in markdown
     assert "| **total (search)** |" in markdown
     assert "not the sum of the stage p50s" in markdown
+    # The artifact beside the JSON has to answer "which shape" too.
+    assert "- shape: 6 rows, dim 8, 1 live fragment(s), 0 tombstone(s), compacted True" in markdown
+    assert "- fence: unchanged (pre: 1 fragment(s), 0 tombstone(s), 1.0 MiB live)" in markdown
+    assert "- band: 6 rows, 1.0 MiB" in markdown
+    assert "pair: the pair is the published build's: build 1 of 1" in markdown
+    assert "- code: 0123456789ab (constants 0123456789abcdef)" in markdown
 
 
 def test_the_installed_home_is_refused_by_name() -> None:

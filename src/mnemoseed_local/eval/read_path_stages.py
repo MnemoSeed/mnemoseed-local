@@ -45,11 +45,16 @@ from mnemoseed_local.eval.read_path_parity import (
     _TOP_K,
     _stats,
     _write_config,
+    change_seq_of,
+    face_build_commit,
+    fence_facts,
+    index_block,
     pin_config_home,
     refuse_installed_home,
     require_isolated,
     restore_config_home,
     select_probes,
+    shape_block,
 )
 from mnemoseed_local.eval.record_files import write_record
 
@@ -387,9 +392,11 @@ def _run_pinned(home: Path, *, queries: int, repeats: int, expect_rows: int | No
     if corpus["seed_state"] != "complete":
         raise RuntimeError(f"the score store of {home} is not complete (seed_state={corpus['seed_state']!r})")
 
+    pre = fence_facts(driver, rows=rows, change_seq=change_seq_of(stores))
     started = time.perf_counter()
-    driver.select_recall_path(RECALL_PATH_SPLIT)
-    face_build_s = round(time.perf_counter() - started, 3)
+    with face_build_commit() as commit:
+        driver.select_recall_path(RECALL_PATH_SPLIT)
+        face_build_s = round(time.perf_counter() - started, 3)
     face = driver.face
     record = measure_stores(
         stores, rows=rows, queries=queries, repeats=repeats, probes=select_probes(stores, queries)
@@ -410,6 +417,9 @@ def _run_pinned(home: Path, *, queries: int, repeats: int, expect_rows: int | No
             },
         }
     )
+    # Read before the stores close: a closed score store cannot answer its lag.
+    record["shape"] = shape_block(driver, rows=rows, pre=pre, change_seq=change_seq_of(stores))
+    record["index"] = index_block(stores, commit=commit)
     record["verdict"] = _verdict(record)
     record["disclosures"] = list(_DISCLOSURES)
     return record
@@ -439,6 +449,13 @@ _DISCLOSURES: tuple[str, ...] = (
     "daemon's boot markers (a copy does by construction) is measured with a warning. It touches no "
     "store: the write side is not exercised, so no recall reinforces its hits and the weights do "
     "not move between repeats. Never port 7788.",
+    "shape{} is read twice, before the face build and after the last sample: pre and the flat block "
+    "are the same readings taken at those two instants, and changed_during_run names every fence "
+    "fact that moved between them, so a store that compacted or took a weight under the run is "
+    "visible in the payload rather than inferred. The commit pair published is the one build whose "
+    "after reading is the published band_commit_mib (the driver prints MiB whole, so the match "
+    "allows that rounding); a window that logged no build, or whose published reading no logged "
+    "build ended with, is published with commit_pair_note and a warning instead of a pair.",
 )
 
 
@@ -513,6 +530,50 @@ def _stats_row(name: str, stats: dict[str, Any]) -> str:
     )
 
 
+def _mib_text(value: Any) -> str:
+    """A byte count in MiB, or ``unknown`` when the store could not report one."""
+    return "unknown" if value is None else f"{float(value) / (1024.0 * 1024.0):.1f} MiB"
+
+
+def _shape_line(record: dict[str, Any]) -> str:
+    """The store this record measured, so the rendered artifact can name it too."""
+    shape = record["shape"]
+    return (
+        f"- shape: {shape['rows']} rows, dim {shape['dim']}, {shape['fragments']} live fragment(s),"
+        f" {shape['tombstones']} tombstone(s), compacted {shape['compacted']},"
+        f" {_mib_text(shape['live_bytes'])} live, retained versions {shape['retained_versions']}"
+    )
+
+
+def _fence_line(record: dict[str, Any]) -> str:
+    """What moved between the two shape readings, and what the first one was."""
+    shape = record["shape"]
+    pre = shape["pre"]
+    if pre is None:
+        return "- fence: not compared (a lone reading)"
+    moved = ", ".join(shape["changed_during_run"] or []) or "unchanged"
+    return (
+        f"- fence: {moved} (pre: {pre['fragments']} fragment(s), {pre['tombstones']} tombstone(s),"
+        f" {_mib_text(pre['live_bytes'])} live)"
+    )
+
+
+def _band_line(record: dict[str, Any]) -> str:
+    """The band's published block, including the pair its marginal came from."""
+    index = record["index"]
+    return (
+        f"- band: {index['band_rows']} rows, {_mib_text(index['band_bytes'])},"
+        f" build {index['band_build_us_per_row']} us/row, commit {index['band_commit_mib']} MiB"
+        f" ({index['marginal_commit_mib']} MiB marginal), pair: {index['commit_pair_note']}"
+    )
+
+
+def _code_line(record: dict[str, Any]) -> str:
+    """The revision and constants the numbers were measured under."""
+    shape = record["shape"]
+    return f"- code: {shape['code_rev']} (constants {shape['instrument_sha256']})"
+
+
 def render_markdown(record: dict[str, Any]) -> str:
     """The human-readable stage record (the JSON carries the full detail)."""
     lines: list[str] = []
@@ -537,6 +598,10 @@ def render_markdown(record: dict[str, Any]) -> str:
     append(f"- probes: {record['probes']} of {record['queries']} requested, repeats {record['repeats']}")
     append(f"- samples: {record['samples']}")
     append(f"- face re-check (forced probe): {record['face_probe_ms']} ms")
+    append(_shape_line(record))
+    append(_fence_line(record))
+    append(_band_line(record))
+    append(_code_line(record))
     append("")
     append("## Stage latency")
     append("")

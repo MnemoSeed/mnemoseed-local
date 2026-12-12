@@ -16,19 +16,23 @@ branch it claims.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
-from collections.abc import Callable, Iterator
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_eval_read_path_stages import _boot, _filter, _stamp
+from test_eval_read_path_stages import _DIM, _ROWS, _boot, _filter, _stamp
 
 import mnemoseed_local.config as config_module
 from mnemoseed_local.eval import read_path_parity as parity
+from mnemoseed_local.eval import read_path_stages as stages
 from mnemoseed_local.storage import vector_face
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import SearchHit
+from mnemoseed_local.storage.score_store import ScoreUpdate
 
 _VECTOR_TEMPLATE = """preset = "embedded"
 [storage.vector]
@@ -287,7 +291,6 @@ def test_the_parity_record_compares_both_branches_over_the_same_probes(
     _shield_config(monkeypatch)
 
     record = parity.run_parity(tmp_path, queries=3)
-
     assert record["probes"] == 3
     assert record["probes_requested"] == 3
     assert record["admission"]["banded"] == record["admission"]["scanned"] == 6
@@ -468,3 +471,368 @@ def test_a_band_failure_during_the_banded_pass_is_refused(
 
     with pytest.raises(RuntimeError, match="fell back to the scan"):
         parity.run_parity(tmp_path, queries=3)
+
+
+# ------------------------------------------------------- the report blocks
+
+#: What a payload publishes about the store it measured, in its order.
+_SHAPE_KEYS = (
+    "rows",
+    "dim",
+    "fragments",
+    "tombstones",
+    "compacted",
+    "live_bytes",
+    "retained_versions",
+    "change_seq",
+    "pre",
+    "changed_during_run",
+    "instrument",
+    "instrument_sha256",
+    "code_rev",
+    "package_version",
+)
+
+#: What a payload publishes about the band, in its order.
+_INDEX_KEYS = (
+    "path",
+    "identity",
+    "band_rows",
+    "band_bytes",
+    "band_build_us_per_row",
+    "band_built_at",
+    "band_commit_mib",
+    "change_seq_lag",
+    "commit_builds",
+    "commit_pair_matched",
+    "commit_pair_note",
+    "commit_before_mib",
+    "marginal_commit_mib",
+)
+
+
+class _NoRows:
+    """A seed source with nothing to copy: it completes a store, and adds no row."""
+
+    def read_score_page(self, offset: int, limit: int) -> Sequence[Mapping[str, Any]]:
+        return []
+
+
+class _FakeStores:
+    """A store stack whose only job is to answer the band's published block."""
+
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.index_state = state
+
+
+def _payload_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, complete: bool) -> Path:
+    """A tiny home both instruments can measure, with the fixture's own config."""
+    stores = _boot(tmp_path, monkeypatch, padded=True)
+    if complete:
+        stores.scores.seed(_NoRows())  # type: ignore[arg-type]
+    stores.scores.close()
+    monkeypatch.setattr(parity, "_write_config", lambda home, path: None)
+    monkeypatch.setattr(stages, "_write_config", lambda home, path: None)
+    return tmp_path
+
+
+def _assert_blocks(payload: dict[str, Any], *, rows: int) -> None:
+    """The payload's shape and band blocks, checked as R27 reads them."""
+    shape = payload["shape"]
+    index = payload["index"]
+    assert [name for name in _SHAPE_KEYS if name not in shape] == []
+    assert [name for name in _INDEX_KEYS if name not in index] == []
+    assert shape["rows"] == rows == payload["rows"]
+    assert shape["dim"] == _DIM
+    assert shape["compacted"] == (shape["fragments"] == 1)
+    assert shape["pre"]["rows"] == rows
+    assert shape["changed_during_run"] == []
+    assert shape["change_seq"] == shape["pre"]["change_seq"]
+    assert index["band_rows"] == rows
+    assert index["commit_builds"] == 1
+    assert index["commit_pair_matched"] is True
+    assert index["commit_before_mib"] is not None
+    assert index["marginal_commit_mib"] == round(index["band_commit_mib"] - index["commit_before_mib"], 1)
+    # The fingerprint has to be recomputable from the payload it is published in.
+    assert (
+        shape["instrument_sha256"]
+        == hashlib.sha256(
+            json.dumps(shape["instrument"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+    )
+    assert shape["code_rev"] is None or re.fullmatch(r"[0-9a-f]{12}", shape["code_rev"])
+
+
+def test_the_cost_payload_publishes_the_shape_the_band_and_the_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every number in this payload has to name the store and the band it belongs to."""
+    home = _payload_home(tmp_path, monkeypatch, complete=False)
+
+    payload = parity.run(home, queries=1, repeats=1)
+
+    _assert_blocks(payload, rows=_ROWS)
+
+
+def test_the_stage_payload_publishes_the_same_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The decomposition is the payload the record transcribes, so it carries them too."""
+    home = _payload_home(tmp_path, monkeypatch, complete=True)
+
+    record = stages.run(home, queries=1, repeats=1)
+
+    _assert_blocks(record, rows=_ROWS)
+
+
+def test_the_parity_payload_publishes_the_same_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R32.1: a payload that cannot say which store it compared is not valid."""
+    _boot(tmp_path, monkeypatch, padded=True)
+    _shield_config(monkeypatch)
+
+    record = parity.run_parity(tmp_path, queries=3)
+
+    _assert_blocks(record, rows=_ROWS)
+
+
+def test_the_commit_pair_is_one_build_and_a_second_build_never_pairs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The two-build probe: the published reading is the last build's, so the pair is too.
+
+    The driver overwrites its published commit on every build, and the log prints
+    MiB whole, so a pair only belongs to the published reading when its "after"
+    reading is that one. Taking the first pair publishes a marginal across two
+    builds (255.2 where the last build's own marginal is 111.2).
+    """
+    stores = _FakeStores({"path": "split", "band_commit_mib": 1061.2, "band_rows": 12})
+    two = {"pairs": [(806.0, 909.0), (950.0, 1061.0)]}
+
+    with caplog.at_level("WARNING", logger="mnemoseed_local.eval.read_path_parity"):
+        index = parity.index_block(stores, commit=two)
+
+    assert index["commit_builds"] == 2
+    assert index["commit_pair_matched"] is True
+    assert index["commit_before_mib"] == 950.0
+    assert index["marginal_commit_mib"] == 111.2
+    assert index["marginal_commit_mib"] != round(1061.2 - 806.0, 1)
+    assert caplog.records == []
+
+
+def test_a_published_commit_no_build_matches_is_named_not_silent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A pair across two builds must never be published, and the gap is disclosed."""
+    stores = _FakeStores({"path": "split", "band_commit_mib": 1200.0, "band_rows": 12})
+
+    with caplog.at_level("WARNING", logger="mnemoseed_local.eval.read_path_parity"):
+        index = parity.index_block(stores, commit={"pairs": [(806.0, 909.0)]})
+
+    assert index["commit_pair_matched"] is False
+    assert index["commit_before_mib"] is None
+    assert index["marginal_commit_mib"] is None
+    assert "none of the 1 face build" in str(index["commit_pair_note"])
+    assert any("commit pair" in record.message for record in caplog.records)
+
+
+def test_a_window_that_logged_no_build_says_so(caplog: pytest.LogCaptureFixture) -> None:
+    """No build inside the window is a disclosure, never a silent ``None`` pair."""
+    stores = _FakeStores({"path": "split", "band_commit_mib": 908.6, "band_rows": 12})
+
+    with caplog.at_level("WARNING", logger="mnemoseed_local.eval.read_path_parity"):
+        index = parity.index_block(stores, commit={"pairs": []})
+
+    assert index["commit_builds"] == 0
+    assert index["commit_pair_matched"] is False
+    assert index["commit_before_mib"] is None
+    assert index["marginal_commit_mib"] is None
+    assert "no face build landed inside the window" in str(index["commit_pair_note"])
+    assert any("commit pair" in record.message for record in caplog.records)
+
+
+def test_the_shape_block_flips_to_compacted_after_a_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``compacted`` is read from the store, not asserted by the run."""
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+
+    before = parity.shape_block(driver, rows=_ROWS)
+    assert before["fragments"] == _ROWS  # one fragment per commit
+    assert before["compacted"] is False
+
+    driver._table.optimize()  # noqa: SLF001 - the compaction the record describes
+    driver._table = driver._db.open_table(driver.table_name)  # noqa: SLF001
+
+    after = parity.shape_block(driver, rows=_ROWS)
+    assert after["fragments"] == 1
+    assert after["compacted"] is True
+    assert after["pre"] is None  # nothing to compare a lone reading with
+
+
+def test_the_fence_names_a_shape_that_compacted_during_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The defect this pins: a store read only at the end hides a mid-run compaction."""
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    pre = parity.fence_facts(driver, rows=_ROWS, change_seq=parity.change_seq_of(stores))
+    assert pre["fragments"] == _ROWS
+
+    driver._table.optimize()  # noqa: SLF001 - maintenance under a running measurement
+    driver._table = driver._db.open_table(driver.table_name)  # noqa: SLF001
+
+    block = parity.shape_block(driver, rows=_ROWS, pre=pre)
+
+    assert block["compacted"] is True
+    assert block["pre"]["fragments"] == _ROWS
+    assert {"fragments", "live_bytes"} <= set(block["changed_during_run"])
+    assert "rows" not in block["changed_during_run"]
+
+
+def test_the_fence_names_a_score_write_during_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The score counter is the fence's other half: a weight write moves it."""
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    pre = parity.fence_facts(driver, rows=_ROWS, change_seq=parity.change_seq_of(stores))
+
+    stores.scores.record_new([ScoreUpdate(chunk_id="c9", decay_weight=1.0, last_reinforced=1.0)])
+
+    block = parity.shape_block(driver, rows=_ROWS, pre=pre, change_seq=parity.change_seq_of(stores))
+
+    assert block["changed_during_run"] == ["change_seq"]
+
+
+def test_the_fingerprint_moves_when_a_measurement_constant_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A static version string cannot separate two revisions; the constants can."""
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    base = parity.shape_block(driver, rows=_ROWS)
+
+    monkeypatch.setattr(vector_face, "_DENSE_SELECTION_SHARE", 0.5)
+    moved = parity.shape_block(driver, rows=_ROWS)
+
+    assert base["instrument"]["dense_selection_share"] != 0.5
+    assert moved["instrument"]["dense_selection_share"] == 0.5
+    assert moved["instrument_sha256"] != base["instrument_sha256"]
+    assert moved["code_rev"] == base["code_rev"]
+
+
+def _checkout_metadata_rev(root: Path) -> str | None:
+    """The revision a checkout's git metadata records, resolved here independently.
+
+    The instrument reads this itself, so the oracle resolves it the same way from
+    the same files rather than asking a git binary what it thinks.
+    """
+    marker = root / ".git"
+    if marker.is_dir():
+        git_dir = marker
+    elif marker.is_file():
+        pointer = next(
+            (
+                line.split("gitdir:", 1)[1].strip()
+                for line in marker.read_text(encoding="utf-8").splitlines()
+                if "gitdir:" in line
+            ),
+            None,
+        )
+        if pointer is None:
+            return None
+        git_dir = Path(pointer)
+        if not git_dir.is_absolute():
+            git_dir = (root / pointer).resolve()
+    else:
+        return None
+    head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    if not head.startswith("ref: "):
+        return head[:12] or None
+    ref = head.removeprefix("ref: ").strip()
+    shared = git_dir
+    commondir = git_dir / "commondir"
+    if commondir.is_file():
+        pointer = commondir.read_text(encoding="utf-8").strip()
+        shared = Path(pointer) if Path(pointer).is_absolute() else (git_dir / pointer).resolve()
+    for base in (git_dir, shared):
+        candidate = base / ref
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip()[:12] or None
+    packed = shared / "packed-refs"
+    if not packed.is_file():
+        return None
+    for line in packed.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == ref:
+            return parts[0][:12]
+    return None
+
+
+def test_the_code_revision_is_the_head_the_checkout_records() -> None:
+    """The fingerprint's only field naming the code has to be the real revision.
+
+    A function that answered ``None`` everywhere would leave a payload claiming
+    an installed distribution while it measured from a checkout, and nothing else
+    in the record would notice.
+    """
+    checkout = parity._checkout_root(Path(parity.__file__).resolve())  # noqa: SLF001
+    assert checkout is not None
+    expected = _checkout_metadata_rev(checkout)
+    if expected is None:
+        pytest.skip("this tree carries no readable git metadata (an installed distribution)")
+
+    rev = parity.code_rev()
+
+    assert rev is not None, "readable metadata must never read back as None"
+    assert re.fullmatch(r"[0-9a-f]{12}", rev), rev
+    assert rev == expected
+
+
+def test_the_git_metadata_plumbing_reads_every_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each git layout the resolver claims to handle, with a fixed expected answer."""
+    first = "1111111111111111111111111111111111111111"
+    second = "2222222222222222222222222222222222222222"
+    loose = tmp_path / "loose"
+    (loose / ".git" / "refs" / "heads").mkdir(parents=True)
+    (loose / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (loose / ".git" / "refs" / "heads" / "main").write_text(f"{first}\n", encoding="utf-8")
+
+    packed = tmp_path / "packed"
+    (packed / ".git").mkdir(parents=True)
+    (packed / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (packed / ".git" / "packed-refs").write_text(
+        f"# pack-refs with: peeled fully-peeled sorted\n{second} refs/heads/main\n", encoding="utf-8"
+    )
+
+    detached = tmp_path / "detached"
+    (detached / ".git").mkdir(parents=True)
+    (detached / ".git" / "HEAD").write_text(f"{second}\n", encoding="utf-8")
+
+    main = tmp_path / "main"
+    git_dir = main / ".git" / "worktrees" / "batch"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/batch\n", encoding="utf-8")
+    (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (main / ".git" / "refs" / "heads").mkdir(parents=True)
+    (main / ".git" / "refs" / "heads" / "batch").write_text(f"{first}\n", encoding="utf-8")
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {git_dir.as_posix()}\n", encoding="utf-8")
+
+    bare = tmp_path / "bare"
+    bare.mkdir()
+
+    expected = {
+        loose: first[:12],
+        packed: second[:12],  # the ref is only in packed-refs
+        detached: second[:12],  # a detached HEAD is already the revision
+        worktree: first[:12],  # HEAD in the worktree's gitdir, ref in the shared one
+        bare: None,  # no metadata at all is the one honest ``None``
+    }
+    for root, rev in expected.items():
+        monkeypatch.setattr(parity, "_checkout_root", lambda start, root=root: root)  # noqa: SLF001
+        assert parity.code_rev() == rev, root.name
