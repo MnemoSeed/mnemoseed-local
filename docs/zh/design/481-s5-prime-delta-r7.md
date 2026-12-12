@@ -39,7 +39,7 @@
 
 **3. ≥1,000,000 行合成**：v1 的触发点。
 - **内存底账**：`_build_face` 把每页 Arrow 缓冲以零拷贝视图留在 `entries`，最后才分配容量矩阵 ⇒ 峰值 ≈ 页缓冲 3.81 GiB + 容量矩阵 4.20 GiB + 1M 行 Python 对象 0.4–0.6 GiB ≈ **8.5–9 GiB 空闲物理内存**（不是 4.3 GB）+ 4.3 GiB 磁盘。
-- **跑前记录 `free_physical`/`free_commit`；低于 12 GiB 直接 `UNREACHABLE-DECLARED` 并写实测读数；不得缩小形状代替**（300k 不能顶 1M）。
+- **构造前**记录 `free_physical`/`free_commit`（不达标即**不构造**，不是跑完再记）；低于 12 GiB 直接 `UNREACHABLE-DECLARED` 并写实测读数；不得缩小形状代替（300k 不能顶 1M）。
 
 **合成替身的等价条件（缺一条，替身不成立）**：
 1. `rows == count_rows == len(face)` = 1,000,000（无 tombstone）；
@@ -67,10 +67,10 @@
 
 结论行**必须带 `shape-scope`**：
 
-- 真实语料（21,894）：条件 1 差 46×、**条件 3 不满足**、条件 2 满足（今日约 5 µs/row ≫ 1.0）⇒ **不触发**，`shape-scope=product-shape`。
+- 真实语料（21,894）：条件 1 差 46×（算术，不受测量影响）；**条件 3 与条件 2 是跑前预测，实测后覆盖**（`5 µs/row` 出自 r3 的 108.82，属 R29 禁止混用的继承值；compacted 重测后条件 3 可能翻成满足——r1 的 255.5–278.4 就在 250 附近）⇒ 预期**不触发**，`shape-scope=product-shape`。
 - 1M 合成：三条在**构造上**必真 ⇒ `shape-scope=synthetic-only`，**不是产品结论**。
 - **`3.0 GiB` 支在 1M 由条件 1 蕴含**（1M×4.3 KiB/行 ≈ 4.3 GiB），零独立证据；有效区间只在 ~730k–1M。真正的绑定条件是 store p50。
-- 补一行 `RECOMPUTED`：按本片实测 µs/row 反解「store p50 触到 250 ms 需要多少行」，把「差多少」变成一个数。
+- **`RECOMPUTED` 的穿线行数必须按段合成**：常量段（hydrate/gate/fuse，取本片实测值原样保留）+ 行线性段（`stages.admit` / `stages.score_join` / `stages.face_rank` 的 µs/row）解 `常量 + µs/row × N = 250 ms`；**禁止**用总 p50 / rows 直除（那会把常量摊掉，本机实测约 1.9× 偏小）。该数字标 `PROJECTED-from-<shape>:row-linear-stages-only`（形状附录用 R28 的六条等价条件），**只能出现在输入表、不得出现在结论行**；1M 判 `UNREACHABLE-DECLARED` 时这是唯一允许的 1M 侧数字，不得另有裸外推值。
 
 **v1 §2:21 的运行期条款**（启动时决定、滞回 3 样本×1.25 / 驻留 7 天 / 0.8× 退出、每日重采样、INFO 一次 + 上 `/healthz`、配置变更重启 3 样本）**在本片不实现、在 v1 §5 无归属切片、在仓库无实现**；本片**不宣称**其满足。若 owner 需要，另开切片并带设计门（含滞回样本持久化面与 3 样本重置）。
 
@@ -79,11 +79,12 @@
 - **不新开第二套测量代码**；预先授权两件**纯增**动作（不改 `run()` 签名与 10 个导入名）：① 报告加 `shape{...}` 与 `index{...}` 键（从 `stores.index_state` 读，不新增计时）；② 逐段归因走既有 `read_path_stages`。
 - **形状稳定栅栏**：**不启动 daemon** 读 `/healthz`（会起 `MaintenanceLoop` 并 `optimize`，`decay.enabled=True` 会移权重）。只在 eval 进程内读 `stores.index_state`；跑前跑后 fragments/tombstones/live 行/`change_seq` 必须一致，否则记录作废。
 - **逐形状模式**：真实 21.9k = cost（+ 可选 parity）；170k = cost + stages；**1M = cost + stages，不跑 parity**（分支等价已在 S5g 真实规模上结清）。默认 `--queries 24 --repeats 5`。
-- baseline 只读（含新增文件摘要）；副本、快照、合成形状跑完删除，峰值磁盘与耗时如实记录。
+- baseline 只读（含新增文件摘要）；**`--home` 落在仓库 `eval/` 树（含 linked worktree 解析到的主 checkout）即由既有守卫直接拒绝**。副本、快照、合成形状跑完删除，峰值磁盘与耗时如实记录。
+- **证据耐久**：每个形状的 cost/stages JSON 必须把聚合值（store p50 / e2e p50 / 逐段 p50 / `us_per_row` / band 各量 / `shape{}`）与 **run 间 spread 转写进本文件**；`/eval/` 被 gitignore，工件不进仓，**不得让 CLOSABLE 依赖仓库外的临时文件**。
 
 ## R32 — oracle（可判红）
 
 1. **形状自证**：每份 payload 必须独立回答「这是哪个形状」；缺 `shape{}` 即无效。
-2. **噪声与规模律**：每形状报 **≥5 个独立进程**的 run 间 p50 spread（max−min），这就是「仪器噪声」的定义。规模律**只**在同一生成器的合成族内、**逐段**判：行线性段（admit / score_join / matvec）的 µs/row 差 ≤ `max(spread, 5%)`；超出即**报告并归因**（碎片数 / 准入占比 / 段占比），**禁止取平均、禁止只发总 p50 的「定律」**。
+2. **噪声与规模律**：每形状报 **≥5 个独立进程**的 run 间 p50 spread（max−min），这就是「仪器噪声」的定义。规模律**只**在同一生成器的合成族内、**逐段**判：行线性段（`stages.admit` / `stages.score_join` / `stages.face_rank`；带内 matvec 计时是 `matmul_p50_ms`）的 µs/row 差 ≤ `max(spread, 5%)`；超出即**报告并归因**（碎片数 / 准入占比 / 段占比），**禁止取平均、禁止只发总 p50 的「定律」**。
 3. **Baseline 只读**：前后摘要一致（S5g 已有该 oracle，本片复用）。
 4. **不可达即声明**：1M 跑不动必须留失败原因与前置读数，禁止静默省略、禁止缩小形状代替。
