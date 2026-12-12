@@ -102,7 +102,7 @@
 - **compaction**（MEASURED）：fragments **1,661 → 1**、tombstones **129,194 → 0**、live **1,090,539,089 → 160,337,448 B**（1,040.0 → 152.9 MiB）；rows 与 `ids_sha256 577ecc80…03b4` 内容不变。
 - **成本**（MEASURED，5 进程 p50 / spread）：store p50 **123.71 ms / 4.70（3.8%）**、e2e p50 **508.15 ms / 12.06（2.4%）**、`us_per_row_store_search` **5.650 / 0.214（3.8%）**、matmul 5.18 ms、face build 0.388 s / 94.1 MiB。
 - **逐段**（MEASURED，5 进程 p50）：face_check 0.00 / admit 4.11 / face_rank 23.52 / score_join 5.82 / gate 16.85 / hydrate 55.41 / fuse 6.42 / **total 122.56（spread 6.94，5.7%）**；admitted 21,209、gated 10,459（49.31%）、hits 20、fidelity 120/0 mismatch。
-- **band**（MEASURED）：`band_rows 21,894`、`band_bytes 94.46 MiB`、`band_build_us_per_row 17.167`、`band_commit_mib 908.6`、`commit_before_mib 806.0`、**marginal 103.5 MiB**、lag 0、identity match、path split。
+- **band**（MEASURED）：`band_rows 21,894`、`band_bytes 94.46 MiB`、`band_build_us_per_row 17.167`、`band_commit_mib 908.6`、`commit_before_mib 806.0`、**marginal 102.6 MiB**（= after − before；stages 臂 896.5 − 793.0 = **103.5**）、lag 0、identity match、path split。
 - **`admitted / band_rows = 96.87%`**（MEASURED）。
 - **结论**：C1 21,894 vs 1,000,000 **不满足（45.7×）**；C2 5.65 µs/row vs ≥1.0 **满足**；C3 123.71 ms vs ≥250 **不满足（2.02×）**；C4 0.887 GiB vs ≥3.0 **不满足** ⇒ **ANN 未触发**。
 
@@ -111,7 +111,7 @@
 - **六条等价条件全 MEASURED**：rows 170,000；静态准入 **96.87%**（gate 78,833/164,681 = 47.87% vs 真实 49.31%）；**1 fragment / 0 tombstone**；score_rows 170,000 + `dataset_id 210d3d87…` 与 marker 一致；dim 1024 + `models/bge-m3`；探针与真实语料**不共享**。
 - **成本**（MEASURED，5 进程 p50 / spread）：store p50 **897.94 ms / 161.05（18.0%）**、e2e **1109.94 ms**、`us_per_row_store_search` **5.282 / 0.947（17.9%）**、matmul 35.97 ms（7.8× 行数 → 6.9× 成本）、face build 3.851 s / 730.5 MiB。
 - **逐段**（MEASURED）：admit 52.97 / face_rank 382.84 / score_join 103.75 / gate 201.51 / hydrate 42.00 / fuse 1.26 / **total 848.91（spread 12.03，1.4%）**；admitted 164,681、gated 78,833、hits 20。
-- **band**（MEASURED）：`band_rows 170,000`、`band_bytes 733.5 MiB`（**独立复现 S5d 的同形 733.5 MiB**，故 S5d 该值 `SUPERSEDED-BY-481-s5h:synth-170k`）、`band_build_us_per_row 22.239`、`band_commit_mib 2,904.9`、`commit_before_mib 2,114`、**marginal 792.2 MiB**、lag 0、identity match。
+- **band**（MEASURED）：`band_rows 170,000`、`band_bytes 733.5 MiB`（**独立复现 S5d 的同形 733.5 MiB**，故 S5d 该值 `SUPERSEDED-BY-481-s5h:synth-170k`）、`band_build_us_per_row 22.239`、`band_commit_mib 2,904.9`、`commit_before_mib 2,114`、**marginal 790.9 MiB**（stages 臂 2891.0 − 2099 = **792.0**）、lag 0、identity match。
 - **结论**：C1 170,000 **不满足**；C2 5.282 **满足**；C3 897.94 ms **满足（3.6×）**；C4 2.837 GiB vs 3.0 **差 5.4%** ⇒ **ANN 未触发**——**绑定条件是行数，不是 p50 门槛**。
 - S5d 的 `select` 37.2 ms / `rank` 401 ms **不引用**（R28 禁止与 store p50 并排）。
 
@@ -120,6 +120,8 @@
 - **`UNREACHABLE-DECLARED`**：构造前三次读数 free_physical **8.310 / 6.324 / 6.707 GiB**（门槛 12 GiB，记录自身下限 8.5–9 GiB），均不达标 ⇒ **未构造、未用 300k 顶替、未部分构造**。
 - **唯一允许的 1M 侧数字**（输入表）：`PROJECTED-from-synth170k:row-linear-stages-only` = 常量段 244.77 ms（gate+hydrate+fuse）+ 3.1739 µs/row × 1e6 ⇒ **store p50 ≈ 3,418.7 ms**；若 gate 按可测的行线性处理则为 **4,402.5 ms**。**两个分档都必须给出**（见 R30 口径更正），且 250 ms 的穿线解在此二分下退化（1,648 行 / 47,426 行），不作为结论。
 
+
+**边际提交的舍入口径（2026-12-12 QA 复核）**：`commit_before_mib` 来自驱动的 `%.0f` 日志行（**整数**），而 `band_commit_mib` 是 1 位小数，因此 `marginal = after − before` 必然带 **±0.5 MiB** 的舍入，且**每对必须用同一 arm 的两个数**（cost 对 cost、stages 对 stages）。先前记录把 stages 臂的 103.5 写进了 cost 行、把 792.2 写进了 170k cost 行——已按上式改正。
 ### 本片未覆盖（如实）
 
 - **21,894 uncompacted 未跑**：契约把「能重测的具名形状」列为四条，本片只跑了 compacted；uncompacted 需一次新副本 + 78 s 迁移。**不贴 INHERITED**，标 `NOT-RUN-IN-S5H`，待 owner 决定是否补（一次副本的量）。
