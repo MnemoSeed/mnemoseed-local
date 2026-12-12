@@ -45,7 +45,9 @@ from mnemoseed_local.eval.read_path_parity import (
     _TOP_K,
     _stats,
     _write_config,
+    change_seq_of,
     face_build_commit,
+    fence_facts,
     index_block,
     pin_config_home,
     refuse_installed_home,
@@ -390,6 +392,7 @@ def _run_pinned(home: Path, *, queries: int, repeats: int, expect_rows: int | No
     if corpus["seed_state"] != "complete":
         raise RuntimeError(f"the score store of {home} is not complete (seed_state={corpus['seed_state']!r})")
 
+    pre = fence_facts(driver, rows=rows, change_seq=change_seq_of(stores))
     started = time.perf_counter()
     with face_build_commit() as commit:
         driver.select_recall_path(RECALL_PATH_SPLIT)
@@ -415,7 +418,7 @@ def _run_pinned(home: Path, *, queries: int, repeats: int, expect_rows: int | No
         }
     )
     # Read before the stores close: a closed score store cannot answer its lag.
-    record["shape"] = shape_block(driver, rows=rows)
+    record["shape"] = shape_block(driver, rows=rows, pre=pre, change_seq=change_seq_of(stores))
     record["index"] = index_block(stores, commit=commit)
     record["verdict"] = _verdict(record)
     record["disclosures"] = list(_DISCLOSURES)
@@ -446,6 +449,13 @@ _DISCLOSURES: tuple[str, ...] = (
     "daemon's boot markers (a copy does by construction) is measured with a warning. It touches no "
     "store: the write side is not exercised, so no recall reinforces its hits and the weights do "
     "not move between repeats. Never port 7788.",
+    "shape{} is read twice, before the face build and after the last sample: pre and the flat block "
+    "are the same readings taken at those two instants, and changed_during_run names every fence "
+    "fact that moved between them, so a store that compacted or took a weight under the run is "
+    "visible in the payload rather than inferred. The commit pair published is the one build whose "
+    "after reading is the published band_commit_mib (the driver prints MiB whole, so the match "
+    "allows that rounding); a window that logged no build, or whose published reading no logged "
+    "build ended with, is published with commit_pair_note and a warning instead of a pair.",
 )
 
 

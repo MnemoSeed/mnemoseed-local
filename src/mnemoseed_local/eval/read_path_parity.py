@@ -39,7 +39,7 @@ import re
 import statistics
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -201,17 +201,16 @@ def select_probes(stores: Any, queries: int, *, page_limit: int = 4000) -> list[
 
 # --------------------------------------------------------- report blocks
 
-#: The instrument constants a number in a report is only valid under.
-_INSTRUMENT_CONSTANTS: dict[str, Any] = {
-    "profile_id": "default",
-    "min_decay": _MIN_DECAY,
-    "pin_min_decay": _PIN_MIN_DECAY,
-    "top_k": _TOP_K,
-}
+#: The facts R31's shape fence compares: a store that moved while it was measured
+#: moves at least one of them.
+_FENCE_FIELDS: tuple[str, ...] = ("rows", "fragments", "tombstones", "live_bytes", "change_seq")
 
-#: The driver that logs its face build, and the line it prints around it.
+#: The driver that logs its face build, and the line it prints around it. The
+#: readings are printed in whole MiB, so a pair is matched to the published
+#: reading within that rounding rather than for equality.
 _FACE_BUILD_LOGGER = "mnemoseed_local.storage.drivers.lancedb_embedded"
 _COMMIT_PAIR = re.compile(r"process commit (n/a|[\d.]+) -> (n/a|[\d.]+) MB")
+_COMMIT_ROUNDING_MIB = 0.5
 
 
 def _mib(reading: str) -> float | None:
@@ -219,37 +218,102 @@ def _mib(reading: str) -> float | None:
     return None if reading == "n/a" else round(float(reading), 1)
 
 
-@contextmanager
-def face_build_commit() -> Iterator[dict[str, float | None]]:
-    """The private commit on both sides of the face build, read from its log.
+def instrument_constants() -> dict[str, Any]:
+    """The constants a reported number is only valid under.
 
-    The driver takes both readings around its one build and prints them, so
-    reading them back costs nothing and cannot disagree with what it printed.
-    The first build in the process is the one published.
+    The admission floor, the probe window and the band's own build headroom
+    decide what is measured, so they are part of the fingerprint. They are read
+    at call time: a payload measured after one of them moved must not claim the
+    value it was not measured under.
     """
-    commit: dict[str, float | None] = {"commit_before_mib": None, "commit_after_mib": None}
-    captured: list[bool] = []
+    from mnemoseed_local.storage.vector_face import _BUILD_HEADROOM, _DENSE_SELECTION_SHARE
 
-    class _Capture(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            if captured:
-                return
-            match = _COMMIT_PAIR.search(record.getMessage())
-            if match is not None:
-                captured.append(True)
-                commit["commit_before_mib"] = _mib(match.group(1))
-                commit["commit_after_mib"] = _mib(match.group(2))
+    return {
+        "profile_id": "default",
+        "min_decay": _MIN_DECAY,
+        "pin_min_decay": _PIN_MIN_DECAY,
+        "top_k": _TOP_K,
+        "dense_selection_share": _DENSE_SELECTION_SHARE,
+        "build_headroom": _BUILD_HEADROOM,
+    }
 
-    target = logging.getLogger(_FACE_BUILD_LOGGER)
-    handler = _Capture()
-    previous_level = target.level
-    target.addHandler(handler)
-    target.setLevel(logging.INFO)
+
+def _constants_digest(constants: Mapping[str, Any]) -> str:
+    """A short digest of the instrument constants, recomputable from the payload."""
+    payload = json.dumps(dict(constants), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _git_dir(checkout: Path) -> Path | None:
+    """The directory holding ``checkout``'s git metadata (its own, when linked)."""
+    marker = checkout / ".git"
+    if marker.is_dir():
+        return marker
+    if not marker.is_file():
+        return None
     try:
-        yield commit
-    finally:
-        target.removeHandler(handler)
-        target.setLevel(previous_level)
+        text = marker.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    pointer = next(
+        (line.split("gitdir:", 1)[1].strip() for line in text.splitlines() if "gitdir:" in line), None
+    )
+    if not pointer:
+        return None
+    path = Path(pointer)
+    return path if path.is_absolute() else (checkout / pointer).resolve()
+
+
+def _shared_git_dir(git_dir: Path) -> Path:
+    """The directory a linked worktree shares its refs with."""
+    marker = git_dir / "commondir"
+    if not marker.is_file():
+        return git_dir
+    try:
+        pointer = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        return git_dir
+    path = Path(pointer)
+    return path if path.is_absolute() else (git_dir / pointer).resolve()
+
+
+def code_rev() -> str | None:
+    """The short revision of the code a payload measured, from git's own metadata.
+
+    Read from the repository, so the fingerprint survives without a git binary: a
+    linked worktree keeps its ``HEAD`` in its own git directory and shares its
+    refs with the checkout it points at, and a detached ``HEAD`` is already the
+    revision. ``None`` when the tree carries no readable metadata (an installed
+    wheel), which the payload then states instead of guessing.
+    """
+    checkout = _checkout_root(Path(__file__).resolve())
+    git_dir = _git_dir(checkout) if checkout is not None else None
+    if git_dir is None:
+        return None
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not head.startswith("ref: "):
+        return head[:12] or None
+    ref = head.removeprefix("ref: ").strip()
+    for base in (git_dir, _shared_git_dir(git_dir)):
+        candidate = base / ref
+        if candidate.is_file():
+            try:
+                return candidate.read_text(encoding="utf-8").strip()[:12] or None
+            except OSError:
+                return None
+    packed = _shared_git_dir(git_dir) / "packed-refs"
+    try:
+        lines = packed.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == ref:
+            return parts[0][:12]
+    return None
 
 
 def _package_version() -> str | None:
@@ -262,43 +326,142 @@ def _package_version() -> str | None:
         return None
 
 
-def shape_block(driver: Any, *, rows: int) -> dict[str, Any]:
-    """Which store a payload measured, from the dataset's own metadata.
+@contextmanager
+def face_build_commit() -> Iterator[dict[str, Any]]:
+    """Every private-commit pair the face build logged inside the window.
 
-    A report that does not say whether it measured one fragment or 1,661 is not
-    comparable to any other report; every field here is the store's own answer,
-    read after the measurement and never timed.
+    The driver prints one pair around every build it completes, so reading them
+    back costs nothing and cannot disagree with what it printed. It also
+    overwrites its published commit on every build, so the window keeps all of
+    them and ``index_block`` publishes the pair that produced the published
+    reading. A window that logged none is published as such, never as a silent
+    pair of ``None``s.
+    """
+    capture: dict[str, Any] = {"pairs": []}
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            match = _COMMIT_PAIR.search(record.getMessage())
+            if match is not None:
+                capture["pairs"].append((_mib(match.group(1)), _mib(match.group(2))))
+
+    target = logging.getLogger(_FACE_BUILD_LOGGER)
+    handler = _Capture()
+    previous_level = target.level
+    target.addHandler(handler)
+    target.setLevel(logging.INFO)
+    try:
+        yield capture
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(previous_level)
+
+
+def change_seq_of(stores: Any) -> int | None:
+    """The score store's change counter, or ``None`` when the store cannot say."""
+    try:
+        return int(stores.scores.change_seq())
+    except Exception:
+        return None
+
+
+def fence_facts(driver: Any, *, rows: int, change_seq: int | None = None) -> dict[str, Any]:
+    """The shape fence's readings, taken at one instant.
+
+    Every field is the store's own answer: the two reads exist to be compared, so
+    none of them may be a value this process remembered from another moment.
     """
     measure = driver.measure_maintenance()
-    fragments = measure.live_fragments
     return {
         "rows": rows,
-        "dim": int(driver.dimensions),
-        "fragments": fragments,
+        "fragments": measure.live_fragments,
         "tombstones": measure.live_deleted_rows,
-        "compacted": None if fragments is None else fragments == 1,
         "live_bytes": measure.live_bytes,
         "retained_versions": measure.retained_versions,
-        "instrument": dict(_INSTRUMENT_CONSTANTS),
+        "change_seq": change_seq,
+    }
+
+
+def shape_block(
+    driver: Any, *, rows: int, pre: Mapping[str, Any] | None = None, change_seq: int | None = None
+) -> dict[str, Any]:
+    """Which store a payload measured, before and after the run.
+
+    A report that does not say whether it measured one fragment or 1,661 is not
+    comparable to any other report, and a shape read only at the end cannot show
+    that the store stood still while it was measured. So the block publishes the
+    reading taken before the run alongside the one taken after it, and names
+    every fence fact that moved between the two.
+    """
+    post = fence_facts(driver, rows=rows, change_seq=change_seq)
+    instrument = instrument_constants()
+    fragments = post["fragments"]
+    return {
+        "rows": post["rows"],
+        "dim": int(driver.dimensions),
+        "fragments": fragments,
+        "tombstones": post["tombstones"],
+        "compacted": None if fragments is None else fragments == 1,
+        "live_bytes": post["live_bytes"],
+        "retained_versions": post["retained_versions"],
+        "change_seq": post["change_seq"],
+        "pre": None if pre is None else dict(pre),
+        "changed_during_run": (
+            None if pre is None else [name for name in _FENCE_FIELDS if pre.get(name) != post.get(name)]
+        ),
+        "instrument": instrument,
+        "instrument_sha256": _constants_digest(instrument),
+        "code_rev": code_rev(),
         "package_version": _package_version(),
     }
 
 
-def index_block(stores: Any, *, commit: dict[str, float | None]) -> dict[str, Any]:
-    """The band and identity the stores publish, with the commit the build started from.
+def _commit_pair_note(*, builds: int, matched: int | None) -> str:
+    """Say which build the published pair belongs to, or why there is none."""
+    if builds == 0:
+        return "no face build landed inside the window: the commit reading before it is absent"
+    if matched is None:
+        plural = "" if builds == 1 else "s"
+        return (
+            f"the published commit matches none of the {builds} face build{plural} logged in the"
+            " window: the pair is not one build's"
+        )
+    return f"the pair is the published build's: build {matched} of {builds} logged in the window"
 
-    The published ``band_commit_mib`` is the commit after the build; the log
-    carries the reading before it, which the driver does not publish. The two
-    agree on the "after" side by construction, so only the "before" reading is
-    added here and the marginal is derived from the published one.
+
+def index_block(stores: Any, *, commit: Mapping[str, Any]) -> dict[str, Any]:
+    """The band and identity the stores publish, with the one build they came from.
+
+    The driver overwrites its published commit on every build, so a before/after
+    pair belongs to one build only when its "after" reading is the published one;
+    the log prints whole MiB, so the match allows that rounding. A window that
+    logged no build, or whose published reading no logged build ended with, is
+    published as an unmatched pair with its note and a warning: a marginal across
+    two builds is not a marginal.
     """
     state = dict(stores.index_state)
-    before = commit.get("commit_before_mib")
     after = state.get("band_commit_mib")
+    pairs = list(commit.get("pairs") or ())
+    matched: int | None = None
+    if after is not None:
+        matched = next(
+            (
+                position
+                for position, pair in reversed(list(enumerate(pairs, start=1)))
+                if pair[1] is not None and abs(pair[1] - float(after)) <= _COMMIT_ROUNDING_MIB
+            ),
+            None,
+        )
+    before = None if matched is None else pairs[matched - 1][0]
+    state["commit_builds"] = len(pairs)
+    state["commit_pair_matched"] = matched is not None
+    state["commit_pair_note"] = _commit_pair_note(builds=len(pairs), matched=matched)
     state["commit_before_mib"] = before
     state["marginal_commit_mib"] = (
         None if before is None or after is None else round(float(after) - before, 1)
     )
+    if matched is None:
+        logger.warning("the commit pair is not one build's: %s", state["commit_pair_note"])
     return state
 
 
@@ -555,8 +718,10 @@ def _compare(stores: Any, resolved_uri: Path, home: Path, *, queries: int) -> di
     if corpus["score_columns_present"]:
         raise RuntimeError(f"{resolved_uri} is not the rebuilt shape: {corpus['score_columns_present']}")
 
+    pre = fence_facts(driver, rows=rows, change_seq=change_seq_of(stores))
     started = time.perf_counter()
-    driver.select_recall_path(RECALL_PATH_SPLIT)
+    with face_build_commit() as commit:
+        driver.select_recall_path(RECALL_PATH_SPLIT)
     face = driver.face
     if face is None:
         raise RuntimeError(f"the exact scan has no vector face on {home}: there is nothing to compare")
@@ -668,10 +833,16 @@ def _compare(stores: Any, resolved_uri: Path, home: Path, *, queries: int) -> di
             ],
         }
 
+    def described(payload: dict[str, Any]) -> dict[str, Any]:
+        """The payload with the store it came from: a number without it is not valid."""
+        payload["shape"] = shape_block(driver, rows=rows, pre=pre, change_seq=change_seq_of(stores))
+        payload["index"] = index_block(stores, commit=commit)
+        return payload
+
     if failures:
         # Reported before the gate counts: an admission difference explains a hit
         # count that moved, and the divergence is the answer that has to carry it.
-        print(json.dumps(record(gated=None), indent=2), file=sys.stderr)
+        print(json.dumps(described(record(gated=None)), indent=2), file=sys.stderr)
         raise RuntimeError("parity failed: " + "; ".join(failures))
 
     rank = DynamicRank.from_filter(chunk_filter)
@@ -690,7 +861,7 @@ def _compare(stores: Any, resolved_uri: Path, home: Path, *, queries: int) -> di
                 f"probe {index}: {len(banded[index])} hits against min({_TOP_K}, {admitted})"
                 " admitted by the gate"
             )
-    return record(gated)
+    return described(record(gated))
 
 
 def run(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
@@ -730,6 +901,7 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
         "table_version": int(driver._table.version),
     }
 
+    pre = fence_facts(driver, rows=rows, change_seq=change_seq_of(stores))
     started = time.perf_counter()
     with face_build_commit() as commit:
         driver.select_recall_path(RECALL_PATH_SPLIT)
@@ -788,7 +960,7 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
 
     # The blocks are read before the stores close: they are what this payload's
     # numbers belong to, and a closed score store cannot answer its lag.
-    report["shape"] = shape_block(driver, rows=rows)
+    report["shape"] = shape_block(driver, rows=rows, pre=pre, change_seq=change_seq_of(stores))
     report["index"] = index_block(stores, commit=commit)
     service.close()
     return report
