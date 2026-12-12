@@ -40,7 +40,12 @@ from mnemoseed_local.schema.stamp import (
 from mnemoseed_local.storage import vector_face
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import ChunkFilter, StaticAdmission
-from mnemoseed_local.storage.score_store import REBUILD_INTERVAL_S, ScoreStore, ScoreUpdate
+from mnemoseed_local.storage.score_store import (
+    REBUILD_INTERVAL_S,
+    ScoreStore,
+    ScoreUpdate,
+    quantize_decay,
+)
 from mnemoseed_local.storage.vector_face import (
     BAND_COLUMNS,
     BAND_VERSION,
@@ -509,7 +514,7 @@ def test_a_floor_seam_row_flips_when_the_copy_rebuilds(tmp_path: Path) -> None:
     assert _hits(store, chunk_filter) == []
 
     elapsed.at = REBUILD_INTERVAL_S
-    assert scores.get_many(["seam"])["seam"].decay_weight == pytest.approx(_FLOOR, abs=1e-7)
+    assert scores.get_many(["seam"])["seam"].decay_weight == quantize_decay(_SEAM_ON)
     assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == ["seam"]
 
 

@@ -203,25 +203,91 @@ def select_probes(stores: Any, queries: int, *, page_limit: int = 4000) -> list[
 #: The probe count the parity comparison uses: every probe is one comparison.
 _PARITY_PROBES = 120
 
-#: The repository tree this module ships inside.
+#: The eval tree of the checkout this module ships inside (a linked worktree when
+#: it is imported from one): the corpus copy source, never a home to measure.
 _REPO_EVAL_TREE = Path(__file__).resolve().parents[3] / "eval"
 
 
+def _checkout_root(start: Path) -> Path | None:
+    """The nearest directory at or above ``start`` that holds a ``.git`` entry."""
+    for candidate in (start, *start.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _linked_checkout_root(checkout: Path) -> Path | None:
+    """The main checkout a linked worktree's ``.git`` file points at.
+
+    ``.git`` is a directory in a main checkout and a file in a linked worktree,
+    and that file holds a ``gitdir:`` pointer into the main checkout's
+    ``.git/worktrees``. A pointer that does not name a worktree — an installed
+    tree, a lookalike, an unreadable file — resolves to ``None``, and the caller
+    keeps the single tree it already had rather than refusing everything.
+    """
+    marker = Path(checkout) / ".git"
+    if not marker.is_file():
+        return None
+    try:
+        text = marker.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    pointer = next(
+        (line.split("gitdir:", 1)[1].strip() for line in text.splitlines() if "gitdir:" in line), None
+    )
+    if not pointer:
+        return None
+    gitdir = Path(pointer)
+    if not gitdir.is_absolute():
+        gitdir = (Path(checkout) / gitdir).resolve()
+    if gitdir.parent.name != "worktrees" or gitdir.parent.parent.name != ".git":
+        return None
+    return gitdir.parent.parent.parent
+
+
+def repository_eval_trees() -> list[Path]:
+    """Every ``eval`` tree this module's repository owns, as resolved paths.
+
+    A linked worktree carries the repository's history without an ``eval``
+    directory of its own, so a guard that only looked at the tree the module sits
+    in would measure the main checkout's corpus through a path it never
+    recognized. Both trees are refused; a tree whose checkout cannot be resolved
+    contributes only itself.
+    """
+    anchor = Path(_REPO_EVAL_TREE)
+    trees = [anchor.resolve()]
+    checkout = _checkout_root(anchor.parent)
+    linked = _linked_checkout_root(checkout) if checkout is not None else None
+    if linked is not None:
+        trees.append((linked / "eval").resolve())
+    return trees
+
+
 def refuse_repository_corpus(home: Path) -> Path:
-    """Refuse a home inside the repository's own ``eval`` tree.
+    """Refuse a home inside the ``eval`` tree of this repository, in any checkout.
 
     The instruments rewrite the config of the home they measure, and the tree's
     corpus is the copy source every run starts from: measuring it would write into
     the baseline and publish numbers about a home that is not a copy.
     """
     resolved = Path(home).resolve()
-    eval_tree = Path(_REPO_EVAL_TREE).resolve()
-    if resolved == eval_tree or resolved.is_relative_to(eval_tree):
-        raise RuntimeError(
-            f"refusing to measure {resolved}: it is inside the repository's own eval tree,"
-            " whose corpus is the copy source; copy the home out of the tree first"
-        )
+    for eval_tree in repository_eval_trees():
+        if resolved == eval_tree or resolved.is_relative_to(eval_tree):
+            raise RuntimeError(
+                f"refusing to measure {resolved}: it is inside the repository's own eval tree"
+                f" ({eval_tree}), whose corpus is the copy source; copy the home out of the tree first"
+            )
     return resolved
+
+
+def refuse_unmeasurable_home(home: Path) -> Path:
+    """Refuse the installed runtime and the repository's own corpus, before any write.
+
+    Both refusals precede ``_write_config``: the write is what a wrong home would
+    damage, so nothing may be resolved or written until the home is proven to be a
+    copy.
+    """
+    return refuse_repository_corpus(refuse_installed_home(home))
 
 
 @contextmanager
@@ -281,43 +347,63 @@ def _gated_count(face: Any, ids: Sequence[str], dense: Any, rank: Any, weights: 
 
 
 def _first_id_divergence(banded: Sequence[str], scanned: Sequence[str]) -> dict[str, Any] | None:
-    """Where the two admission lists leave each other, or ``None`` when they agree."""
+    """Where the two admission lists leave each other, or ``None`` when they agree.
+
+    The shared prefix is compared first, so a dropped id is reported at the index
+    it went missing rather than at the end of the shorter list.
+    """
+    shared = min(len(banded), len(scanned))
+    for index in range(shared):
+        if banded[index] != scanned[index]:
+            return {"index": index, "banded": banded[index], "scanned": scanned[index]}
     if len(banded) != len(scanned):
-        shared = min(len(banded), len(scanned))
         return {
             "index": shared,
             "banded_ids": len(banded),
             "scanned_ids": len(scanned),
-            "banded": banded[shared : shared + 3],
-            "scanned": scanned[shared : shared + 3],
+            "banded": list(banded[shared : shared + 3]),
+            "scanned": list(scanned[shared : shared + 3]),
         }
-    for index, (left, right) in enumerate(zip(banded, scanned, strict=True)):
-        if left != right:
-            return {"index": index, "banded": left, "scanned": right}
     return None
 
 
 def _first_hit_divergence(banded: Sequence[list[Any]], scanned: Sequence[list[Any]]) -> dict[str, Any] | None:
-    """The first probe whose ids or scores differ, with both sides' first ids."""
-    for index, (left, right) in enumerate(zip(banded, scanned, strict=True)):
+    """The first probe whose hits or probe count differ, with both sides' numbers.
+
+    A count that differs is a divergence with a name, never a crash: the two
+    passes have to answer the same number of probes with the same number of hits,
+    and when they do not, which count moved is what the record has to say.
+    """
+    shared = min(len(banded), len(scanned))
+    for index in range(shared):
+        left, right = banded[index], scanned[index]
         if _hit_digest(left) == _hit_digest(right):
             continue
         return {
             "probe": index,
             "banded_sha256": _hit_digest(left),
             "scanned_sha256": _hit_digest(right),
+            "banded_count": len(left),
+            "scanned_count": len(right),
             "banded_hits": [hit.chunk.chunk_id for hit in left][:3],
             "scanned_hits": [hit.chunk.chunk_id for hit in right][:3],
             "banded_similarities": [hit.similarity for hit in left][:3],
             "scanned_similarities": [hit.similarity for hit in right][:3],
+        }
+    if len(banded) != len(scanned):
+        return {
+            "probe": shared,
+            "banded_probes": len(banded),
+            "scanned_probes": len(scanned),
+            "banded_counts": [len(hits) for hits in banded[shared : shared + 3]],
+            "scanned_counts": [len(hits) for hits in scanned[shared : shared + 3]],
         }
     return None
 
 
 def run_parity(home: Path, *, queries: int = _PARITY_PROBES) -> dict[str, Any]:
     """Compare the two admission branches over one corpus copy and return the record."""
-    home = refuse_installed_home(home)
-    home = refuse_repository_corpus(home)
+    home = refuse_unmeasurable_home(home)
     _write_config(home, RECALL_PATH_SPLIT)
     previous = pin_config_home(home)
     try:
@@ -329,15 +415,27 @@ def run_parity(home: Path, *, queries: int = _PARITY_PROBES) -> dict[str, Any]:
 def _parity_pinned(home: Path, *, queries: int) -> dict[str, Any]:
     """The comparison itself, with the config home already pinned to ``home``."""
     from mnemoseed_local.storage.factory import build_stores
-    from mnemoseed_local.storage.ports import ChunkFilter, DynamicRank, StaticAdmission
 
     config = config_module.load_config()
     resolved_uri = require_isolated(config, home)
     stores = build_stores(config)
-    driver = stores.vector.inner  # type: ignore[attr-defined]
-    scores = driver._scores  # type: ignore[attr-defined]
+    scores = stores.vector.inner._scores  # type: ignore[attr-defined]  # noqa: SLF001
     if scores is None:
         raise RuntimeError("the read path ranks on a score store and this home has none")
+    try:
+        return _compare(stores, resolved_uri, home, queries=queries)
+    finally:
+        # The score store owns the in-process copy and its pooled connections; the
+        # vector driver's close is an async no-op that owns no handle here.
+        scores.close()
+
+
+def _compare(stores: Any, resolved_uri: Path, home: Path, *, queries: int) -> dict[str, Any]:
+    """One comparison pass pair over the built stores."""
+    from mnemoseed_local.storage.ports import ChunkFilter, DynamicRank, StaticAdmission
+
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    scores = driver._scores  # type: ignore[attr-defined]
     rows = int(driver._table.count_rows())  # type: ignore[attr-defined]
     corpus = {
         "rows": rows,
@@ -361,7 +459,7 @@ def _parity_pinned(home: Path, *, queries: int) -> dict[str, Any]:
     probes = select_probes(stores, queries)
     if len(probes) != queries:
         raise RuntimeError(
-            f"the probe set is short: {len(probes)} of the {queries} probes the bar names"
+            f"the probe set is short: {len(probes)} of the {queries} probes the comparison uses"
             " (select_probes returns fewer when the first pages hold fewer long chunks)"
         )
     # Embedded once: both passes rank the same vectors, so an embedding difference
@@ -375,34 +473,32 @@ def _parity_pinned(home: Path, *, queries: int) -> dict[str, Any]:
     )
     admission = StaticAdmission.from_filter(chunk_filter)
 
+    failures_before = int(driver._band_failures)  # type: ignore[attr-defined]  # noqa: SLF001
     forced_began = time.perf_counter()
     scanned_ids = driver._admitted_ids(admission)  # type: ignore[attr-defined]
     forced = parity_pass(driver, embedded, chunk_filter, forced=True)
     forced_s = round(time.perf_counter() - forced_began, 3)
 
+    # The branch the banded pass will take, read with no override in force.
+    coverable = bool(driver._band_covers(admission))  # type: ignore[attr-defined]  # noqa: SLF001
     banded_began = time.perf_counter()
     banded_ids = [row.chunk_id for row in face.select(admission)]
     banded = parity_pass(driver, embedded, chunk_filter, forced=False)
     banded_s = round(time.perf_counter() - banded_began, 3)
+    failures_after = int(driver._band_failures)  # type: ignore[attr-defined]  # noqa: SLF001
 
-    if not scanned_ids:
-        raise RuntimeError(f"the admission set is empty on {resolved_uri}: the bar would be vacuous")
-    rank = DynamicRank.from_filter(chunk_filter)
-    weights = scores.get_many(scanned_ids)
-    if len(weights) != len(scanned_ids):
-        missing = len(scanned_ids) - len(weights)
+    if not coverable:
         raise RuntimeError(
-            f"the score store covers {len(weights)} of {len(scanned_ids)} admitted rows"
-            f" ({missing} missing): the bar needs every row"
+            "the band does not cover this admission, so both passes walk the scan:"
+            " the comparison would compare the scan with itself"
         )
-    gated = [_gated_count(face, scanned_ids, query.dense, rank, weights) for query in embedded]
-    for index, admitted in enumerate(gated):
-        expected = min(_TOP_K, admitted)
-        if expected < 1 or len(banded[index]) != expected:
-            raise RuntimeError(
-                f"probe {index}: {len(banded[index])} hits against min({_TOP_K}, {admitted})"
-                " admitted by the gate"
-            )
+    if failures_after != failures_before:
+        raise RuntimeError(
+            f"the band recorded {failures_after - failures_before} failure(s) during the comparison:"
+            " a pass that fell back to the scan is not the band's answer"
+        )
+    if not scanned_ids:
+        raise RuntimeError(f"the admission set is empty on {resolved_uri}: the comparison would be vacuous")
 
     digests = [_hit_digest(hits) for hits in banded]
     id_divergence = _first_id_divergence(banded_ids, scanned_ids)
@@ -417,52 +513,85 @@ def _parity_pinned(home: Path, *, queries: int) -> dict[str, Any]:
     elif hit_divergence is not None:
         failures.append(f"assertion 2: the hits differ at probe {hit_divergence['probe']}")
 
-    report: dict[str, Any] = {
-        "kind": "read-path-parity",
-        "home": str(home),
-        "vector_uri": str(resolved_uri),
-        "rows": rows,
-        "table_version": corpus["table_version"],
-        "corpus": corpus,
-        "probes": len(probes),
-        "probes_requested": queries,
-        "top_k": _TOP_K,
-        "admitted_ids": len(scanned_ids),
-        "admission": {
-            "banded": len(banded_ids),
-            "scanned": len(scanned_ids),
-            "agrees": id_divergence is None,
-            "first_divergence": id_divergence,
-        },
-        "hits": {
-            "min": min(len(hits) for hits in banded),
-            "max": max(len(hits) for hits in banded),
-            "gated_min": min(gated),
-            "gated_max": max(gated),
-        },
-        "digest": {
-            "aggregate_sha256": hashlib.sha256("\n".join(digests).encode("utf-8")).hexdigest(),
-            "per_probe": digests,
-            "first_divergence": hit_divergence,
-        },
-        "cost_s": {"forced": forced_s, "banded": banded_s, "total": round(time.perf_counter() - started, 3)},
-        "parity": {"ok": not failures, "failures": failures, "attribution": attribution},
-        "notes": [
-            "assertion 1 is the load-bearing one: the admitted id list, element for element and in order",
-            "assertion 2 is a wiring witness, not a second witness: both branches share steps 2-6,"
-            " so an equal id list entails equal hits",
-            "both passes read the store only: no recall, so no hit or served record moves the weights",
-        ],
-    }
+    def record(gated: list[int] | None) -> dict[str, Any]:
+        """The record; the gate counts are filled in once the comparison holds."""
+        return {
+            "kind": "read-path-parity",
+            "home": str(home),
+            "vector_uri": str(resolved_uri),
+            "rows": rows,
+            "table_version": corpus["table_version"],
+            "corpus": corpus,
+            "probes": len(probes),
+            "probes_requested": queries,
+            "top_k": _TOP_K,
+            "admitted_ids": len(scanned_ids),
+            "admission": {
+                "banded": len(banded_ids),
+                "scanned": len(scanned_ids),
+                "agrees": id_divergence is None,
+                "first_divergence": id_divergence,
+            },
+            "hits": {
+                "min": min(len(hits) for hits in banded),
+                "max": max(len(hits) for hits in banded),
+                "gated_min": min(gated) if gated is not None else None,
+                "gated_max": max(gated) if gated is not None else None,
+            },
+            "digest": {
+                "aggregate_sha256": hashlib.sha256("\n".join(digests).encode("utf-8")).hexdigest(),
+                "per_probe": digests,
+                "first_divergence": hit_divergence,
+            },
+            "cost_s": {
+                "forced": forced_s,
+                "banded": banded_s,
+                "total": round(time.perf_counter() - started, 3),
+            },
+            "branch": {
+                "forced_step_1": "projection scan: _band_covers overridden to False for the pass",
+                "banded_step_1": "band: face.select covered this admission",
+                "admission_coverable": coverable,
+                "band_failures_before": failures_before,
+                "band_failures_after": failures_after,
+            },
+            "parity": {"ok": not failures, "failures": failures, "attribution": attribution},
+            "notes": [
+                "assertion 1 is the load-bearing one: the admitted id list, element for element and in order",
+                "assertion 2 is a wiring witness, not a second witness: both branches share steps 2-6,"
+                " so an equal id list entails equal hits",
+                "both passes read the store only: no recall, so no hit or served record moves the weights",
+            ],
+        }
+
     if failures:
-        print(json.dumps(report, indent=2), file=sys.stderr)
+        # Reported before the gate counts: an admission difference explains a hit
+        # count that moved, and the divergence is the answer that has to carry it.
+        print(json.dumps(record(gated=None), indent=2), file=sys.stderr)
         raise RuntimeError("parity failed: " + "; ".join(failures))
-    return report
+
+    rank = DynamicRank.from_filter(chunk_filter)
+    weights = scores.get_many(scanned_ids)
+    if len(weights) != len(scanned_ids):
+        missing = len(scanned_ids) - len(weights)
+        raise RuntimeError(
+            f"the score store covers {len(weights)} of {len(scanned_ids)} admitted rows"
+            f" ({missing} missing): the comparison needs every row"
+        )
+    gated = [_gated_count(face, scanned_ids, query.dense, rank, weights) for query in embedded]
+    for index, admitted in enumerate(gated):
+        expected = min(_TOP_K, admitted)
+        if expected < 1 or len(banded[index]) != expected:
+            raise RuntimeError(
+                f"probe {index}: {len(banded[index])} hits against min({_TOP_K}, {admitted})"
+                " admitted by the gate"
+            )
+    return record(gated)
 
 
 def run(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
     """Measure the read path over one corpus copy and return the report."""
-    home = home.resolve()
+    home = refuse_unmeasurable_home(home)
     _write_config(home, RECALL_PATH_SPLIT)
     previous = pin_config_home(home)
     try:
@@ -571,6 +700,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     home = Path(args.home).resolve()
+    # Both modes write the home's config, so both are refused before anything does.
+    home = refuse_unmeasurable_home(home)
     if not (home / "chunks.lance").is_dir():
         parser.error(f"{home} carries no chunks.lance")
     report = (
