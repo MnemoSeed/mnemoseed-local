@@ -720,3 +720,119 @@ def test_the_fingerprint_moves_when_a_measurement_constant_moves(
     assert moved["instrument"]["dense_selection_share"] == 0.5
     assert moved["instrument_sha256"] != base["instrument_sha256"]
     assert moved["code_rev"] == base["code_rev"]
+
+
+def _checkout_metadata_rev(root: Path) -> str | None:
+    """The revision a checkout's git metadata records, resolved here independently.
+
+    The instrument reads this itself, so the oracle resolves it the same way from
+    the same files rather than asking a git binary what it thinks.
+    """
+    marker = root / ".git"
+    if marker.is_dir():
+        git_dir = marker
+    elif marker.is_file():
+        pointer = next(
+            (
+                line.split("gitdir:", 1)[1].strip()
+                for line in marker.read_text(encoding="utf-8").splitlines()
+                if "gitdir:" in line
+            ),
+            None,
+        )
+        if pointer is None:
+            return None
+        git_dir = Path(pointer)
+        if not git_dir.is_absolute():
+            git_dir = (root / pointer).resolve()
+    else:
+        return None
+    head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    if not head.startswith("ref: "):
+        return head[:12] or None
+    ref = head.removeprefix("ref: ").strip()
+    shared = git_dir
+    commondir = git_dir / "commondir"
+    if commondir.is_file():
+        pointer = commondir.read_text(encoding="utf-8").strip()
+        shared = Path(pointer) if Path(pointer).is_absolute() else (git_dir / pointer).resolve()
+    for base in (git_dir, shared):
+        candidate = base / ref
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip()[:12] or None
+    packed = shared / "packed-refs"
+    if not packed.is_file():
+        return None
+    for line in packed.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == ref:
+            return parts[0][:12]
+    return None
+
+
+def test_the_code_revision_is_the_head_the_checkout_records() -> None:
+    """The fingerprint's only field naming the code has to be the real revision.
+
+    A function that answered ``None`` everywhere would leave a payload claiming
+    an installed distribution while it measured from a checkout, and nothing else
+    in the record would notice.
+    """
+    checkout = parity._checkout_root(Path(parity.__file__).resolve())  # noqa: SLF001
+    assert checkout is not None
+    expected = _checkout_metadata_rev(checkout)
+    if expected is None:
+        pytest.skip("this tree carries no readable git metadata (an installed distribution)")
+
+    rev = parity.code_rev()
+
+    assert rev is not None, "readable metadata must never read back as None"
+    assert re.fullmatch(r"[0-9a-f]{12}", rev), rev
+    assert rev == expected
+
+
+def test_the_git_metadata_plumbing_reads_every_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each git layout the resolver claims to handle, with a fixed expected answer."""
+    first = "1111111111111111111111111111111111111111"
+    second = "2222222222222222222222222222222222222222"
+    loose = tmp_path / "loose"
+    (loose / ".git" / "refs" / "heads").mkdir(parents=True)
+    (loose / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (loose / ".git" / "refs" / "heads" / "main").write_text(f"{first}\n", encoding="utf-8")
+
+    packed = tmp_path / "packed"
+    (packed / ".git").mkdir(parents=True)
+    (packed / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (packed / ".git" / "packed-refs").write_text(
+        f"# pack-refs with: peeled fully-peeled sorted\n{second} refs/heads/main\n", encoding="utf-8"
+    )
+
+    detached = tmp_path / "detached"
+    (detached / ".git").mkdir(parents=True)
+    (detached / ".git" / "HEAD").write_text(f"{second}\n", encoding="utf-8")
+
+    main = tmp_path / "main"
+    git_dir = main / ".git" / "worktrees" / "batch"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/batch\n", encoding="utf-8")
+    (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (main / ".git" / "refs" / "heads").mkdir(parents=True)
+    (main / ".git" / "refs" / "heads" / "batch").write_text(f"{first}\n", encoding="utf-8")
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {git_dir.as_posix()}\n", encoding="utf-8")
+
+    bare = tmp_path / "bare"
+    bare.mkdir()
+
+    expected = {
+        loose: first[:12],
+        packed: second[:12],  # the ref is only in packed-refs
+        detached: second[:12],  # a detached HEAD is already the revision
+        worktree: first[:12],  # HEAD in the worktree's gitdir, ref in the shared one
+        bare: None,  # no metadata at all is the one honest ``None``
+    }
+    for root, rev in expected.items():
+        monkeypatch.setattr(parity, "_checkout_root", lambda start, root=root: root)  # noqa: SLF001
+        assert parity.code_rev() == rev, root.name

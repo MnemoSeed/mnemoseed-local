@@ -530,6 +530,50 @@ def _stats_row(name: str, stats: dict[str, Any]) -> str:
     )
 
 
+def _mib_text(value: Any) -> str:
+    """A byte count in MiB, or ``unknown`` when the store could not report one."""
+    return "unknown" if value is None else f"{float(value) / (1024.0 * 1024.0):.1f} MiB"
+
+
+def _shape_line(record: dict[str, Any]) -> str:
+    """The store this record measured, so the rendered artifact can name it too."""
+    shape = record["shape"]
+    return (
+        f"- shape: {shape['rows']} rows, dim {shape['dim']}, {shape['fragments']} live fragment(s),"
+        f" {shape['tombstones']} tombstone(s), compacted {shape['compacted']},"
+        f" {_mib_text(shape['live_bytes'])} live, retained versions {shape['retained_versions']}"
+    )
+
+
+def _fence_line(record: dict[str, Any]) -> str:
+    """What moved between the two shape readings, and what the first one was."""
+    shape = record["shape"]
+    pre = shape["pre"]
+    if pre is None:
+        return "- fence: not compared (a lone reading)"
+    moved = ", ".join(shape["changed_during_run"] or []) or "unchanged"
+    return (
+        f"- fence: {moved} (pre: {pre['fragments']} fragment(s), {pre['tombstones']} tombstone(s),"
+        f" {_mib_text(pre['live_bytes'])} live)"
+    )
+
+
+def _band_line(record: dict[str, Any]) -> str:
+    """The band's published block, including the pair its marginal came from."""
+    index = record["index"]
+    return (
+        f"- band: {index['band_rows']} rows, {_mib_text(index['band_bytes'])},"
+        f" build {index['band_build_us_per_row']} us/row, commit {index['band_commit_mib']} MiB"
+        f" ({index['marginal_commit_mib']} MiB marginal), pair: {index['commit_pair_note']}"
+    )
+
+
+def _code_line(record: dict[str, Any]) -> str:
+    """The revision and constants the numbers were measured under."""
+    shape = record["shape"]
+    return f"- code: {shape['code_rev']} (constants {shape['instrument_sha256']})"
+
+
 def render_markdown(record: dict[str, Any]) -> str:
     """The human-readable stage record (the JSON carries the full detail)."""
     lines: list[str] = []
@@ -554,6 +598,10 @@ def render_markdown(record: dict[str, Any]) -> str:
     append(f"- probes: {record['probes']} of {record['queries']} requested, repeats {record['repeats']}")
     append(f"- samples: {record['samples']}")
     append(f"- face re-check (forced probe): {record['face_probe_ms']} ms")
+    append(_shape_line(record))
+    append(_fence_line(record))
+    append(_band_line(record))
+    append(_code_line(record))
     append("")
     append("## Stage latency")
     append("")
