@@ -77,8 +77,29 @@
 
 **变异证据是记录型程序**：仓库没有变异工具，所以流程固定为「事先点名测试 → 施加变异 → 跑 → 复原 → 把测试 id 与红输出转写进记录」。
 
-## 跑前必须数的三个 UNKNOWN（数完写进记录，非零则本片须改判）
+## S5g 实测记录（2026-12-12，写入冻结文档以满足 R26.5）
 
-1. 真实语料是否存在 **NULL 的 `consolidated`**：r3 R13 记录 band 读作 false、扫描 `= false` 排除它——这是未消除的分歧，非零则 120/120 在正确实现下**不可能达成**，须写明唯一例外或判本片不可达。
+**运行环境**：仓库 baseline `eval/corpus-baseline-home` 的**副本** `G:\tmp\s5g-481\home`（5.26 GB），在副本上单向迁移后跑共识比对；副本与 `migration-snapshot/` 用完删除，峰值磁盘 9.84 GB，`G:` 余量回到 186.3 GiB。
+
+**R23 四项前置（全部满足）**
+
+1. **baseline 只读**：`BEFORE files=54,620 tree_sha256=83e2af374632c6f6dc7ec3ec00165442bec0267e7668300e29c63ae5d26b4ee7`；`AFTER` 与 **BEFORE 完全相同**（文件集合与逐文件 sha256，含新增文件）。main 另行核查：baseline 内**无 `scores.db`、无 `migration-snapshot/`、仍无 marker**，文件数 54,620。
+2. **迁移报告**：`rows 21,894`、`score_rows 21,894`、`seed_state complete`、`carried_forward 0`、`orphan_scores 0`、`already_migrated False`、`restored False`、`dataset_id cde96be3b3f747fca5570eaca41685b6`。
+3. **迁移后形状**：`score_columns_present=[]`、`vector_schema_version=2`、marker 与 `scores.dataset_id()` 一致。
+4. **覆盖率缺 0 + 非空洞**：`weights_missing=0`；探针 `120 == 120`；准入集 `21,209 ≠ 0`；每探针 `hits 20 == min(20, 10,459)`。
+
+**三个跑前 UNKNOWN（全部良性）**：NULL `consolidated` = **0**（true 685 / false 21,209，`rows − splits = 0`）⇒ 120/120 在正确实现下可达，不需要例外；`select_probes(stores,120)` = **120**；`min_decay=0.4` 准入集 = **21,209**。
+
+**parity 结果**：`probes 120`、`admission banded 21,209 == scanned 21,209, agrees true, first_divergence null`、`hits min 20 / max 20`、**聚合摘要 `8e95ce8712189c270a4c37f2a9b69d8f7dc78a12a90842c8abc246ab7bcd4351`**（`sha256("\n".join(per_probe_digests))`）、`first_divergence null`。成本：forced **96.416 s** / banded **66.181 s** / 合计 201.381 s（含带构建与 120 次 bge-m3 嵌入）。
+
+**分支诚实**（产品路径 spy）：forced pass `_admitted_ids` **2** / `face.select` **0**；banded pass 相反。`stages.counts["banded"]` 未在任何地方使用。
+
+**变异（记录型程序，全部红后复原）**：`vector_face.py:470` 删 `rows.sort` → 单测 `test_the_band_keeps_the_order_the_scan_returns` 红（真语料 parity 对此变异**预期为绿**，只读语料 slot 序 == id 序）；`score_store.py:609` 改 M2 → **既有** `test_a_foreign_weight_change_reaches_the_admission_within_one_interval` **与**新 seam oracle 同时红；强制分支 spy 两个反向变异（override 泄漏 / override 缺失）均红。
+
+**已知残留（本片不解除）**：`consolidated` NULL 分歧在这份语料上不可达（0 行），故未被本片覆盖；聚合摘要绑定**这份语料 + bge-m3 运行时**，不是普适常数。
+
+## 跑前三个 UNKNOWN（已实测，见上一节）
+
+1. 真实语料是否存在 **NULL 的 `consolidated`**：本副本实测 **0 行**，故 120/120 在正确实现下可达，无需例外。
 2. `select_probes(stores, 120)` 在该语料上是否真返回 120 条（取决于前 4,000 chunk 里 ≥200 字符的条数）。
 3. 真实权重分布是否让准入集非空（`min_decay = 0.4` 是硬门槛）。
