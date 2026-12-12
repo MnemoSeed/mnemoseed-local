@@ -71,8 +71,15 @@ def _write_config(tmp_path: Path) -> None:
     )
 
 
-def _boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
-    """A tiny home whose weights are current, so the gate and the hits are real."""
+#: Text long enough for the probe selector, which skips anything shorter.
+_PROBE_TEXT = "the corpus says " * 20
+
+
+def _boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, padded: bool = False) -> object:
+    """A tiny home whose weights are current, so the gate and the hits are real.
+
+    ``padded`` gives every chunk the probe-length text the selector needs.
+    """
     _write_config(tmp_path)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     stores = build_stores(load_config(tmp_path / "config.toml"))
@@ -80,7 +87,10 @@ def _boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     for index in range(_ROWS):
         vector = [0.0] * _DIM
         vector[index % _DIM] = 1.0
-        driver.upsert_chunk(_stamp(f"c{index}"), vector, None)
+        stamp = _stamp(f"c{index}")
+        if padded:
+            stamp = stamp.model_copy(update={"text": f"{_PROBE_TEXT} {index}"})
+        driver.upsert_chunk(stamp, vector, None)
     driver._scores.record_new(  # noqa: SLF001 - the weights the ranking joins
         [ScoreUpdate(chunk_id=f"c{index}", decay_weight=1.0, last_reinforced=1.0) for index in range(_ROWS)]
     )

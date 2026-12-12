@@ -40,7 +40,12 @@ from mnemoseed_local.schema.stamp import (
 from mnemoseed_local.storage import vector_face
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import ChunkFilter, StaticAdmission
-from mnemoseed_local.storage.score_store import REBUILD_INTERVAL_S, ScoreStore, ScoreUpdate
+from mnemoseed_local.storage.score_store import (
+    REBUILD_INTERVAL_S,
+    ScoreStore,
+    ScoreUpdate,
+    quantize_decay,
+)
 from mnemoseed_local.storage.vector_face import (
     BAND_COLUMNS,
     BAND_VERSION,
@@ -471,6 +476,46 @@ def test_a_foreign_weight_change_reaches_the_admission_within_one_interval(tmp_p
     elapsed.at = REBUILD_INTERVAL_S
     assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == ["faded"]
     assert store.face_rebuilds == rebuilds  # the vector table never moved
+
+
+#: The floor's own seam: the floor is compared as a float64, while every stored
+#: weight is an f32 widened, so these two differ by their stored width alone.
+_FLOOR = 0.4
+_SEAM_BELOW = 0.3999999761581421
+_SEAM_ON = _FLOOR - 1e-9
+
+
+def test_a_floor_seam_row_flips_when_the_copy_rebuilds(tmp_path: Path) -> None:
+    """A row on the floor's f32 seam: the copy's staleness decides its admission.
+
+    ``quantize_decay(_SEAM_ON)`` is above the float64 floor and ``_SEAM_BELOW`` is
+    under it, so the flip cannot happen on a rounding difference: it happens when
+    the reader stops answering from a copy the other handle has moved past. The
+    copy and the table are compared directly, because steps 3 and 4 are shared by
+    both admission branches and no staleness can separate them.
+    """
+    elapsed = _Clock(at=0.0)
+    store, scores = _stack(tmp_path / "chunks.lance", monotonic=elapsed)
+    _write(store, scores, "seam", 0.9, decay=_SEAM_BELOW)
+    store.select_recall_path("split")
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, min_decay=_FLOOR)
+
+    assert _hits(store, chunk_filter) == []
+    assert scores.get_many(["seam"])["seam"].decay_weight == _SEAM_BELOW
+
+    writer = ScoreStore(scores.path)
+    writer.apply([ScoreUpdate(chunk_id="seam", decay_weight=_SEAM_ON, last_reinforced=1001.0)])
+
+    # The table itself admits the row even though the raw value is under the floor.
+    assert scores._read_many(["seam"])["seam"].decay_weight >= _FLOOR  # noqa: SLF001
+
+    elapsed.at = REBUILD_INTERVAL_S - 0.1
+    assert scores.get_many(["seam"])["seam"].decay_weight == _SEAM_BELOW  # the copy is behind
+    assert _hits(store, chunk_filter) == []
+
+    elapsed.at = REBUILD_INTERVAL_S
+    assert scores.get_many(["seam"])["seam"].decay_weight == quantize_decay(_SEAM_ON)
+    assert [hit.chunk.chunk_id for hit in _hits(store, chunk_filter)] == ["seam"]
 
 
 # ------------------------------------------------------ staleness (the store)
