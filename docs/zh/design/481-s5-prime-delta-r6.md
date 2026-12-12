@@ -28,14 +28,14 @@
 
 **确定性前提**：第 4 步对「无评分行」调 `default_score(..., now=time.time())`，两次 pass 的 `now` 不同会**伪红** ⇒ 迁移必须覆盖**每一行**（R23 的第 4 项）。
 
-**纯增约束**：`run()` 的签名被 `tests/test_eval_read_path_parity.py` 以 `run(home, queries=1, repeats=1)` 钉住，`read_path_stages.py` 从本模块导入 8 个名字 ⇒ parity 模式只能**新关键字带默认值**或新 CLI flag。
+**纯增约束**：`run()` 的签名被 `tests/test_eval_read_path_parity.py` 以 `run(home, queries=1, repeats=1)` 钉住，`read_path_stages.py` 从本模块导入 10 个名字 ⇒ parity 模式只能**新关键字带默认值**或新 CLI flag。
 
 **无写侧**：parity 两个 pass 必须走 store 级 `search`，**不得**走 `service.recall`（后者会 `_record_hits`/`_record_served` 强化、改权重与 `change_seq`，使第二 pass 读到不同权重）。探针文本**嵌一次、两 pass 共用**。
 
 ## R23 — 语料：副本上的单向迁移；baseline 只读
 
 - 只复制 `eval/corpus-baseline-home` 到仓库外，在**副本**上跑 `mnemoseed-local migrate`（单向），产出 score-split 形状 + `scores.db`，再在副本上跑 parity。**baseline 一个字节都不写**——包括 `scores.db`/`-wal`/`-shm` 与 `config.toml`（见代码现实）。
-- 预防式拒绝：`--home` 落在仓库 `eval/` 树下即拒（现有 `refuse_installed_home` 只拒 `~/.mnemosed-local`），摘要校验保留为兜底。
+- 预防式拒绝：`--home` 落在仓库 `eval/` 树下即拒（现有 `refuse_installed_home` 只拒 `~/.mnemoseed-local`），摘要校验保留为兜底。
 - **磁盘**：`peak_bytes ≈ 副本 + 快照 + 重写`，快照由 `_take_snapshot` 写在**副本 home 内**（`migration-snapshot/`）且成功后不删 ⇒ 峰值 **14 GB 量级**，不是 4.7 GB。`G:` 余量 186 GiB 够；跑完副本与快照一起删。
 - **数字可称「真实语料数字」的四项前置**（缺一不得这么叫）：
   1. baseline 文件集合 + 摘要**含新增文件**跑前跑后不变；
@@ -55,6 +55,8 @@
 
 **floor 边界**：`rank.admits` 是 `>= min_decay`（`min_decay=0.4`、`pin_min_decay=0.15`），取值须跨过 `float64(0.4)` 与 `float32(0.4)` 的缝，否则随浮点抖动。
 
+**oracle 必须两个 `ScoreStore` 句柄 + 注入单调时钟**（一个写、一个读）：同进程写会被 `_absorb` 折进副本、M3 下还会被 `_folded_tag` 解除早退，**单句柄观察不到翻转**——单句柄实现会得到「M2/M3 无差别」的假阴性。
+
 **增量如实**：既有 `test_a_foreign_weight_change_reaches_the_admission_within_one_interval` 已是同一 oracle 的 0.2→0.9 粗版；新测试的增量**只有阈值面**这一层，必须在记录里这么写，不得读成重复劳动。
 
 ## R25 — 范围
@@ -63,7 +65,7 @@
 
 **变异是临时动作**：三个变异要落的行（`score_store.py:609`、`vector_face.py:470`、`_split_search` 第 6 步）都在产品代码里，施加后必须 `git checkout` 复原，**不进本片 diff**。
 
-**双份仪器是有意的**：`_forced_scan`/`_digest` 在 `tests/test_sorting_band.py` 与 eval 各留一份（两件仪器必须能各自错；共用开关会让同一个 bug 双方静默），但 digest 的 payload 形状必须钉成同一形状，否则真实语料与单测在测不同东西。
+**双份仪器是有意的**：`_forced_scan`/`_digest` 在 `tests/test_sorting_band.py` 与 eval 各留一份（两件仪器必须能各自错；共用开关会让同一个 bug 双方静默）。**序列化方式**必须同一（`json.dumps(sort_keys=True, default=str)`），**payload 允许不同**：eval 用 `[[chunk_id, similarity]]`，单测用整 stamp——两者不要求可互相比较。
 
 ## R26 — oracle 与变异清单
 
