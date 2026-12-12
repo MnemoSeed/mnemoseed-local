@@ -62,7 +62,7 @@
 | `FROZEN-THRESHOLD` / `FROZEN-ANCHOR` | **仍在效的判据**，不重测 | 1,000,000 / 1.0 / 250 ms / 3.0 GiB；AC-5b 的 850 ms/1,850 ms |
 | `NOT-RUN-IN-S5H` | 本片名下列为可重测、但**本片未跑**（须写明为什么，且不得改标成 INHERITED） | 21,894 uncompacted（#527） |
 
-**硬规则**：**凡本片能重测的具名形状，不得标 `INHERITED`**——只允许 `MEASURED` 或 `SUPERSEDED`。本片能重测的清单（逐项点名）：21,894 **compacted**、21,894 **uncompacted**、170k 合成、1M 合成。禁止把可重测项标成「形状不可复现」。
+**硬规则**：**凡本片能重测的具名形状，不得标 `INHERITED`**——只允许 `MEASURED`、`SUPERSEDED` 或 `NOT-RUN-IN-S5H`（后者须写明为什么）。本片能重测的清单（逐项点名）：21,894 **compacted**、21,894 **uncompacted**、170k 合成、1M 合成。禁止把可重测项标成「形状不可复现」。
 
 ## R30 — 结论行与范围栅栏
 
@@ -123,14 +123,24 @@
 - **唯一允许的 1M 侧数字**（输入表）：`PROJECTED-from-synth170k:row-linear-stages-only` = 常量段 244.77 ms（gate+hydrate+fuse）+ 3.1739 µs/row × 1e6 ⇒ **store p50 ≈ 3,418.7 ms**；若 gate 按可测的行线性处理则为 **4,402.5 ms**。**两个分档都必须给出**（见 R30 口径更正），且 250 ms 的穿线解在此二分下退化（1,648 行 / 47,426 行），不作为结论。
 
 
-**边际提交的舍入口径（2026-12-12 QA 复核）**：`commit_before_mib` 来自驱动的 `%.0f` 日志行（**整数**），而 `band_commit_mib` 是 1 位小数，因此 `marginal = after − before` 必然带 **±0.5 MiB** 的舍入，且**每对必须用同一 arm 的两个数**（cost 对 cost、stages 对 stages）。先前记录把 stages 臂的 103.5 写进了 cost 行、把 792.2 写进了 170k cost 行——已按上式改正。
+**边际提交的舍入口径（2026-12-12 QA 复核）**：`commit_before_mib` 来自驱动的 `%.0f` 日志行（**整数**），而 `band_commit_mib` 是 1 位小数，因此 `marginal = after − before` 必然带 **±0.5 MiB** 的舍入，且**每对必须用同一 arm 的两个数**（cost 对 cost、stages 对 stages）。先前记录把 stages 臂的 103.5 写进了 cost 行；170k 的 cost 行则带着一个**任何一对都推不出**的 792.2（在两臂上 `before ∈ ℤ` 时不可达）——两处均已按上式改为 102.6 / 103.5 与 790.9 / 792.0。
 ### 本片未覆盖（如实）
 
 - **21,894 uncompacted 未跑**：契约把「能重测的具名形状」列为四条，本片只跑了 compacted；uncompacted 需一次新副本 + 78 s 迁移。**不贴 INHERITED**，标 `NOT-RUN-IN-S5H`，待 owner 决定是否补（一次副本的量）。
 - **合成族规模律不可判**：本片只有一个合成点（170k），R32.2 要求「同一生成器合成族内逐段比较」无法成立；且合成每行成本约为真实的 **2.1×**（face_rank 2.32 vs 1.11 µs/admitted row），**不得**由此读出跨形状定律。
 - **`read_path_stages` 的 `sum_check` 余量偏薄**：真实语料 2/5 进程、170k 1/5 进程落在 `max(1 ms, 5%)` 容差外（载荷本身完整且互洽）。不当作有效性闸。
 
-**QA 复核后的两处标签更正（2026-12-12）**
+### QA 复核后的标签更正（2026-12-12）
 
-- `948.5 ms`（S5p 的 uncompacted seam）与 `255.5–278.4 ms`（r1 的同形状值）在文中作为**活理由**出现，必须带状态：前者是 `SUPERSEDED-BY-481-s5h:real-21994-compacted` 的对照臂（uncompacted 未跑，见 #527），后者是 `SUPERSEDED-BY-481-s5h:real-21994-compacted`——本片同形状实测 **123.71 ms**，与它差 **2.07×**，差因是 compaction 前后布局不同，不得并排引用。
+
+- `948.5 ms`（S5p，21,894 **uncompacted**）标 **`NOT-RUN-IN-S5H`**（#527）；它与本片 **123.71 ms**（compacted）是**跨布局**两臂，相差 7.7×，**不得并排**。
+- `255.5–278.4 ms`（r1，compacted 同形状）标 `SUPERSEDED-BY-481-s5h:real-21994-compacted`——本片同形状实测 123.71 ms，差 **2.07×**。
 - `NOT-RUN-IN-S5H` 已补进 R29 的五态表（第六态），不再是无出处的私设标签。
+
+### 本片两臂缺哪几个溯源字段（QA I-1，如实交代）
+
+两条成本臂的测量代码是 **`04f6e01`/`d7f97af`**，早于 `pre` / `changed_during_run` / `code_rev` / `instrument_sha256` 这四项加入（`a772d99`）。因此对这两条臂：这四项标 **`NOT-RUN-IN-S5H`**，**不得**读成缺省的 `None` 或空白。
+
+但**构建窗口在结构上只有一个构建**：`select_recall_path` 之后只有 `self._face = self._rebuild_face("startup")` 一处建带，`face_build_commit` 的窗口内不会出现第二次；QA 已用两次构建的探针验证过新代码的配对逻辑。所以两臂发布的每一对**本来就是同一次构建**的前后值，缺的只是那四个**记载字段**，不是配对本身。
+
+**下一次成本臂运行必须发布** `code_rev` + `instrument_sha256`，以及 `changed_during_run` 的空判（以证明形状在跑中没有变）。
