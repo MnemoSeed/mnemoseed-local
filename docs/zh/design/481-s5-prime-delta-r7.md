@@ -43,7 +43,7 @@
 
 **合成替身的等价条件（缺一条，替身不成立）**：
 1. `rows == count_rows == len(face)` = 1,000,000（无 tombstone）；
-2. **准入占比 96.9%**（把真实 21,894 条的 `decay_weight` 有放回重采样到 1M）——准入率是 store p50 的近似线性因子；
+2. **准入占比 96.9%**：**口径更正（2026-12-12 实测）**——96.9% 是**静态准入**（consolidated 旗标），不是 decay floor；decay floor 是 `gate` 段，真实语料上为 **49.31%**（10,459/21,209）。执行时同时满足两者：静态准入 96.87%（5,319 consolidated 行）、gate 47.87% vs 真实 49.31%、重采样的 `decay_weight` 在 0.4 门槛下 47.88% vs 真实 47.79%。**原句把份额归给了错误机制**，若按字面对无 consolidated 行的 store 施加会得到 100%。
 3. **fragment 布局与对照臂一致**（compacted = 1 fragment）；拿 1 fragment 对 1,661 fragments 是 3.7× 的错标；
 4. **score coverage 缺 0 + `score_meta.dataset_id` 配对**（否则 `_require_complete_scores` 拒绝启动）；
 5. dim 1024 + `models/bge-m3` 在合成 home 里（模板硬钉）；
@@ -70,7 +70,9 @@
 - 真实语料（21,894）：条件 1 差 46×（算术，不受测量影响）；**条件 3 与条件 2 是跑前预测，实测后覆盖**（`5 µs/row` 出自 r3 的 108.82，属 R29 禁止混用的继承值；compacted 重测后条件 3 可能翻成满足——r1 的 255.5–278.4 就在 250 附近）⇒ 预期**不触发**，`shape-scope=product-shape`。
 - 1M 合成：三条在**构造上**必真 ⇒ `shape-scope=synthetic-only`，**不是产品结论**。
 - **`3.0 GiB` 支在 1M 由条件 1 蕴含**（1M×4.3 KiB/行 ≈ 4.3 GiB），零独立证据；有效区间只在 ~730k–1M。真正的绑定条件是 store p50。
-- **`RECOMPUTED` 的穿线行数必须按段合成**：常量段（hydrate/gate/fuse，取本片实测值原样保留）+ 行线性段（`stages.admit` / `stages.score_join` / `stages.face_rank` 的 µs/row）解 `常量 + µs/row × N = 250 ms`；**禁止**用总 p50 / rows 直除（那会把常量摊掉，本机实测约 1.9× 偏小）。该数字标 `PROJECTED-from-<shape>:row-linear-stages-only`（形状附录用 R28 的六条等价条件），**只能出现在输入表、不得出现在结论行**；1M 判 `UNREACHABLE-DECLARED` 时这是唯一允许的 1M 侧数字，不得另有裸外推值。
+- **`RECOMPUTED` 的穿线行数必须按段合成**：常量段（hydrate/fuse）+ 行线性段（`stages.admit` / `stages.score_join` / `stages.face_rank`；带内 matvec 计时是 `matmul_p50_ms`）解 `常量 + µs/row × N = 250 ms`；**禁止**用总 p50 / rows 直除（那会把常量摊掉，本机实测约 1.9× 偏小）。该数字标 `PROJECTED-from-<shape>:row-linear-stages-only`（形状附录用 R28 的六条等价条件），**只能出现在输入表、不得出现在结论行**；1M 判 `UNREACHABLE-DECLARED` 时这是唯一允许的 1M 侧数字，不得另有裸外推值。
+
+  **口径更正（2026-12-12 实测）**：上面的「常量段 / 行线性段」二分**在 170k 上不成立**——`gate` 实测随行数增长（0.79 → 1.22 µs/admitted row，7.8× 行数），把它算作常量会让 250 ms 的穿线解退化成 1,648 行，并让 1M 投影在 3,418.7 ms 与 4,402.5 ms 之间摆动。**投影必须同时报两种分档并标明哪一段是假设**，不得只发一个数。
 
 **v1 §2:21 的运行期条款**（启动时决定、滞回 3 样本×1.25 / 驻留 7 天 / 0.8× 退出、每日重采样、INFO 一次 + 上 `/healthz`、配置变更重启 3 样本）**在本片不实现、在 v1 §5 无归属切片、在仓库无实现**；本片**不宣称**其满足。若 owner 需要，另开切片并带设计门（含滞回样本持久化面与 3 样本重置）。
 
@@ -88,3 +90,38 @@
 2. **噪声与规模律**：每形状报 **≥5 个独立进程**的 run 间 p50 spread（max−min），这就是「仪器噪声」的定义。规模律**只**在同一生成器的合成族内、**逐段**判：行线性段（`stages.admit` / `stages.score_join` / `stages.face_rank`；带内 matvec 计时是 `matmul_p50_ms`）的 µs/row 差 ≤ `max(spread, 5%)`；超出即**报告并归因**（碎片数 / 准入占比 / 段占比），**禁止取平均、禁止只发总 p50 的「定律」**。
 3. **Baseline 只读**：前后摘要一致（S5g 已有该 oracle，本片复用）。
 4. **不可达即声明**：1M 跑不动必须留失败原因与前置读数，禁止静默省略、禁止缩小形状代替。
+
+## S5h 实测记录（2026-12-12，写入冻结文档以满足 R31 证据耐久）
+
+**环境**：真实语料从主 checkout `eval/corpus-baseline-home` 复制到 `G:\tmp\s5h-481\home`（54,620 文件 / 5.263 GiB），迁移 77.8 s，**随后 compaction 42.8 s**；170k 合成在 `G:\tmp\s5h-481\synth-170k`；跑完整体删除，峰值磁盘 **9.83 GiB**。每个形状 **5 个 cost 进程 + 5 个 stages 进程**（10 个独立进程）。
+
+### 真实语料 21,894 行，compacted（`shape-scope=product-shape`）
+
+- **baseline 只读**：`BEFORE == AFTER`，54,620 文件、11 目录、`tree_sha256=a596872785180637c196c9bfe98916294bcf96c8af2f38767fbf86f987807f74`；内含无 `scores.db`、无 `migration-snapshot/`、无 `dataset.storage.json`。
+- **迁移**（MEASURED）：`rows 21,894`、`seeded now 21,894`、`score_rows 21,894 / seed_state complete`、`carried_forward 0`、`orphan_scores 0`、`already_migrated False→True`、`restored False`、`dataset_id ba9629452a4448c0884e6bd8b774baf9`、`reclaimed 788,184 B`、post `score_columns_present=[]`、`vector_schema_version=2`。
+- **compaction**（MEASURED）：fragments **1,661 → 1**、tombstones **129,194 → 0**、live **1,090,539,089 → 160,337,448 B**（1,040.0 → 152.9 MiB）；rows 与 `ids_sha256 577ecc80…03b4` 内容不变。
+- **成本**（MEASURED，5 进程 p50 / spread）：store p50 **123.71 ms / 4.70（3.8%）**、e2e p50 **508.15 ms / 12.06（2.4%）**、`us_per_row_store_search` **5.650 / 0.214（3.8%）**、matmul 5.18 ms、face build 0.388 s / 94.1 MiB。
+- **逐段**（MEASURED，5 进程 p50）：face_check 0.00 / admit 4.11 / face_rank 23.52 / score_join 5.82 / gate 16.85 / hydrate 55.41 / fuse 6.42 / **total 122.56（spread 6.94，5.7%）**；admitted 21,209、gated 10,459（49.31%）、hits 20、fidelity 120/0 mismatch。
+- **band**（MEASURED）：`band_rows 21,894`、`band_bytes 94.46 MiB`、`band_build_us_per_row 17.167`、`band_commit_mib 908.6`、`commit_before_mib 806.0`、**marginal 103.5 MiB**、lag 0、identity match、path split。
+- **`admitted / band_rows = 96.87%`**（MEASURED）。
+- **结论**：C1 21,894 vs 1,000,000 **不满足（45.7×）**；C2 5.65 µs/row vs ≥1.0 **满足**；C3 123.71 ms vs ≥250 **不满足（2.02×）**；C4 0.887 GiB vs ≥3.0 **不满足** ⇒ **ANN 未触发**。
+
+### 170k 合成（`shape-scope=synthetic-only`）
+
+- **六条等价条件全 MEASURED**：rows 170,000；静态准入 **96.87%**（gate 78,833/164,681 = 47.87% vs 真实 49.31%）；**1 fragment / 0 tombstone**；score_rows 170,000 + `dataset_id 210d3d87…` 与 marker 一致；dim 1024 + `models/bge-m3`；探针与真实语料**不共享**。
+- **成本**（MEASURED，5 进程 p50 / spread）：store p50 **897.94 ms / 161.05（18.0%）**、e2e **1109.94 ms**、`us_per_row_store_search` **5.282 / 0.947（17.9%）**、matmul 35.97 ms（7.8× 行数 → 6.9× 成本）、face build 3.851 s / 730.5 MiB。
+- **逐段**（MEASURED）：admit 52.97 / face_rank 382.84 / score_join 103.75 / gate 201.51 / hydrate 42.00 / fuse 1.26 / **total 848.91（spread 12.03，1.4%）**；admitted 164,681、gated 78,833、hits 20。
+- **band**（MEASURED）：`band_rows 170,000`、`band_bytes 733.5 MiB`（**独立复现 S5d 的同形 733.5 MiB**，故 S5d 该值 `SUPERSEDED-BY-481-s5h:synth-170k`）、`band_build_us_per_row 22.239`、`band_commit_mib 2,904.9`、`commit_before_mib 2,114`、**marginal 792.2 MiB**、lag 0、identity match。
+- **结论**：C1 170,000 **不满足**；C2 5.282 **满足**；C3 897.94 ms **满足（3.6×）**；C4 2.837 GiB vs 3.0 **差 5.4%** ⇒ **ANN 未触发**——**绑定条件是行数，不是 p50 门槛**。
+- S5d 的 `select` 37.2 ms / `rank` 401 ms **不引用**（R28 禁止与 store p50 并排）。
+
+### 1M 合成（`shape-scope=synthetic-only`）
+
+- **`UNREACHABLE-DECLARED`**：构造前三次读数 free_physical **8.310 / 6.324 / 6.707 GiB**（门槛 12 GiB，记录自身下限 8.5–9 GiB），均不达标 ⇒ **未构造、未用 300k 顶替、未部分构造**。
+- **唯一允许的 1M 侧数字**（输入表）：`PROJECTED-from-synth170k:row-linear-stages-only` = 常量段 244.77 ms（gate+hydrate+fuse）+ 3.1739 µs/row × 1e6 ⇒ **store p50 ≈ 3,418.7 ms**；若 gate 按可测的行线性处理则为 **4,402.5 ms**。**两个分档都必须给出**（见 R30 口径更正），且 250 ms 的穿线解在此二分下退化（1,648 行 / 47,426 行），不作为结论。
+
+### 本片未覆盖（如实）
+
+- **21,894 uncompacted 未跑**：契约把「能重测的具名形状」列为四条，本片只跑了 compacted；uncompacted 需一次新副本 + 78 s 迁移。**不贴 INHERITED**，标 `NOT-RUN-IN-S5H`，待 owner 决定是否补（一次副本的量）。
+- **合成族规模律不可判**：本片只有一个合成点（170k），R32.2 要求「同一生成器合成族内逐段比较」无法成立；且合成每行成本约为真实的 **2.1×**（face_rank 2.32 vs 1.11 µs/admitted row），**不得**由此读出跨形状定律。
+- **`read_path_stages` 的 `sum_check` 余量偏薄**：真实语料 2/5 进程、170k 1/5 进程落在 `max(1 ms, 5%)` 容差外（载荷本身完整且互洽）。不当作有效性闸。
