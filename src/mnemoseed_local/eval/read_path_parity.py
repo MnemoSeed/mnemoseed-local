@@ -35,6 +35,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import statistics
 import sys
 import time
@@ -196,6 +197,109 @@ def select_probes(stores: Any, queries: int, *, page_limit: int = 4000) -> list[
         return []
     stride = max(1, len(texts) // queries)
     return [texts[index * stride][:160] for index in range(min(queries, len(texts)))]
+
+
+# --------------------------------------------------------- report blocks
+
+#: The instrument constants a number in a report is only valid under.
+_INSTRUMENT_CONSTANTS: dict[str, Any] = {
+    "profile_id": "default",
+    "min_decay": _MIN_DECAY,
+    "pin_min_decay": _PIN_MIN_DECAY,
+    "top_k": _TOP_K,
+}
+
+#: The driver that logs its face build, and the line it prints around it.
+_FACE_BUILD_LOGGER = "mnemoseed_local.storage.drivers.lancedb_embedded"
+_COMMIT_PAIR = re.compile(r"process commit (n/a|[\d.]+) -> (n/a|[\d.]+) MB")
+
+
+def _mib(reading: str) -> float | None:
+    """One commit reading as the log printed it; ``None`` for ``n/a``."""
+    return None if reading == "n/a" else round(float(reading), 1)
+
+
+@contextmanager
+def face_build_commit() -> Iterator[dict[str, float | None]]:
+    """The private commit on both sides of the face build, read from its log.
+
+    The driver takes both readings around its one build and prints them, so
+    reading them back costs nothing and cannot disagree with what it printed.
+    The first build in the process is the one published.
+    """
+    commit: dict[str, float | None] = {"commit_before_mib": None, "commit_after_mib": None}
+    captured: list[bool] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if captured:
+                return
+            match = _COMMIT_PAIR.search(record.getMessage())
+            if match is not None:
+                captured.append(True)
+                commit["commit_before_mib"] = _mib(match.group(1))
+                commit["commit_after_mib"] = _mib(match.group(2))
+
+    target = logging.getLogger(_FACE_BUILD_LOGGER)
+    handler = _Capture()
+    previous_level = target.level
+    target.addHandler(handler)
+    target.setLevel(logging.INFO)
+    try:
+        yield commit
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(previous_level)
+
+
+def _package_version() -> str | None:
+    """The distribution version this payload's code came from."""
+    try:
+        from mnemoseed_local import __version__
+
+        return __version__
+    except Exception:
+        return None
+
+
+def shape_block(driver: Any, *, rows: int) -> dict[str, Any]:
+    """Which store a payload measured, from the dataset's own metadata.
+
+    A report that does not say whether it measured one fragment or 1,661 is not
+    comparable to any other report; every field here is the store's own answer,
+    read after the measurement and never timed.
+    """
+    measure = driver.measure_maintenance()
+    fragments = measure.live_fragments
+    return {
+        "rows": rows,
+        "dim": int(driver.dimensions),
+        "fragments": fragments,
+        "tombstones": measure.live_deleted_rows,
+        "compacted": None if fragments is None else fragments == 1,
+        "live_bytes": measure.live_bytes,
+        "retained_versions": measure.retained_versions,
+        "instrument": dict(_INSTRUMENT_CONSTANTS),
+        "package_version": _package_version(),
+    }
+
+
+def index_block(stores: Any, *, commit: dict[str, float | None]) -> dict[str, Any]:
+    """The band and identity the stores publish, with the commit the build started from.
+
+    The published ``band_commit_mib`` is the commit after the build; the log
+    carries the reading before it, which the driver does not publish. The two
+    agree on the "after" side by construction, so only the "before" reading is
+    added here and the marginal is derived from the published one.
+    """
+    state = dict(stores.index_state)
+    before = commit.get("commit_before_mib")
+    after = state.get("band_commit_mib")
+    state["commit_before_mib"] = before
+    state["marginal_commit_mib"] = (
+        None if before is None or after is None else round(float(after) - before, 1)
+    )
+    return state
 
 
 # ---------------------------------------------------------------- parity mode
@@ -627,8 +731,9 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
     }
 
     started = time.perf_counter()
-    driver.select_recall_path(RECALL_PATH_SPLIT)
-    report["face_build_s"] = round(time.perf_counter() - started, 3)
+    with face_build_commit() as commit:
+        driver.select_recall_path(RECALL_PATH_SPLIT)
+        report["face_build_s"] = round(time.perf_counter() - started, 3)
     report["face_rows"] = len(driver.face) if driver.face is not None else 0
     report["face_vectors_mib"] = (
         round(driver.face.vectors_bytes / (1024.0 * 1024.0), 1) if driver.face is not None else 0
@@ -681,6 +786,10 @@ def _run_pinned(home: Path, *, queries: int, repeats: int) -> dict[str, Any]:
         matmul.append((time.perf_counter() - began) * 1000.0)
     report["matmul_p50_ms"] = round(statistics.median(matmul), 2)
 
+    # The blocks are read before the stores close: they are what this payload's
+    # numbers belong to, and a closed score store cannot answer its lag.
+    report["shape"] = shape_block(driver, rows=rows)
+    report["index"] = index_block(stores, commit=commit)
     service.close()
     return report
 

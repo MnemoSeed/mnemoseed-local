@@ -45,11 +45,14 @@ from mnemoseed_local.eval.read_path_parity import (
     _TOP_K,
     _stats,
     _write_config,
+    face_build_commit,
+    index_block,
     pin_config_home,
     refuse_installed_home,
     require_isolated,
     restore_config_home,
     select_probes,
+    shape_block,
 )
 from mnemoseed_local.eval.record_files import write_record
 
@@ -388,8 +391,9 @@ def _run_pinned(home: Path, *, queries: int, repeats: int, expect_rows: int | No
         raise RuntimeError(f"the score store of {home} is not complete (seed_state={corpus['seed_state']!r})")
 
     started = time.perf_counter()
-    driver.select_recall_path(RECALL_PATH_SPLIT)
-    face_build_s = round(time.perf_counter() - started, 3)
+    with face_build_commit() as commit:
+        driver.select_recall_path(RECALL_PATH_SPLIT)
+        face_build_s = round(time.perf_counter() - started, 3)
     face = driver.face
     record = measure_stores(
         stores, rows=rows, queries=queries, repeats=repeats, probes=select_probes(stores, queries)
@@ -410,6 +414,9 @@ def _run_pinned(home: Path, *, queries: int, repeats: int, expect_rows: int | No
             },
         }
     )
+    # Read before the stores close: a closed score store cannot answer its lag.
+    record["shape"] = shape_block(driver, rows=rows)
+    record["index"] = index_block(stores, commit=commit)
     record["verdict"] = _verdict(record)
     record["disclosures"] = list(_DISCLOSURES)
     return record
