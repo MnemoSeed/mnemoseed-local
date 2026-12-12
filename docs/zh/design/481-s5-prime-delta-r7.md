@@ -60,6 +60,7 @@
 | `SUPERSEDED-BY-<记录>` | 被后来同形测量顶替 | r1 的 864.1/483.9/201.8/82.3；r3 的 166.01 |
 | `EXTERNAL-INSTRUMENT` | 换机器/换后端所得 | v1 的 141.7/95.1/98.8/143.3/306.3/27.9/82.1 ms |
 | `FROZEN-THRESHOLD` / `FROZEN-ANCHOR` | **仍在效的判据**，不重测 | 1,000,000 / 1.0 / 250 ms / 3.0 GiB；AC-5b 的 850 ms/1,850 ms |
+| `NOT-RUN-IN-S5H` | 本片名下列为可重测、但**本片未跑**（须写明为什么，且不得改标成 INHERITED） | 21,894 uncompacted（#527） |
 
 **硬规则**：**凡本片能重测的具名形状，不得标 `INHERITED`**——只允许 `MEASURED` 或 `SUPERSEDED`。本片能重测的清单（逐项点名）：21,894 **compacted**、21,894 **uncompacted**、170k 合成、1M 合成。禁止把可重测项标成「形状不可复现」。
 
@@ -97,21 +98,22 @@
 
 ### 真实语料 21,894 行，compacted（`shape-scope=product-shape`）
 
-- **baseline 只读**：`BEFORE == AFTER`，54,620 文件、11 目录、`tree_sha256=a596872785180637c196c9bfe98916294bcf96c8af2f38767fbf86f987807f74`；内含无 `scores.db`、无 `migration-snapshot/`、无 `dataset.storage.json`。
+- **baseline 只读**：`BEFORE == AFTER`；**54,620 文件、11 目录、5,651,825,724 B**；**`tree_sha256=3aaaa7b1c4f613d523d30d5f3f3099cfc3876229e33a6d7d843ec0a7fd719ad3`**，公式 `sha256("\n".join(sorted("<relpath>\t<sha256>")))`（正斜杠相对路径、逐文件字节哈希、无 mtime/mode）。内含无 `scores.db`/`-wal`/`-shm`、无 `migration-snapshot/`、无 `dataset.storage.json`。
+  **旧值作废**：S5g 的 `83e2af37…` 与 S5h 初稿的 `a5968727…` 是**未留存公式的临时聚合**，复现不出，均由上式取代；两片的「组成」断言（文件数、三个禁止物不存在）各自独立成立。
 - **迁移**（MEASURED）：`rows 21,894`、`seeded now 21,894`、`score_rows 21,894 / seed_state complete`、`carried_forward 0`、`orphan_scores 0`、`already_migrated False→True`、`restored False`、`dataset_id ba9629452a4448c0884e6bd8b774baf9`、`reclaimed 788,184 B`、post `score_columns_present=[]`、`vector_schema_version=2`。
 - **compaction**（MEASURED）：fragments **1,661 → 1**、tombstones **129,194 → 0**、live **1,090,539,089 → 160,337,448 B**（1,040.0 → 152.9 MiB）；rows 与 `ids_sha256 577ecc80…03b4` 内容不变。
 - **成本**（MEASURED，5 进程 p50 / spread）：store p50 **123.71 ms / 4.70（3.8%）**、e2e p50 **508.15 ms / 12.06（2.4%）**、`us_per_row_store_search` **5.650 / 0.214（3.8%）**、matmul 5.18 ms、face build 0.388 s / 94.1 MiB。
-- **逐段**（MEASURED，5 进程 p50）：face_check 0.00 / admit 4.11 / face_rank 23.52 / score_join 5.82 / gate 16.85 / hydrate 55.41 / fuse 6.42 / **total 122.56（spread 6.94，5.7%）**；admitted 21,209、gated 10,459（49.31%）、hits 20、fidelity 120/0 mismatch。
-- **band**（MEASURED）：`band_rows 21,894`、`band_bytes 94.46 MiB`、`band_build_us_per_row 17.167`、`band_commit_mib 908.6`、`commit_before_mib 806.0`、**marginal 102.6 MiB**（= after − before；stages 臂 896.5 − 793.0 = **103.5**）、lag 0、identity match、path split。
+- **逐段**（MEASURED，5 进程 p50 / **run 间 spread**）：face_check 0.00/0.00 · admit 4.11/**0.25** · face_rank 23.52/**1.67** · score_join 5.82/**0.29** · gate 16.85/**1.86** · hydrate 55.41/**2.17** · fuse 6.42/**0.54** · **total 122.56 / 6.94（5.7%）**；admitted 21,209、gated 10,459（49.31%）、hits 20、fidelity 120/0 mismatch。
+- **band**（MEASURED）：`band_rows 21,894`、`band_bytes 94.46 MiB`、`band_build_us_per_row 17.167`、`band_commit_mib 908.6`、`commit_before_mib 806`、**marginal 102.6 MiB**（= after − before；stages 臂 896.5 − 793.0 = **103.5**）、lag 0、identity match、path split。
 - **`admitted / band_rows = 96.87%`**（MEASURED）。
 - **结论**：C1 21,894 vs 1,000,000 **不满足（45.7×）**；C2 5.65 µs/row vs ≥1.0 **满足**；C3 123.71 ms vs ≥250 **不满足（2.02×）**；C4 0.887 GiB vs ≥3.0 **不满足** ⇒ **ANN 未触发**。
 
 ### 170k 合成（`shape-scope=synthetic-only`）
 
-- **六条等价条件全 MEASURED**：rows 170,000；静态准入 **96.87%**（gate 78,833/164,681 = 47.87% vs 真实 49.31%）；**1 fragment / 0 tombstone**；score_rows 170,000 + `dataset_id 210d3d87…` 与 marker 一致；dim 1024 + `models/bge-m3`；探针与真实语料**不共享**。
+- **六条等价条件**：rows 170,000；静态准入 **96.87%**（**由构造施加**：685/21,894×170,000 = 5,318.81 → 5,319 ⇒ 96.8712%，与真实的 96.8713% 是同一比值，不是两次测量相符）（gate 78,833/164,681 = 47.87% vs 真实 49.31%）；**1 fragment / 0 tombstone**；score_rows 170,000 + `dataset_id 210d3d87…` 与 marker 一致；dim 1024 + `models/bge-m3`；探针与真实语料**不共享**。
 - **成本**（MEASURED，5 进程 p50 / spread）：store p50 **897.94 ms / 161.05（18.0%）**、e2e **1109.94 ms**、`us_per_row_store_search` **5.282 / 0.947（17.9%）**、matmul 35.97 ms（7.8× 行数 → 6.9× 成本）、face build 3.851 s / 730.5 MiB。
-- **逐段**（MEASURED）：admit 52.97 / face_rank 382.84 / score_join 103.75 / gate 201.51 / hydrate 42.00 / fuse 1.26 / **total 848.91（spread 12.03，1.4%）**；admitted 164,681、gated 78,833、hits 20。
-- **band**（MEASURED）：`band_rows 170,000`、`band_bytes 733.5 MiB`（**独立复现 S5d 的同形 733.5 MiB**，故 S5d 该值 `SUPERSEDED-BY-481-s5h:synth-170k`）、`band_build_us_per_row 22.239`、`band_commit_mib 2,904.9`、`commit_before_mib 2,114`、**marginal 790.9 MiB**（stages 臂 2891.0 − 2099 = **792.0**）、lag 0、identity match。
+- **逐段**（MEASURED，p50 / **spread**）：admit 52.97/**1.28** · face_rank 382.84/**8.92** · score_join 103.75/**4.31** · gate 201.51/**4.23** · hydrate 42.00/**0.34** · fuse 1.26/**0.04** · **total 848.91 / 12.03（1.4%）**；admitted 164,681、gated 78,833、hits 20。
+- **band**（MEASURED）：`band_rows 170,000`、`band_bytes 733.5 MiB`（按分配律 `capacity=rows+int(rows×0.1)` 复算 = 187,000×4096 + 列数组 = 733.5 MiB；S5d 的 733.5 MiB 是**投影值**，本片复算的是同一条分配律，不是独立观测——S5d 该值仍标 `SUPERSEDED-BY-481-s5h:synth-170k`，但不得写成「独立复现」）、`band_build_us_per_row 22.239`、`band_commit_mib 2,904.9`、`commit_before_mib 2,114`、**marginal 790.9 MiB**（stages 臂 2891.0 − 2099 = **792.0**）、lag 0、identity match。
 - **结论**：C1 170,000 **不满足**；C2 5.282 **满足**；C3 897.94 ms **满足（3.6×）**；C4 2.837 GiB vs 3.0 **差 5.4%** ⇒ **ANN 未触发**——**绑定条件是行数，不是 p50 门槛**。
 - S5d 的 `select` 37.2 ms / `rank` 401 ms **不引用**（R28 禁止与 store p50 并排）。
 
@@ -127,3 +129,8 @@
 - **21,894 uncompacted 未跑**：契约把「能重测的具名形状」列为四条，本片只跑了 compacted；uncompacted 需一次新副本 + 78 s 迁移。**不贴 INHERITED**，标 `NOT-RUN-IN-S5H`，待 owner 决定是否补（一次副本的量）。
 - **合成族规模律不可判**：本片只有一个合成点（170k），R32.2 要求「同一生成器合成族内逐段比较」无法成立；且合成每行成本约为真实的 **2.1×**（face_rank 2.32 vs 1.11 µs/admitted row），**不得**由此读出跨形状定律。
 - **`read_path_stages` 的 `sum_check` 余量偏薄**：真实语料 2/5 进程、170k 1/5 进程落在 `max(1 ms, 5%)` 容差外（载荷本身完整且互洽）。不当作有效性闸。
+
+**QA 复核后的两处标签更正（2026-12-12）**
+
+- `948.5 ms`（S5p 的 uncompacted seam）与 `255.5–278.4 ms`（r1 的同形状值）在文中作为**活理由**出现，必须带状态：前者是 `SUPERSEDED-BY-481-s5h:real-21994-compacted` 的对照臂（uncompacted 未跑，见 #527），后者是 `SUPERSEDED-BY-481-s5h:real-21994-compacted`——本片同形状实测 **123.71 ms**，与它差 **2.07×**，差因是 compaction 前后布局不同，不得并排引用。
+- `NOT-RUN-IN-S5H` 已补进 R29 的五态表（第六态），不再是无出处的私设标签。
