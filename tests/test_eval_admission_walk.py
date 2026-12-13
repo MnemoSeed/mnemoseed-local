@@ -40,8 +40,14 @@ _WIDE_ROWS = 60_000
 _WIDE_PAGE = 5_000
 #: The bar the wide table's walk must hold against one pass yielding its ids —
 #: this test's own bar, set between the measured keyset walk and the measured
-#: offset walk, because the calibrated gates belong to other row counts.
+#: offset walk, because the calibrated gates belong to other row counts. The raw
+#: bar is left unset: this table's geometry prices a single scan differently and
+#: the calibrated pair is what publishes both.
 _WIDE_BAR = 3.5
+
+
+def _wide_bars() -> walk_mod.WalkBars:
+    return walk_mod.WalkBars(one_pass=_WIDE_BAR)
 
 
 def _stamp(chunk_id: str) -> ChunkStamp:
@@ -92,6 +98,59 @@ def test_the_instrument_fails_when_the_walk_it_mirrors_changes(
     monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
     admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
     monkeypatch.setattr(LanceDbEmbeddedStore, "_admitted_ids", lambda self, admission: ["c0"])
+
+    with pytest.raises(RuntimeError, match="no longer mirrors"):
+        walk_mod.walk_pages(driver, admission)
+
+
+def _offset_admitted_ids() -> Any:
+    """``_admitted_ids`` re-implemented on an offset cursor: the same ids, no page query.
+
+    An offset walk returns exactly the id sequence the keyset walk returns, so the
+    ids cannot tell the two apart: only the page count the instrument saw can.
+    """
+
+    def admitted_ids(self: Any, admission: Any) -> list[str]:
+        from lancedb.query import ColumnOrdering
+
+        page_size = int(lancedb_embedded._SCAN_PAGE)
+        where = self._filter_sql(admission.to_filter())
+        ids: list[str] = []
+        offset = 0
+        while True:
+            page = (
+                self._table.search()
+                .where(where)
+                .select(["chunk_id"])
+                .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+                .limit(page_size)
+                .offset(offset)
+                .to_list()
+            )
+            ids.extend(str(row["chunk_id"]) for row in page)
+            if len(page) < page_size:
+                return ids
+            offset += page_size
+
+    return admitted_ids
+
+
+def test_the_record_refuses_a_driver_that_stops_asking_the_page_query(
+    driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A walk that returns the right ids without paging is refused, not published.
+
+    The timed pages are the driver's own page query. If the driver stops asking it,
+    the instrument still measures a plausible walk and publishes a ratio for a read
+    path nobody runs, which is what this check is for.
+    """
+    monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
+    expected = driver._admitted_ids(admission)  # noqa: SLF001 - the sequence the walk must match
+    inline = _offset_admitted_ids()
+    assert inline(driver, admission) == expected, "an offset cursor returns the right ids"
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_admitted_ids", inline)
 
     with pytest.raises(RuntimeError, match="no longer mirrors"):
         walk_mod.walk_pages(driver, admission)
@@ -220,7 +279,7 @@ def test_the_instrument_fails_when_the_driver_pages_by_offset(
     admission = _wide_admission()
     pages = _WIDE_ROWS // _WIDE_PAGE + 1
 
-    honest = walk_mod.walk_pages(wide_driver, admission, bar=_WIDE_BAR)
+    honest = walk_mod.walk_pages(wide_driver, admission, bars=_wide_bars())
 
     assert honest.pages == pages
     assert honest.walk_over_one_pass <= _WIDE_BAR, honest.summary(
@@ -235,7 +294,105 @@ def test_the_instrument_fails_when_the_driver_pages_by_offset(
     assert defective.walk_over_one_pass > _WIDE_BAR, "the defect reaches the published number"
 
     with pytest.raises(RuntimeError, match="calibrated bar"):
-        walk_mod.walk_pages(wide_driver, admission, bar=_WIDE_BAR)
+        walk_mod.walk_pages(wide_driver, admission, bars=_wide_bars())
+
+
+def test_a_walk_past_either_bar_is_refused(
+    driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both published bars refuse: a walk that pages by offset is caught on two counts."""
+    monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
+
+    within = walk_mod.walk_pages(
+        driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=99.0, one_pass=99.0)
+    )
+
+    assert within.walk_over_single_scan > 0.0
+    assert within.walk_over_one_pass > 0.0
+
+    with pytest.raises(RuntimeError, match="raw projection scan"):
+        walk_mod.walk_pages(driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=0.05, one_pass=99.0))
+
+    with pytest.raises(RuntimeError, match="one pass yielding"):
+        walk_mod.walk_pages(driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=99.0, one_pass=0.05))
+
+
+def test_the_calibrated_bars_are_keyed_on_shape_and_rows() -> None:
+    """A real-corpus copy of a calibrated row count does not inherit the synthetic bar.
+
+    The bars were measured on tables appended in the rebuilt synthetic shape. A
+    copied corpus of the same row count carries its own fragment shape, so the
+    synthetic bar is not its bar and must not refuse it.
+    """
+    synthetic = walk_mod.calibrated_bars("synthetic", 170_000)
+
+    assert synthetic is not None
+    assert synthetic.raw is not None and synthetic.one_pass is not None
+    assert synthetic.one_pass < synthetic.raw, "the walk's own id extraction is the tighter baseline"
+
+    assert walk_mod.calibrated_bars("synthetic", 169_999) is None
+    assert walk_mod.calibrated_bars("corpus-copy", 170_000) is None
+    assert walk_mod.calibrated_bars("corpus-copy", 300_000) is None
+
+
+def _walk_with_ratios(raw: tuple[float, ...], one_pass: tuple[float, ...]) -> walk_mod.AdmissionWalk:
+    """A walk whose per-round ratios are known, so the record's arithmetic can be pinned."""
+    rounds = tuple(
+        walk_mod.WalkRound(
+            walk_ms=200.0,
+            single_scan_ms=200.0 / raw_ratio,
+            one_pass_ids_ms=200.0 / one_pass_ratio,
+        )
+        for raw_ratio, one_pass_ratio in zip(raw, one_pass, strict=True)
+    )
+    return walk_mod.AdmissionWalk(
+        ids=["a"],
+        per_page=(walk_mod.PageTiming(cursor=None, rows=1, ms=200.0),),
+        rounds=rounds,
+        total_ms=200.0,
+        single_scan_ms=statistics.median(round_.single_scan_ms for round_ in rounds),
+        one_pass_ids_ms=statistics.median(round_.one_pass_ids_ms for round_ in rounds),
+    )
+
+
+def test_the_record_publishes_the_bar_and_the_margin_it_held() -> None:
+    """A published ratio is read against its bar: the margin is the record's own number."""
+    walk = _walk_with_ratios((1.2, 1.25, 1.3), (1.5, 1.6, 1.7))
+    bars = walk_mod.calibrated_bars("synthetic", 300_000)
+
+    block = walk_mod.bars_block(shape="synthetic", rows=300_000, walk=walk)
+
+    assert bars is not None
+    assert block["calibrated"] is True
+    assert block["raw"] == bars.raw
+    assert block["one_pass"] == bars.one_pass
+    assert block["measured_over_raw"] == 1.25
+    assert block["measured_over_one_pass"] == 1.6
+    assert block["margin_raw"] == round(bars.raw - 1.25, 2)
+    assert block["margin_one_pass"] == round(bars.one_pass - 1.6, 2)
+    assert block["within"] is True
+
+    summary = walk.summary(name="synthetic-300000", rows=300_000, page_size=50_000)
+
+    assert summary["rounds"] == 3
+    assert summary["round_ratios"]["walk_over_one_pass"] == [1.5, 1.6, 1.7]
+    assert summary["walk_over_one_pass_best"] == 1.5
+    assert summary["walk_over_one_pass_worst"] == 1.7
+
+
+def test_a_scale_without_a_calibrated_bar_publishes_why() -> None:
+    """An ungated ratio says so, so a reader does not take it for a passed bar."""
+    walk = _walk_with_ratios((2.4, 2.5, 2.6), (2.2, 2.3, 2.4))
+
+    block = walk_mod.bars_block(shape="corpus-copy", rows=300_000, walk=walk)
+
+    assert block["calibrated"] is False
+    assert block["raw"] is None
+    assert block["one_pass"] is None
+    assert block["within"] is None
+    assert "ungated" in block["note"]
+    assert "corpus-copy" in block["note"]
 
 
 def test_the_live_shape_counts_tombstones_and_separates_fragments_from_files(
@@ -277,6 +434,7 @@ def _entry(
     pages: list[tuple[str | None, int, float]],
     live_fragments: int = 1,
     hydration_ms: float = 10.0,
+    bars: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """One corpus entry with a real per-page list (cursor, rows, ms)."""
     page_ms = [ms for _, _, ms in pages]
@@ -284,6 +442,10 @@ def _entry(
     single_scan_ms = page_ms[0]
     # The same scan converted to ids, which is what the walk itself produces.
     one_pass_ids_ms = single_scan_ms + rows * 0.0001
+    over_raw = total_ms / single_scan_ms if single_scan_ms else 0.0
+    over_one_pass = total_ms / one_pass_ids_ms if one_pass_ids_ms else 0.0
+    round_raw = [round(over_raw * factor, 2) for factor in (0.9, 1.0, 1.1)]
+    round_one_pass = [round(over_one_pass * factor, 2) for factor in (0.9, 1.0, 1.1)]
     return {
         "name": name,
         "shape": shape,
@@ -291,6 +453,7 @@ def _entry(
         "page_size": 50_000,
         "pages": len(pages),
         "ids": sum(page_rows for _, page_rows, _ in pages),
+        "rounds": len(round_raw),
         "total_ms": total_ms,
         "us_per_row": total_ms * 1000.0 / rows,
         "page_ms_median": max(page_ms),
@@ -298,8 +461,25 @@ def _entry(
         "page_ms_last": page_ms[-1],
         "single_scan_ms": single_scan_ms,
         "one_pass_ids_ms": one_pass_ids_ms,
-        "walk_over_single_scan": total_ms / single_scan_ms if single_scan_ms else 0.0,
-        "walk_over_one_pass": total_ms / one_pass_ids_ms if one_pass_ids_ms else 0.0,
+        "walk_over_single_scan": round(over_raw, 2),
+        "walk_over_one_pass": round(over_one_pass, 2),
+        "walk_over_single_scan_best": min(round_raw),
+        "walk_over_single_scan_worst": max(round_raw),
+        "walk_over_one_pass_best": min(round_one_pass),
+        "walk_over_one_pass_worst": max(round_one_pass),
+        "round_ratios": {
+            "walk_over_single_scan": round_raw,
+            "walk_over_one_pass": round_one_pass,
+        },
+        "bars": {
+            "calibrated": False,
+            "raw": None,
+            "one_pass": None,
+            "within": None,
+            "note": f"no calibrated bar for shape {shape!r} at {rows} rows",
+        }
+        if bars is None
+        else bars,
         "per_page": [{"cursor": cursor, "rows": page_rows, "ms": ms} for cursor, page_rows, ms in pages],
         "dataset": {
             "live_rows": rows,
@@ -399,6 +579,76 @@ def test_the_page_fit_prices_the_pages_that_carried_rows() -> None:
     assert risk["intercept_ms"] == pytest.approx(50.0)
     assert risk["measured_1m_ms"] is None
     assert "floor" in risk["statement"]
+
+
+def test_the_projection_is_marked_a_floor_until_a_million_rows_are_measured() -> None:
+    """A projection is not a measurement: the record says which one it is."""
+    small = _entry(name="synthetic-50000", shape="synthetic", rows=50_000, pages=[(None, 50_000, 40.0)])
+    large = _entry(
+        name="synthetic-150000",
+        shape="synthetic",
+        rows=150_000,
+        pages=[(None, 50_000, 70.0), ("000000049999", 50_000, 90.0), ("000000099999", 50_000, 110.0)],
+    )
+    projected = walk_mod.build_record([small, large], page_size=50_000)["verdict"]["page_size_risk"]
+
+    assert projected is not None
+    assert projected["is_floor"] is True
+    assert projected["projected_1m_ms"] > 0.0
+
+    million = _entry(
+        name="synthetic-1000000",
+        shape="synthetic",
+        rows=1_000_000,
+        pages=[(None if index == 0 else f"{index * 50_000:012d}", 50_000, 112.0) for index in range(20)]
+        + [("000000999999", 0, 8.0)],
+    )
+    measured = walk_mod.build_record([small, large, million], page_size=50_000)["verdict"]["page_size_risk"]
+
+    assert measured is not None
+    assert measured["is_floor"] is False
+    assert measured["measured_1m_ms"] is not None
+
+
+def test_the_markdown_publishes_the_rounds_the_median_rests_on() -> None:
+    """The JSON carries the per-round spread and the bars; the rendered record must too."""
+    corpus = _entry(name="real-corpus-copy", shape="corpus-copy", rows=21_894, pages=[(None, 21_209, 200.0)])
+    synthetic = _entry(
+        name="synthetic-170000",
+        shape="synthetic",
+        rows=170_000,
+        pages=[(None, 50_000, 200.0), ("000000049999", 50_000, 210.0), ("000000099999", 69_500, 220.0)],
+        bars={
+            "calibrated": True,
+            "raw": 1.4,
+            "one_pass": 1.3,
+            "measured_over_raw": 1.26,
+            "measured_over_one_pass": 1.19,
+            "margin_raw": 0.14,
+            "margin_one_pass": 0.11,
+            "within": True,
+        },
+    )
+
+    markdown = walk_mod.render_markdown(walk_mod.build_record([corpus, synthetic], page_size=50_000))
+    lines = markdown.splitlines()
+    header = next(line for line in lines if line.startswith("| corpus | rounds |"))
+
+    assert "walk/scan best-worst" in header
+    assert "walk/one pass best-worst" in header
+    assert "raw bar" in header
+    assert "margin one pass" in header
+
+    ungated = next(
+        line for line in lines if line.startswith("| real-corpus-copy | 3 |") and "ungated" in line
+    )
+    assert ungated.endswith("| ungated | ungated | ungated | ungated |"), ungated
+
+    calibrated = next(
+        line for line in lines if line.startswith("| synthetic-170000 | 3 |") and "| 1.4 |" in line
+    )
+    assert calibrated.endswith("| 1.4 | 1.3 | 0.14 | 0.11 |"), calibrated
+    assert corpus["rounds"] == 3
 
 
 def test_the_page_fit_publishes_a_falling_page_cost_as_it_is_measured() -> None:

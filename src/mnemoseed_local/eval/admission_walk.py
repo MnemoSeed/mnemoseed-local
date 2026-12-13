@@ -16,7 +16,9 @@ them. The second is the like-for-like one — the walk's own id extraction is
 charged to the baseline too — and the first keeps the raw read visible. Each
 round pays the walk and both baselines, so a ratio is formed inside one round and
 published as the median over rounds; the baselines themselves are published as
-their own medians.
+their own medians. Every walk publishes the rounds behind those medians, its best
+and worst round, and — where the shape and row count are calibrated — the bar and
+the margin the run held against it.
 
 The synthetic tables are a fresh temp home each run: the real schema, a dim-64
 dense vector and none of the content columns, which is all an id projection scan
@@ -38,6 +40,7 @@ import os
 import statistics
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,8 +62,10 @@ if TYPE_CHECKING:
 __all__ = [
     "AdmissionWalk",
     "PageTiming",
+    "WalkBars",
     "WalkRound",
-    "calibrated_bar",
+    "bars_block",
+    "calibrated_bars",
     "measure_home",
     "measure_synthetic",
     "walk_pages",
@@ -82,17 +87,41 @@ _DEFAULT_SYNTHETIC_ROWS = (170_000, 300_000)
 #: for the shipped top_k of 20.
 _HYDRATION_WINDOW = 80
 
-#: The one-pass cost a walk must hold at a measured row count. Only the
-#: calibrated scales are gated: another scale publishes its ratio ungated.
-_CALIBRATED_BARS = {170_000: 1.30, 300_000: 1.45}
-
 #: The row count the measured per-page cost is projected to.
 _MILLION_ROWS = 1_000_000
 
 
-def calibrated_bar(rows: int) -> float | None:
-    """The calibrated one-pass bar for a table of `rows` rows, if it has one."""
-    return _CALIBRATED_BARS.get(rows)
+@dataclass(frozen=True)
+class WalkBars:
+    """The two calibrated bars a walk's ratios must hold, or nothing where none is calibrated.
+
+    Both baselines are gated: the raw projection scan is the read in the record,
+    and one pass yielding the same ids is the like-for-like term. A bar that is
+    ``None`` is not gated at that baseline.
+    """
+
+    raw: float | None = None
+    one_pass: float | None = None
+
+
+#: The calibrated bars, per dataset shape and measured row count.
+#:
+#: Each bar is 1.15 times the median ratio observed at that scale — over
+#: independent processes, fresh tables and every round of a run — rounded up to
+#: the next 0.05. Only the synthetic shape is calibrated: the bars were measured
+#: on tables appended in that shape, and a copied corpus of the same row count
+#: carries a different fragment layout, so it inherits nothing. The offset cursor
+#: — the defect these bars exist to refuse — measures 1.87x and 2.50x one pass at
+#: 170k and 300k, so every bar sits between the two.
+_CALIBRATED_BARS: dict[tuple[str, int], WalkBars] = {
+    ("synthetic", 170_000): WalkBars(raw=1.65, one_pass=1.55),
+    ("synthetic", 300_000): WalkBars(raw=1.75, one_pass=1.60),
+}
+
+
+def calibrated_bars(shape: str, rows: int) -> WalkBars | None:
+    """The calibrated bars of a table of `rows` rows in `shape`, if it has any."""
+    return _CALIBRATED_BARS.get((shape, rows))
 
 
 @dataclass(frozen=True)
@@ -157,6 +186,8 @@ class AdmissionWalk:
     def summary(self, *, name: str, rows: int, page_size: int) -> dict[str, Any]:
         """The record entry for one table's walk."""
         page_ms = self.page_ms
+        raw_ratios = [round_.walk_over_single_scan for round_ in self.rounds]
+        one_pass_ratios = [round_.walk_over_one_pass for round_ in self.rounds]
         return {
             "name": name,
             "rows": rows,
@@ -173,9 +204,13 @@ class AdmissionWalk:
             "one_pass_ids_ms": round(self.one_pass_ids_ms, 1),
             "walk_over_single_scan": round(self.walk_over_single_scan, 2),
             "walk_over_one_pass": round(self.walk_over_one_pass, 2),
+            "walk_over_single_scan_best": round(min(raw_ratios), 2),
+            "walk_over_single_scan_worst": round(max(raw_ratios), 2),
+            "walk_over_one_pass_best": round(min(one_pass_ratios), 2),
+            "walk_over_one_pass_worst": round(max(one_pass_ratios), 2),
             "round_ratios": {
-                "walk_over_single_scan": [round(round_.walk_over_single_scan, 2) for round_ in self.rounds],
-                "walk_over_one_pass": [round(round_.walk_over_one_pass, 2) for round_ in self.rounds],
+                "walk_over_single_scan": [round(value, 2) for value in raw_ratios],
+                "walk_over_one_pass": [round(value, 2) for value in one_pass_ratios],
             },
             "per_page": [
                 {"cursor": page.cursor, "rows": page.rows, "ms": round(page.ms, 1)} for page in self.per_page
@@ -269,13 +304,32 @@ def _median_pages(samples: list[_Sample]) -> tuple[PageTiming, ...]:
     )
 
 
+def _admitted_ids_under_count(
+    driver: LanceDbEmbeddedStore, admission: StaticAdmission
+) -> tuple[list[str], int]:
+    """What ``_admitted_ids`` returns, and how often it asked the timed page query."""
+    original = driver._page_query  # noqa: SLF001 - the page the instrument times
+    asked = 0
+
+    def counted(where: str | None, *, cursor: str | None, columns: Sequence[str]) -> Any:
+        nonlocal asked
+        asked += 1
+        return original(where, cursor=cursor, columns=columns)
+
+    driver._page_query = counted  # type: ignore[method-assign]
+    try:
+        return driver._admitted_ids(admission), asked  # noqa: SLF001 - fidelity against the driver
+    finally:
+        del driver._page_query  # type: ignore[misc]
+
+
 def walk_pages(
     driver: LanceDbEmbeddedStore,
     admission: StaticAdmission,
     *,
     verify: bool = True,
     repeats: int = 5,
-    bar: float | None = None,
+    bars: WalkBars | None = None,
 ) -> AdmissionWalk:
     """Run the driver's paged walk, timing every page it asks for.
 
@@ -284,7 +338,10 @@ def walk_pages(
     timed and published, so a driver that pages some other way publishes the cost
     of paging that way. ``verify`` compares its ids with what ``_admitted_ids``
     returns and with one unbounded scan of the same clause — the second check —
-    and ``bar`` refuses a walk that costs more than its calibrated one-pass gate.
+    and counts the page queries ``_admitted_ids`` asked for, because a walk that
+    stopped using them returns the same ids and would otherwise publish a ratio
+    for a read path nobody runs. ``bars`` refuses a walk past either calibrated
+    bar.
 
     The walk and its baselines are read `repeats` times in interleaved rounds; the
     ratios are the median of the per-round ones and both baselines are published.
@@ -310,17 +367,23 @@ def walk_pages(
             )
         )
     ids = samples[0].ids
+    pages = len(samples[0].per_page)
     if verify:
         if any(sample.ids != ids for sample in samples):
             raise RuntimeError(
                 f"the walk returned {len(ids)} ids in one round and {len(samples[-1].ids)} in"
                 f" another: the instrument no longer mirrors _admitted_ids"
             )
-        expected = driver._admitted_ids(admission)  # noqa: SLF001
+        expected, asked = _admitted_ids_under_count(driver, admission)
         if expected != ids:
             raise RuntimeError(
                 f"the paged walk returned {len(ids)} ids but the driver returned"
                 f" {len(expected)}: the instrument no longer mirrors _admitted_ids"
+            )
+        if asked != pages:
+            raise RuntimeError(
+                f"the driver's admission walk asked for {asked} pages but the timed walk asked for"
+                f" {pages}: the instrument no longer mirrors _admitted_ids"
             )
         if samples[0].one_pass_ids != ids:
             raise RuntimeError(
@@ -336,13 +399,56 @@ def walk_pages(
         single_scan_ms=statistics.median(round_.single_scan_ms for round_ in rounds),
         one_pass_ids_ms=statistics.median(round_.one_pass_ids_ms for round_ in rounds),
     )
-    if bar is not None and walk.walk_over_one_pass > bar:
-        raise RuntimeError(
-            f"the walk cost {walk.walk_over_one_pass:.2f}x one pass yielding the same ids over"
-            f" {len(ids)} rows, past the calibrated bar of {bar:.2f}x: its pages are re-reading"
-            f" rows the earlier pages already returned"
-        )
+    if bars is not None:
+        if bars.raw is not None and walk.walk_over_single_scan > bars.raw:
+            raise RuntimeError(
+                f"the walk cost {walk.walk_over_single_scan:.2f}x the raw projection scan of the"
+                f" same rows, past the calibrated bar of {bars.raw:.2f}x: its pages are re-reading"
+                f" rows the earlier pages already returned"
+            )
+        if bars.one_pass is not None and walk.walk_over_one_pass > bars.one_pass:
+            raise RuntimeError(
+                f"the walk cost {walk.walk_over_one_pass:.2f}x one pass yielding the same ids over"
+                f" {len(ids)} rows, past the calibrated bar of {bars.one_pass:.2f}x: its pages are"
+                f" re-reading rows the earlier pages already returned"
+            )
     return walk
+
+
+def bars_block(*, shape: str, rows: int, walk: AdmissionWalk) -> dict[str, Any]:
+    """The calibrated bars of one table and how far its measured ratios sit inside them."""
+    bars = calibrated_bars(shape, rows)
+    measured_raw = round(walk.walk_over_single_scan, 2)
+    measured_one_pass = round(walk.walk_over_one_pass, 2)
+    if bars is None:
+        return {
+            "calibrated": False,
+            "raw": None,
+            "one_pass": None,
+            "measured_over_raw": measured_raw,
+            "measured_over_one_pass": measured_one_pass,
+            "margin_raw": None,
+            "margin_one_pass": None,
+            "within": None,
+            "note": (
+                f"no calibrated bar for shape {shape!r} at {rows} rows: the measured ratios are"
+                " published ungated"
+            ),
+        }
+    return {
+        "calibrated": True,
+        "raw": bars.raw,
+        "one_pass": bars.one_pass,
+        "measured_over_raw": measured_raw,
+        "measured_over_one_pass": measured_one_pass,
+        "margin_raw": round(bars.raw - measured_raw, 2) if bars.raw is not None else None,
+        "margin_one_pass": (
+            round(bars.one_pass - measured_one_pass, 2) if bars.one_pass is not None else None
+        ),
+        "within": (bars.raw is None or measured_raw <= bars.raw)
+        and (bars.one_pass is None or measured_one_pass <= bars.one_pass),
+        "note": "margin is the bar minus the measured ratio: positive is inside the bar",
+    }
 
 
 def _warm_walk(driver: LanceDbEmbeddedStore, admission: StaticAdmission) -> None:
@@ -396,7 +502,7 @@ def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri
 
     admission = _admission()
     _warm_walk(driver, admission)
-    walk = walk_pages(driver, admission, bar=calibrated_bar(rows))
+    walk = walk_pages(driver, admission, bars=calibrated_bars(shape, rows))
     window = walk.ids[:_HYDRATION_WINDOW]
     hydration = hydration_ms(driver, window)
     entry = walk.summary(
@@ -405,6 +511,7 @@ def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri
         page_size=int(driver_module._SCAN_PAGE),  # noqa: SLF001
     )
     entry["shape"] = shape
+    entry["bars"] = bars_block(shape=shape, rows=rows, walk=walk)
     entry["dataset"] = dataset_shape(driver._table, uri)  # noqa: SLF001
     entry["hydration"] = {
         "window": len(window),
@@ -679,6 +786,7 @@ def _page_risk(series: list[dict[str, Any]], page_size: int) -> dict[str, Any] |
         "projected_per_page_ms": round(per_page_ms, 1),
         "pages_at_1m": pages_at_a_million,
         "projected_1m_ms": round(projected, 1),
+        "is_floor": measured_ms is None,
         "measured_1m_ms": measured_ms,
         "statement": statement,
     }
@@ -812,6 +920,36 @@ def render_markdown(record: dict[str, Any]) -> str:
             f" | {entry['single_scan_ms']} | {entry['walk_over_single_scan']}"
             f" | {entry['one_pass_ids_ms']} | {entry['walk_over_one_pass']} |"
         )
+    append("")
+    append("## Rounds and calibrated bars")
+    append("")
+    append(
+        "| corpus | rounds | walk/scan best-worst | walk/one pass best-worst | raw bar"
+        " | one pass bar | margin raw | margin one pass |"
+    )
+    append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for entry in record["corpora"]:
+        bars = entry["bars"]
+        cells = (
+            f"{bars['raw']} | {bars['one_pass']} | {bars['margin_raw']} | {bars['margin_one_pass']}"
+            if bars["calibrated"]
+            else "ungated | ungated | ungated | ungated"
+        )
+        append(
+            f"| {entry['name']} | {entry['rounds']}"
+            f" | {entry['walk_over_single_scan_best']}-{entry['walk_over_single_scan_worst']}"
+            f" | {entry['walk_over_one_pass_best']}-{entry['walk_over_one_pass_worst']}"
+            f" | {cells} |"
+        )
+    append("")
+    append(
+        "- every ratio is the median of the rounds in its row; the range beside it is its best and"
+        " worst round, so the spread the median rests on is visible"
+    )
+    append(
+        "- margin is the bar minus the measured ratio: positive is inside the bar, and an ungated"
+        " bar means this shape and row count has no calibrated bar"
+    )
     append("")
     append("## Per page")
     append("")
