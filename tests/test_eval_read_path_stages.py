@@ -171,6 +171,49 @@ def test_the_sum_check_gates_the_residual_against_the_tolerance() -> None:
     assert skewed["residual_p50_ms"] == 0.1
 
 
+def test_the_sum_check_reports_a_residual_outside_the_tolerance() -> None:
+    """A payload that is complete and consistent can land a millisecond outside the band.
+
+    The residual is the glue between two independently timed arms, so a residual
+    outside a fixed share of the total says something about the machine's load as
+    much as about the decomposition. It is published with its margin and its flag,
+    and it does not fail the run.
+    """
+    outside = stages.sum_check({"p50_ms": 6.42, "p95_ms": 7.9}, {"p50_ms": 122.6})
+
+    assert outside["tolerance_ms"] == 6.13
+    assert outside["ok"] is False
+    assert outside["gated"] is False
+    assert outside["margin_ms"] == -0.29
+    assert "not gated" in outside["note"]
+
+    inside = stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": 900.0})
+
+    assert inside["ok"] is True
+    assert inside["gated"] is False
+    assert inside["margin_ms"] == 44.7
+
+
+def test_a_residual_outside_the_tolerance_does_not_fail_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exit code is what makes a run fail: the flag alone must not."""
+    (tmp_path / "chunks.lance").mkdir()
+    values = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    record = _record(values)
+    record["sum_check"] = stages.sum_check({"p50_ms": 6.42, "p95_ms": 7.9}, {"p50_ms": 122.6})
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001 - the record's prose is the unit
+    monkeypatch.setattr(stages, "run", lambda *args, **kwargs: record)
+    monkeypatch.setattr(stages, "write_record", lambda *args, **kwargs: (tmp_path / "a.json", "a.md"))
+
+    assert record["sum_check"]["ok"] is False
+    assert stages.main(["--home", str(tmp_path), "--out", str(tmp_path)]) == 0
+    assert "reported, not gated" in stages.render_markdown(record)  # type: ignore[arg-type]
+
+
 def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
     """A hand-built record complete enough for the verdict and the Markdown."""
     stage_order = list(stages.STAGES)
