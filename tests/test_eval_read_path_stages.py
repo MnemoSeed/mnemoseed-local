@@ -38,6 +38,12 @@ _ROWS = 6
 #: the sum would still be caught, a slow machine would not fail the run.
 _FIXTURE_RESIDUAL_SHARE = 0.4
 
+#: How much of the measured total the staged arms must account for. A six-row
+#: home's absolute cost is the host's clock, so the claim the fixture can carry is
+#: the ratio between the staged arms and the total: if the stage clocks saw none
+#: of the work, the staged sum collapses against the total on any machine.
+_FIXTURE_STAGED_SHARE = 0.5
+
 #: The gate's own terms, re-stated here so the tolerance formula is pinned.
 _SUM_TOLERANCE_FLOOR_MS = 1.0
 _SUM_TOLERANCE_SHARE = 0.05
@@ -133,12 +139,15 @@ def test_the_record_carries_real_hits_and_matches_the_staged_pass(
 
     assert record["counts"]["hits"] > 0
     assert record["counts"]["gated"] > 0
-    assert record["total"]["p50_ms"] > 1.0
     assert record["fidelity"] == {"compared": 2, "mismatches": 0, "mismatch_example": None}
-    # The fixture's total is a few milliseconds, so its residual is the glue around
-    # the staged pass and nothing more: the claim that survives the noise is that
-    # the stages account for the bulk of the total, never that the gate passes.
     total_p50 = float(record["total"]["p50_ms"])
+    staged_p50 = sum(float(record["stages"][name]["p50_ms"]) for name in stages.STAGES)
+    assert total_p50 > 0.0
+    # The fixture's total is a few milliseconds, so its residual is the glue around
+    # the staged pass and nothing more: the claims that survive the noise are that
+    # the staged arms account for the bulk of the total and that the gate is the
+    # comparison, never that a wall-clock floor was cleared.
+    assert staged_p50 >= _FIXTURE_STAGED_SHARE * total_p50
     assert record["sum_check"]["residual_p50_ms"] < total_p50
     assert record["sum_check"]["residual_p50_ms"] <= _FIXTURE_RESIDUAL_SHARE * total_p50
     assert record["sum_check"]["tolerance_ms"] == round(
@@ -146,7 +155,34 @@ def test_the_record_carries_real_hits_and_matches_the_staged_pass(
     )
 
 
-def test_the_sum_check_gates_the_residual_against_the_tolerance() -> None:
+def test_the_fixture_notices_a_staged_pass_that_measured_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fixture's ratio is what rejects a pass whose stage clocks saw no work.
+
+    The measured total stays at a few milliseconds either way, so nothing about the
+    absolute cost of this home can carry the claim: only the staged arms against
+    the total can.
+    """
+    stores = _boot(tmp_path, monkeypatch)
+    real = stages.staged_search
+
+    def unmeasured(*args: object, **kwargs: object) -> stages.StagedSearch:
+        staged = real(*args, **kwargs)  # type: ignore[arg-type]
+        return dataclasses.replace(staged, stages_ms={name: 0.0 for name in stages.STAGES})
+
+    monkeypatch.setattr(stages, "staged_search", unmeasured)
+    record = stages.measure_stores(stores, rows=_ROWS, queries=1, repeats=1, probes=["body of c1"])
+
+    total_p50 = float(record["total"]["p50_ms"])
+    staged_p50 = sum(float(record["stages"][name]["p50_ms"]) for name in stages.STAGES)
+
+    assert total_p50 > 1.0, "the measured search still costs what this host charges"
+    assert staged_p50 < _FIXTURE_STAGED_SHARE * total_p50
+    assert record["sum_check"]["residual_p50_ms"] > _FIXTURE_RESIDUAL_SHARE * total_p50
+
+
+def test_the_sum_check_compares_the_residual_against_the_tolerance() -> None:
     """The flag is the comparison, on a record whose numbers are known."""
     within = stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": 900.0})
 
@@ -212,6 +248,46 @@ def test_a_residual_outside_the_tolerance_does_not_fail_the_run(
     assert record["sum_check"]["ok"] is False
     assert stages.main(["--home", str(tmp_path), "--out", str(tmp_path)]) == 0
     assert "reported, not gated" in stages.render_markdown(record)  # type: ignore[arg-type]
+
+
+def test_a_residual_that_swallows_a_stage_is_named_apart_from_a_narrow_overrun() -> None:
+    """A gross residual and a millisecond overrun are different findings, not one flag."""
+    narrow = stages.sum_check({"p50_ms": 6.42, "p95_ms": 7.9}, {"p50_ms": 122.6})
+    wide = stages.sum_check({"p50_ms": 40.0, "p95_ms": 45.0}, {"p50_ms": 122.6})
+
+    assert narrow["ok"] is False
+    assert narrow["wide_anomaly"] is False
+    assert wide["ok"] is False
+    assert wide["wide_anomaly"] is True
+    assert wide["gated"] is False, "a wide residual is still reported, not gated"
+    assert wide["residual_share_of_total_p50"] == 0.3263
+    assert "unexplained" in wide["wide_note"]
+    assert "unexplained" not in narrow["wide_note"]
+
+
+def test_a_wide_residual_is_named_in_the_record_and_still_does_not_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The record and the stderr line name a gross residual, and the run still exits 0."""
+    (tmp_path / "chunks.lance").mkdir()
+    values = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    record = _record(values)
+    record["sum_check"] = stages.sum_check({"p50_ms": 40.0, "p95_ms": 45.0}, {"p50_ms": 122.6})
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001 - the record's prose is the unit
+    monkeypatch.setattr(stages, "run", lambda *args, **kwargs: record)
+    monkeypatch.setattr(stages, "write_record", lambda *args, **kwargs: (tmp_path / "a.json", "a.md"))
+
+    assert stages.main(["--home", str(tmp_path), "--out", str(tmp_path)]) == 0
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+    caught = capsys.readouterr()
+
+    assert "wide anomaly" in markdown
+    assert "unexplained" in markdown
+    assert "wide anomaly" in caught.err
 
 
 def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:

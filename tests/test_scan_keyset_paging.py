@@ -382,7 +382,7 @@ def test_the_walk_of_170k_rows_holds_the_one_pass_invariants(
 
 
 def test_the_walk_of_170k_rows_stays_within_the_calibrated_bars(large_cost: _CostRounds) -> None:
-    bars = walk_mod.calibrated_bars("synthetic", _LARGE_ROWS)
+    bars = walk_mod.calibrated_bars("synthetic", _LARGE_ROWS, int(lancedb_embedded._SCAN_PAGE))
 
     assert bars is not None
     assert bars.raw is not None and bars.one_pass is not None
@@ -395,7 +395,7 @@ def test_the_walk_of_170k_rows_stays_within_the_calibrated_bars(large_cost: _Cos
 def test_the_walk_of_300k_rows_stays_within_its_bars_and_its_growth(
     large_cost: _CostRounds, huge_cost: _CostRounds
 ) -> None:
-    bars = walk_mod.calibrated_bars("synthetic", _HUGE_ROWS)
+    bars = walk_mod.calibrated_bars("synthetic", _HUGE_ROWS, int(lancedb_embedded._SCAN_PAGE))
 
     assert bars is not None
     assert bars.raw is not None and bars.one_pass is not None
