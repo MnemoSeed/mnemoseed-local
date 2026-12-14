@@ -7,8 +7,11 @@ re-scan of everything before every boundary, and only a measurement separates
 the two: an offset cursor re-scans from the top on every page (cost growing with
 the row count twice over), a cursor on the ordering key reads only the rows past
 it. This instrument times the driver's own page query — the page it publishes is
-the page the driver asks for — on a real corpus copy, and on synthetic tables of
-the rebuilt shape at the row counts the trigger rules consider.
+the page the driver asks for and reads — on a real corpus copy, and on synthetic
+tables of the rebuilt shape at the row counts the trigger rules consider. The
+guard's last resort is cost: a driver that materializes every correct page and
+then re-walks the table another way returns the same ids over the same pages, so
+only the gross divergence between its own walk and the timed one separates it.
 
 The cost is published against two baselines of the same table: the raw
 projection scan, and that same scan converted to ids the way the walk converts
@@ -16,7 +19,9 @@ them. The second is the like-for-like one — the walk's own id extraction is
 charged to the baseline too — and the first keeps the raw read visible. Each
 round pays the walk and both baselines, so a ratio is formed inside one round and
 published as the median over rounds; the baselines themselves are published as
-their own medians.
+their own medians. Every walk publishes the rounds behind those medians, its best
+and worst round, and — where the shape and row count are calibrated — the bar and
+the margin the run held against it.
 
 The synthetic tables are a fresh temp home each run: the real schema, a dim-64
 dense vector and none of the content columns, which is all an id projection scan
@@ -38,6 +43,7 @@ import os
 import statistics
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,8 +65,10 @@ if TYPE_CHECKING:
 __all__ = [
     "AdmissionWalk",
     "PageTiming",
+    "WalkBars",
     "WalkRound",
-    "calibrated_bar",
+    "bars_block",
+    "calibrated_bars",
     "measure_home",
     "measure_synthetic",
     "walk_pages",
@@ -82,17 +90,71 @@ _DEFAULT_SYNTHETIC_ROWS = (170_000, 300_000)
 #: for the shipped top_k of 20.
 _HYDRATION_WINDOW = 80
 
-#: The one-pass cost a walk must hold at a measured row count. Only the
-#: calibrated scales are gated: another scale publishes its ratio ungated.
-_CALIBRATED_BARS = {170_000: 1.30, 300_000: 1.45}
-
 #: The row count the measured per-page cost is projected to.
 _MILLION_ROWS = 1_000_000
 
+#: The gross-divergence bound on the driver's own admission walk against the timed one.
+#:
+#: Both sides are the fastest of their runs — the driver's walk is repeated exactly as
+#: often as the timed walk — because one run against the fastest of five inflates the
+#: ratio on a loaded host, and a defect inside ``_page_query`` makes both sides take the
+#: same slow path, where a single sample reads as a divergence that is not there. With
+#: like compared with like an honest driver measures 0.93-1.09 over six walks on this
+#: machine, while a driver that materializes every correct page and then pages by OFFSET
+#: does the walk twice and measures 2.66-2.84: the bound sits 1.65x above the worst
+#: honest reading, and the cheapest divergence is 1.48x above the bound. It is
+#: deliberately loose: it answers "is this the walk we timed" and never "how fast is
+#: this walk".
+_DRIVER_WALK_BAR = 1.8
 
-def calibrated_bar(rows: int) -> float | None:
-    """The calibrated one-pass bar for a table of `rows` rows, if it has one."""
-    return _CALIBRATED_BARS.get(rows)
+#: The growth gate: the row-count exponent between two measured scales above which the
+#: walk is refused. The verdict's class bands below are what the shape word is chosen
+#: from, and they are not this gate.
+GROWTH_BAR = 1.35
+_GROWTH_LINEAR_AT = 1.25
+_GROWTH_QUADRATIC_AT = 1.5
+
+
+@dataclass(frozen=True)
+class WalkBars:
+    """The two calibrated bars a walk's ratios must hold, or nothing where none is calibrated.
+
+    Both baselines are gated: the raw projection scan is the read in the record,
+    and one pass yielding the same ids is the like-for-like term. A bar that is
+    ``None`` is not gated at that baseline.
+    """
+
+    raw: float | None = None
+    one_pass: float | None = None
+
+
+#: The page size the bars were calibrated at: the walk's own constant when they were
+#: measured. The offset cursor's magnitude is the page count, which is rows over
+#: page size, so a bar measured at one page size is not a bound at another.
+_CALIBRATION_PAGE_SIZE = 50_000
+
+#: The calibrated bars, per dataset shape, measured row count and page size.
+#:
+#: Each bar is 1.15 times the **worst** reading seen at that scale, rounded up to
+#: the next 0.05. A reading is the median of one run's five per-round ratios taken
+#: over independent processes on fresh tables — walk over the raw projection scan
+#: 1.212-1.418 at 170k and 1.300-1.496 at 300k, walk over one pass 1.140-1.330 and
+#: 1.214-1.389 — so "worst" is the top of a measured spread of run medians, not a
+#: single round of a single run: 1.15 x 1.418 -> 1.65, 1.15 x 1.330 -> 1.55,
+#: 1.15 x 1.496 -> 1.75, 1.15 x 1.389 -> 1.60. Only the synthetic shape at the
+#: walk's own page size is calibrated: a copied corpus of the same row count
+#: carries a different fragment layout, so it inherits nothing. The offset cursor —
+#: the defect these bars exist to refuse — measures 1.87x and 2.50x one pass at
+#: 170k and 300k (2.11x and 3.06x the raw scan), so every bar sits between the two.
+_CALIBRATED_BARS: dict[tuple[str, int, int], WalkBars] = {
+    ("synthetic", 170_000, _CALIBRATION_PAGE_SIZE): WalkBars(raw=1.65, one_pass=1.55),
+    ("synthetic", 300_000, _CALIBRATION_PAGE_SIZE): WalkBars(raw=1.75, one_pass=1.60),
+}
+
+
+def calibrated_bars(shape: str, rows: int, page_size: int) -> WalkBars | None:
+    """The calibrated bars of a table of `rows` rows in `shape` at `page_size`, if any."""
+    return _CALIBRATED_BARS.get((shape, rows, page_size))
 
 
 @dataclass(frozen=True)
@@ -137,6 +199,10 @@ class AdmissionWalk:
     total_ms: float
     single_scan_ms: float
     one_pass_ids_ms: float
+    #: The fastest of the driver's own admission walk runs while the guard held it;
+    #: ``None`` when the walk was measured without verification. It is compared with
+    #: the fastest timed round, so both sides use the same estimator.
+    driver_walk_best_ms: float | None = None
 
     @property
     def pages(self) -> int:
@@ -157,6 +223,9 @@ class AdmissionWalk:
     def summary(self, *, name: str, rows: int, page_size: int) -> dict[str, Any]:
         """The record entry for one table's walk."""
         page_ms = self.page_ms
+        walk_ms = [round_.walk_ms for round_ in self.rounds]
+        raw_ratios = [round_.walk_over_single_scan for round_ in self.rounds]
+        one_pass_ratios = [round_.walk_over_one_pass for round_ in self.rounds]
         return {
             "name": name,
             "rows": rows,
@@ -165,6 +234,8 @@ class AdmissionWalk:
             "ids": len(self.ids),
             "rounds": len(self.rounds),
             "total_ms": round(self.total_ms, 1),
+            "walk_best_ms": round(min(walk_ms), 1),
+            "walk_ms_per_round": [round(value, 1) for value in walk_ms],
             "us_per_row": round(self.total_ms * 1000.0 / rows, 3) if rows else 0.0,
             "page_ms_median": round(statistics.median(page_ms), 1) if page_ms else 0.0,
             "page_ms_first": round(page_ms[0], 1) if page_ms else 0.0,
@@ -173,9 +244,13 @@ class AdmissionWalk:
             "one_pass_ids_ms": round(self.one_pass_ids_ms, 1),
             "walk_over_single_scan": round(self.walk_over_single_scan, 2),
             "walk_over_one_pass": round(self.walk_over_one_pass, 2),
+            "walk_over_single_scan_best": round(min(raw_ratios), 2),
+            "walk_over_single_scan_worst": round(max(raw_ratios), 2),
+            "walk_over_one_pass_best": round(min(one_pass_ratios), 2),
+            "walk_over_one_pass_worst": round(max(one_pass_ratios), 2),
             "round_ratios": {
-                "walk_over_single_scan": [round(round_.walk_over_single_scan, 2) for round_ in self.rounds],
-                "walk_over_one_pass": [round(round_.walk_over_one_pass, 2) for round_ in self.rounds],
+                "walk_over_single_scan": [round(value, 2) for value in raw_ratios],
+                "walk_over_one_pass": [round(value, 2) for value in one_pass_ratios],
             },
             "per_page": [
                 {"cursor": page.cursor, "rows": page.rows, "ms": round(page.ms, 1)} for page in self.per_page
@@ -269,22 +344,125 @@ def _median_pages(samples: list[_Sample]) -> tuple[PageTiming, ...]:
     )
 
 
+@dataclass(frozen=True)
+class _DeliveredPage:
+    """One page the driver asked for, and the ids it read out of that page."""
+
+    cursor: str | None
+    ids: list[str]
+
+
+@dataclass(frozen=True)
+class _PageReads:
+    """What the driver read out of the pages it asked for, and what the guard could not see."""
+
+    pages: list[_DeliveredPage]
+    unrecorded: list[str]
+
+
+class _RecordedPage:
+    """One page query, with the ids the driver takes out of it recorded as it reads them.
+
+    A page is read through ``to_list`` or ``to_arrow``. Any other access is delegated
+    to the wrapped query and remembered by its method name, so the guard can say which
+    read it could not see instead of reporting an empty page.
+    """
+
+    def __init__(self, query: Any, *, cursor: str | None, reads: _PageReads) -> None:
+        self._query = query
+        self._cursor = cursor
+        self._reads = reads
+
+    def _record(self, ids: list[str]) -> None:
+        self._reads.pages.append(_DeliveredPage(cursor=self._cursor, ids=ids))
+
+    def to_list(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = self._query.to_list()
+        self._record([str(row["chunk_id"]) for row in rows])
+        return rows
+
+    def to_arrow(self) -> Any:
+        table = self._query.to_arrow()
+        self._record([str(chunk_id) for chunk_id in table.column("chunk_id").to_pylist()])
+        return table
+
+    def __getattr__(self, name: str) -> Any:
+        self._reads.unrecorded.append(name)
+        return getattr(self._query, name)
+
+
+def _one_recorded_run(
+    driver: LanceDbEmbeddedStore, admission: StaticAdmission, *, reads: _PageReads
+) -> tuple[list[str], float]:
+    """One ``_admitted_ids`` run behind the recorder: the ids, and what it cost."""
+    original = driver._page_query  # noqa: SLF001 - the page the instrument times
+
+    def recorded(where: str | None, *, cursor: str | None, columns: Sequence[str]) -> Any:
+        query = original(where, cursor=cursor, columns=columns)
+        return _RecordedPage(query, cursor=cursor, reads=reads)
+
+    driver._page_query = recorded  # type: ignore[method-assign]
+    began = time.perf_counter()
+    try:
+        ids = driver._admitted_ids(admission)  # noqa: SLF001 - fidelity against the driver
+    finally:
+        del driver._page_query  # type: ignore[misc]
+    return ids, (time.perf_counter() - began) * 1000.0
+
+
+def _admitted_ids_under_record(
+    driver: LanceDbEmbeddedStore, admission: StaticAdmission, *, runs: int
+) -> tuple[list[str], _PageReads, float]:
+    """What ``_admitted_ids`` returns, what it read out of its first run, and what it best cost.
+
+    The walk is run ``runs`` times and the fastest run is published, because the timed
+    walk is compared the same way: one run against the fastest of five would inflate
+    the ratio on a loaded host, and a defect inside the page query itself — where the
+    driver and the mirrored walk take the same slow path — would read as a divergence
+    that is not there. Only the first run's pages are checked: the ids are the same in
+    every run, and a page read the guard cannot see shows up there whichever run it is.
+    """
+    first_reads = _PageReads(pages=[], unrecorded=[])
+    ids, first_ms = _one_recorded_run(driver, admission, reads=first_reads)
+    costs = [first_ms]
+    for _ in range(max(1, runs) - 1):
+        _, run_ms = _one_recorded_run(driver, admission, reads=_PageReads(pages=[], unrecorded=[]))
+        costs.append(run_ms)
+    return ids, first_reads, min(costs)
+
+
 def walk_pages(
     driver: LanceDbEmbeddedStore,
     admission: StaticAdmission,
     *,
     verify: bool = True,
     repeats: int = 5,
-    bar: float | None = None,
+    bars: WalkBars | None = None,
 ) -> AdmissionWalk:
     """Run the driver's paged walk, timing every page it asks for.
 
     The page query is the driver's own ``_page_query``: whatever WHERE clause,
     projection, ordering, page size and cursor that method issues is what gets
     timed and published, so a driver that pages some other way publishes the cost
-    of paging that way. ``verify`` compares its ids with what ``_admitted_ids``
-    returns and with one unbounded scan of the same clause — the second check —
-    and ``bar`` refuses a walk that costs more than its calibrated one-pass gate.
+    of paging that way. ``verify`` compares the ids of every round with each other
+    and with one unbounded scan of the same clause, then runs ``_admitted_ids``
+    behind a recorder on that page query: the pages it reads must be as many as the
+    timed walk asked for — at a fixed page size that pins the page boundaries — and
+    the ids it returns must be the ids it read out of them. Reading a page through a
+    method the recorder does not know is refused by that name. The last check is the
+    one no sequence can answer: a driver can read every correct page and then re-walk
+    the table another way, so the driver's own walk is run as often as the timed one
+    and the fastest of each is compared — one run against the fastest of five would
+    inflate the ratio on a loaded host, and a defect inside the page query itself makes
+    both sides slow together. A driver past ``_DRIVER_WALK_BAR`` is refused; the bound
+    is a gross-divergence check, not a precision claim.
+    ``bars`` refuses a walk past either calibrated bar, and it refuses *before* the
+    cost bound: a walk whose ratios are past a calibrated bar is diagnosed as a walk,
+    and the cost bound is left for the shape whose ratios look healthy.
+
+    The guard is anchored on ``_admitted_ids``: it is the method the instrument
+    mirrors, so a read path whose admission scan moves behind another method needs
+    this check re-anchored, or the record times a walk nobody runs.
 
     The walk and its baselines are read `repeats` times in interleaved rounds; the
     ratios are the median of the per-round ones and both baselines are published.
@@ -310,24 +488,44 @@ def walk_pages(
             )
         )
     ids = samples[0].ids
+    pages = len(samples[0].per_page)
+    rounds = tuple(sample.round_ for sample in samples)
+    driver_walk_best_ms: float | None = None
     if verify:
         if any(sample.ids != ids for sample in samples):
             raise RuntimeError(
                 f"the walk returned {len(ids)} ids in one round and {len(samples[-1].ids)} in"
                 f" another: the instrument no longer mirrors _admitted_ids"
             )
-        expected = driver._admitted_ids(admission)  # noqa: SLF001
+        expected, reads, driver_walk_best_ms = _admitted_ids_under_record(
+            driver, admission, runs=max(1, repeats)
+        )
         if expected != ids:
             raise RuntimeError(
                 f"the paged walk returned {len(ids)} ids but the driver returned"
                 f" {len(expected)}: the instrument no longer mirrors _admitted_ids"
+            )
+        if reads.unrecorded:
+            raise RuntimeError(
+                f"the driver read its pages through {sorted(set(reads.unrecorded))}, which this"
+                f" guard does not record: the walk it runs cannot be compared with the one timed"
+            )
+        read = [chunk_id for page in reads.pages for chunk_id in page.ids]
+        if read != ids:
+            raise RuntimeError(
+                f"the driver returned {len(ids)} ids but read {len(read)} out of the pages it asked"
+                f" for: the instrument no longer mirrors _admitted_ids"
+            )
+        if len(reads.pages) != pages:
+            raise RuntimeError(
+                f"the driver's admission walk asked for {len(reads.pages)} pages but the timed walk"
+                f" asked for {pages}: the instrument no longer mirrors _admitted_ids"
             )
         if samples[0].one_pass_ids != ids:
             raise RuntimeError(
                 f"the paged walk returned {len(ids)} ids but one unbounded scan of the"
                 f" same clause returned {len(samples[0].one_pass_ids)}: the walk is not one pass"
             )
-    rounds = tuple(sample.round_ for sample in samples)
     walk = AdmissionWalk(
         ids=ids,
         per_page=_median_pages(samples),
@@ -335,14 +533,103 @@ def walk_pages(
         total_ms=statistics.median(round_.walk_ms for round_ in rounds),
         single_scan_ms=statistics.median(round_.single_scan_ms for round_ in rounds),
         one_pass_ids_ms=statistics.median(round_.one_pass_ids_ms for round_ in rounds),
+        driver_walk_best_ms=driver_walk_best_ms,
     )
-    if bar is not None and walk.walk_over_one_pass > bar:
+    if bars is not None:
+        if bars.raw is not None and walk.walk_over_single_scan > bars.raw:
+            raise RuntimeError(
+                f"the walk cost {walk.walk_over_single_scan:.2f}x the raw projection scan of the"
+                f" same rows, past the calibrated bar of {bars.raw:.2f}x: its pages are re-reading"
+                f" rows the earlier pages already returned"
+            )
+        if bars.one_pass is not None and walk.walk_over_one_pass > bars.one_pass:
+            raise RuntimeError(
+                f"the walk cost {walk.walk_over_one_pass:.2f}x one pass yielding the same ids over"
+                f" {len(ids)} rows, past the calibrated bar of {bars.one_pass:.2f}x: its pages are"
+                f" re-reading rows the earlier pages already returned"
+            )
+    timed_walk_ms = min(round_.walk_ms for round_ in rounds)
+    if driver_walk_best_ms is not None and driver_walk_best_ms > _DRIVER_WALK_BAR * timed_walk_ms:
         raise RuntimeError(
-            f"the walk cost {walk.walk_over_one_pass:.2f}x one pass yielding the same ids over"
-            f" {len(ids)} rows, past the calibrated bar of {bar:.2f}x: its pages are re-reading"
-            f" rows the earlier pages already returned"
+            f"the driver's own admission walk took {driver_walk_best_ms:.1f} ms against the"
+            f" {timed_walk_ms:.1f} ms the timed walk took at its fastest,"
+            f" {driver_walk_best_ms / timed_walk_ms:.2f}x past the gross-divergence bound of"
+            f" {_DRIVER_WALK_BAR:.2f}x: it is paying for work the timed pages do not cover"
         )
     return walk
+
+
+def cost_block(walk: AdmissionWalk) -> dict[str, Any]:
+    """How the driver's own walk priced against the timed one, and the bound it is read against.
+
+    Both sides are the fastest of their runs: the driver's own admission walk is repeated
+    as often as the timed walk and the minimum of each is what divides the other, so a
+    load that slows one run cannot read as a divergence. The bound is a
+    gross-divergence check, not a precision claim: the two do the same work, so an
+    honest driver lands near 1.0 and only a walk that pays for work the timed pages do
+    not cover leaves it.
+    """
+    if walk.driver_walk_best_ms is None or not walk.rounds:
+        return {
+            "compared": False,
+            "note": "the driver's own walk was not compared with the timed one in this run",
+        }
+    timed_ms = min(round_.walk_ms for round_ in walk.rounds)
+    ratio = walk.driver_walk_best_ms / timed_ms if timed_ms > 0 else 0.0
+    return {
+        "compared": True,
+        "driver_walk_best_ms": round(walk.driver_walk_best_ms, 1),
+        "timed_walk_best_ms": round(timed_ms, 1),
+        "ratio": round(ratio, 2),
+        "bar": _DRIVER_WALK_BAR,
+        "margin": round(_DRIVER_WALK_BAR - ratio, 2),
+        "within": ratio <= _DRIVER_WALK_BAR,
+        "note": (
+            "fastest driver run against the fastest timed round: a gross-divergence bound, not a"
+            " precision claim, because the two do the same work"
+        ),
+    }
+
+
+def bars_block(*, shape: str, rows: int, page_size: int, walk: AdmissionWalk) -> dict[str, Any]:
+    """The calibrated bars of one table and how far its measured ratios sit inside them.
+
+    The comparison is the unrounded ratio, the one the walk's own gate refuses on;
+    only the published figures are rounded, so a record can never show a ratio
+    sitting on a bar with a zero margin while the gate refuses it.
+    """
+    bars = calibrated_bars(shape, rows, page_size)
+    measured_raw = walk.walk_over_single_scan
+    measured_one_pass = walk.walk_over_one_pass
+    if bars is None:
+        return {
+            "calibrated": False,
+            "raw": None,
+            "one_pass": None,
+            "measured_over_raw": round(measured_raw, 2),
+            "measured_over_one_pass": round(measured_one_pass, 2),
+            "margin_raw": None,
+            "margin_one_pass": None,
+            "within": None,
+            "note": (
+                f"no calibrated bar for shape {shape!r} at {rows} rows and {page_size} rows a page:"
+                " the measured ratios are published ungated"
+            ),
+        }
+    return {
+        "calibrated": True,
+        "raw": bars.raw,
+        "one_pass": bars.one_pass,
+        "measured_over_raw": round(measured_raw, 2),
+        "measured_over_one_pass": round(measured_one_pass, 2),
+        "margin_raw": round(bars.raw - measured_raw, 2) if bars.raw is not None else None,
+        "margin_one_pass": (
+            round(bars.one_pass - measured_one_pass, 2) if bars.one_pass is not None else None
+        ),
+        "within": (bars.raw is None or measured_raw <= bars.raw)
+        and (bars.one_pass is None or measured_one_pass <= bars.one_pass),
+        "note": "margin is the bar minus the measured ratio: positive is inside the bar",
+    }
 
 
 def _warm_walk(driver: LanceDbEmbeddedStore, admission: StaticAdmission) -> None:
@@ -396,15 +683,14 @@ def study(driver: LanceDbEmbeddedStore, *, name: str, shape: str, rows: int, uri
 
     admission = _admission()
     _warm_walk(driver, admission)
-    walk = walk_pages(driver, admission, bar=calibrated_bar(rows))
+    page_size = int(driver_module._SCAN_PAGE)  # noqa: SLF001
+    walk = walk_pages(driver, admission, bars=calibrated_bars(shape, rows, page_size))
     window = walk.ids[:_HYDRATION_WINDOW]
     hydration = hydration_ms(driver, window)
-    entry = walk.summary(
-        name=name,
-        rows=rows,
-        page_size=int(driver_module._SCAN_PAGE),  # noqa: SLF001
-    )
+    entry = walk.summary(name=name, rows=rows, page_size=page_size)
     entry["shape"] = shape
+    entry["bars"] = bars_block(shape=shape, rows=rows, page_size=page_size, walk=walk)
+    entry["driver_cost"] = cost_block(walk)
     entry["dataset"] = dataset_shape(driver._table, uri)  # noqa: SLF001
     entry["hydration"] = {
         "window": len(window),
@@ -554,6 +840,11 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
     reason, and it is only computed within one shape: a copied corpus carries
     thousands of live fragments while a table appended in batches carries a
     handful.
+
+    Two fits are published because a disturbed run moves them apart: ``exponent``
+    divides each scale's median walk, ``exponent_best_round`` divides each scale's
+    fastest walk. A disturbance only adds time, so the second is the estimate the
+    growth gate reads, and the first is what the run actually showed.
     """
     measured: list[dict[str, Any]] = []
     shapes = sorted({str(entry["shape"]) for entry in corpora})
@@ -567,6 +858,16 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if large_rows <= small_rows or small_ms <= 0 or large_ms <= 0:
                 continue
             page_ratio = float(large["pages"]) / float(small["pages"]) if small["pages"] else 0.0
+            row_ratio = math.log(large_rows / small_rows)
+            small_best = small.get("walk_best_ms")
+            large_best = large.get("walk_best_ms")
+            best_ratio = (
+                float(large_best) / float(small_best)
+                if small_best and large_best and float(small_best) > 0
+                else None
+            )
+            best_exponent = round(math.log(best_ratio) / row_ratio, 2) if best_ratio is not None else None
+            median_exponent = round(math.log(large_ms / small_ms) / row_ratio, 2)
             measured.append(
                 {
                     "shape": shape,
@@ -574,17 +875,25 @@ def _growth(corpora: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "to_rows": large_rows,
                     "rows_ratio": round(large_rows / small_rows, 2),
                     "total_ms_ratio": round(large_ms / small_ms, 2),
+                    "best_round_ms_ratio": round(best_ratio, 2) if best_ratio is not None else None,
                     "pages_ratio": round(page_ratio, 2),
                     "us_per_row_ratio": (
                         round(float(large["us_per_row"]) / float(small["us_per_row"]), 2)
                         if float(small["us_per_row"])
                         else 0.0
                     ),
-                    "exponent": round(math.log(large_ms / small_ms) / math.log(large_rows / small_rows), 2),
+                    "exponent": median_exponent,
+                    "exponent_best_round": best_exponent,
+                    "gate_bar": GROWTH_BAR,
+                    "within_gate": (
+                        (best_exponent if best_exponent is not None else median_exponent) <= GROWTH_BAR
+                    ),
                     "exponent_basis": (
                         "pages x per-page cost over one pass (each page reads only the rows past its"
                         " cursor, so the exponent approaches 1); a row-count exponent, not a"
-                        " fragment count"
+                        " fragment count. exponent divides each scale's median walk;"
+                        " exponent_best_round divides each scale's fastest round, the estimate a"
+                        " disturbance cannot inflate, and that is the one the growth gate reads"
                     ),
                 }
             )
@@ -679,6 +988,7 @@ def _page_risk(series: list[dict[str, Any]], page_size: int) -> dict[str, Any] |
         "projected_per_page_ms": round(per_page_ms, 1),
         "pages_at_1m": pages_at_a_million,
         "projected_1m_ms": round(projected, 1),
+        "is_floor": measured_ms is None,
         "measured_1m_ms": measured_ms,
         "statement": statement,
     }
@@ -692,6 +1002,9 @@ def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
         return {
             "shape": None,
             "worst_exponent": None,
+            "worst_exponent_median": None,
+            "gate_bar": GROWTH_BAR,
+            "bands": {"linear_at": _GROWTH_LINEAR_AT, "quadratic_at": _GROWTH_QUADRATIC_AT},
             "statement": (
                 "only one row-count scale was measured, so neither a growth shape nor a page-size"
                 " risk is claimed (not measured)"
@@ -699,11 +1012,16 @@ def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
             "page_size_risk": None,
             "hydration": hydration,
         }
-    exponents = [entry["exponent"] for entry in growth]
-    worst = max(exponents)
-    if worst <= 1.25:
+    median_worst = max(float(entry["exponent"]) for entry in growth)
+    worst = max(
+        float(entry["exponent_best_round"])
+        if entry.get("exponent_best_round") is not None
+        else float(entry["exponent"])
+        for entry in growth
+    )
+    if worst <= _GROWTH_LINEAR_AT:
         shape = "linear"
-    elif worst >= 1.5:
+    elif worst >= _GROWTH_QUADRATIC_AT:
         shape = "quadratic"
     else:
         shape = "superlinear"
@@ -711,8 +1029,13 @@ def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
     largest = max(series or corpora, key=lambda entry: int(entry["rows"]))
     statement = (
         f"the admission walk grows with a row-count exponent of {worst:.2f} between the measured"
-        f" scales of one dataset shape ({shape}); each page reads only the rows past its cursor, so"
-        f" the exponent approaches 1"
+        f" scales of one dataset shape ({shape}, from bands at {_GROWTH_LINEAR_AT:.2f} and"
+        f" {_GROWTH_QUADRATIC_AT:.2f}), which is"
+        f" {'inside' if worst <= GROWTH_BAR else 'past'} the growth gate of {GROWTH_BAR:.2f};"
+        f" that figure divides each scale's fastest round,"
+        f" the estimate a disturbance cannot inflate, and the same fit on each scale's median round"
+        f" reads {median_worst:.2f}; each page reads only the rows past its cursor, so the exponent"
+        f" approaches 1"
         f"; the largest measured table ({int(largest['rows'])} rows) pays"
         f" {float(largest['total_ms']):.1f} ms over {int(largest['pages'])} pages of"
         f" {page_size} rows, which is {float(largest['walk_over_one_pass']):.2f}x one pass yielding"
@@ -729,6 +1052,9 @@ def _verdict(corpora: list[dict[str, Any]], page_size: int) -> dict[str, Any]:
     return {
         "shape": shape,
         "worst_exponent": worst,
+        "worst_exponent_median": median_worst,
+        "gate_bar": GROWTH_BAR,
+        "bands": {"linear_at": _GROWTH_LINEAR_AT, "quadratic_at": _GROWTH_QUADRATIC_AT},
         "statement": statement,
         "page_size_risk": risk,
         "hydration": hydration,
@@ -813,6 +1139,56 @@ def render_markdown(record: dict[str, Any]) -> str:
             f" | {entry['one_pass_ids_ms']} | {entry['walk_over_one_pass']} |"
         )
     append("")
+    append("## Rounds and calibrated bars")
+    append("")
+    append(
+        "| corpus | rounds | walk/scan best-worst | walk/one pass best-worst | raw bar"
+        " | one pass bar | margin raw | margin one pass |"
+    )
+    append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for entry in record["corpora"]:
+        bars = entry["bars"]
+        cells = (
+            f"{bars['raw']} | {bars['one_pass']} | {bars['margin_raw']} | {bars['margin_one_pass']}"
+            if bars["calibrated"]
+            else "ungated | ungated | ungated | ungated"
+        )
+        append(
+            f"| {entry['name']} | {entry['rounds']}"
+            f" | {entry['walk_over_single_scan_best']}-{entry['walk_over_single_scan_worst']}"
+            f" | {entry['walk_over_one_pass_best']}-{entry['walk_over_one_pass_worst']}"
+            f" | {cells} |"
+        )
+    append("")
+    append(
+        "- every ratio is the median of the rounds in its row; the range beside it is its best and"
+        " worst round, so the spread the median rests on is visible"
+    )
+    append(
+        "- margin is the bar minus the measured ratio: positive is inside the bar, and an ungated"
+        " bar means this shape and row count has no calibrated bar"
+    )
+    append("")
+    append("## The driver's own walk")
+    append("")
+    append("| corpus | driver ms | fastest timed round ms | driver/timed | bound | margin |")
+    append("| --- | --- | --- | --- | --- | --- |")
+    for entry in record["corpora"]:
+        cost = entry["driver_cost"]
+        cells = (
+            f"{cost['driver_walk_best_ms']} | {cost['timed_walk_best_ms']} | {cost['ratio']}"
+            f" | {cost['bar']} | {cost['margin']}"
+            if cost["compared"]
+            else "not compared | not compared | not compared | not compared | not compared"
+        )
+        append(f"| {entry['name']} | {cells} |")
+    append("")
+    append(
+        "- the driver's own admission walk against the fastest timed round: both do the same work,"
+        " so an honest driver lands near 1.0 and the bound is a gross-divergence check, not a"
+        " precision claim — a walk that pays for work the timed pages do not cover leaves it"
+    )
+    append("")
     append("## Per page")
     append("")
     for entry in record["corpora"]:
@@ -844,22 +1220,46 @@ def render_markdown(record: dict[str, Any]) -> str:
     append("## Growth")
     append("")
     append(
-        "| shape | from rows | to rows | rows ratio | total ms ratio | pages ratio | us/row ratio"
-        " | exponent |"
+        "| shape | from rows | to rows | rows ratio | total ms ratio | best round ms ratio | pages"
+        " ratio | us/row ratio | exponent (median) | exponent (fastest round) |"
     )
-    append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for entry in record["growth"]:
+        best = entry.get("exponent_best_round")
         append(
             f"| {entry['shape']} | {entry['from_rows']} | {entry['to_rows']} | {entry['rows_ratio']}"
-            f" | {entry['total_ms_ratio']} | {entry['pages_ratio']}"
-            f" | {entry['us_per_row_ratio']} | {entry['exponent']} |"
+            f" | {entry['total_ms_ratio']} | {entry.get('best_round_ms_ratio')} | {entry['pages_ratio']}"
+            f" | {entry['us_per_row_ratio']} | {entry['exponent']}"
+            f" | {'not fitted' if best is None else best} |"
+        )
+    append("")
+    append(
+        "- the growth gate reads the fastest-round column: a disturbance only adds time, so the"
+        " median column is what one run showed and the fastest-round column is its floor"
+    )
+    if record["growth"]:
+        gate_verdict = record["verdict"]
+        bands = gate_verdict.get("bands") or {}
+        append(
+            f"- the gate bar is {gate_verdict.get('gate_bar')} on the fastest-round exponent, and the"
+            f" shape word comes from the class bands (linear at {bands.get('linear_at')}, quadratic at"
+            f" {bands.get('quadratic_at')}): a superlinear reading can still pass the gate"
         )
     append("")
     verdict = record["verdict"]
     append("## Verdict")
     append("")
     shape = verdict["shape"] or "not measured"
-    exponent = "" if verdict["worst_exponent"] is None else f" (worst exponent {verdict['worst_exponent']})"
+    median_exponent = verdict.get("worst_exponent_median")
+    gate_bar = verdict.get("gate_bar")
+    exponent = (
+        ""
+        if verdict["worst_exponent"] is None
+        else (
+            f" (fastest-round exponent {verdict['worst_exponent']}, median {median_exponent},"
+            f" gate bar {gate_bar})"
+        )
+    )
     append(f"- shape: **{shape}**{exponent}")
     append(f"- {verdict['statement']}")
     if verdict["page_size_risk"] is not None:
