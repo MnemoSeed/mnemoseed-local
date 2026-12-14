@@ -95,14 +95,16 @@ _MILLION_ROWS = 1_000_000
 
 #: The gross-divergence bound on the driver's own admission walk against the timed one.
 #:
-#: Both do the same work, so an honest driver lands near 1.0: over five walks on this
-#: machine (each the fastest of two driver runs over the fastest of five timed rounds)
-#: the ratio measured 0.951, 1.096, 1.015, 0.951 and 1.067. A driver that materializes
-#: every correct page and then pages by OFFSET does the walk twice and measured 2.907
-#: and 3.121 (2.92-3.03 median), so this bound sits between the two: 1.64x the worst
-#: honest reading and 0.62x the cheapest divergence. It separates work from a sequence,
-#: which no comparison of ids or page counts can do, and it is deliberately loose: it
-#: answers "is this the walk we timed" and never "how fast is this walk".
+#: Both sides are the fastest of their runs — the driver's walk is repeated exactly as
+#: often as the timed walk — because one run against the fastest of five inflates the
+#: ratio on a loaded host, and a defect inside ``_page_query`` makes both sides take the
+#: same slow path, where a single sample reads as a divergence that is not there. With
+#: like compared with like an honest driver measures 0.93-1.09 over six walks on this
+#: machine, while a driver that materializes every correct page and then pages by OFFSET
+#: does the walk twice and measures 2.66-2.84: the bound sits 1.65x above the worst
+#: honest reading, and the cheapest divergence is 1.48x above the bound. It is
+#: deliberately loose: it answers "is this the walk we timed" and never "how fast is
+#: this walk".
 _DRIVER_WALK_BAR = 1.8
 
 #: The growth gate: the row-count exponent between two measured scales above which the
@@ -197,9 +199,10 @@ class AdmissionWalk:
     total_ms: float
     single_scan_ms: float
     one_pass_ids_ms: float
-    #: What the driver's own admission walk cost when the guard ran it; ``None``
-    #: when the walk was measured without verification.
-    driver_walk_ms: float | None = None
+    #: The fastest of the driver's own admission walk runs while the guard held it;
+    #: ``None`` when the walk was measured without verification. It is compared with
+    #: the fastest timed round, so both sides use the same estimator.
+    driver_walk_best_ms: float | None = None
 
     @property
     def pages(self) -> int:
@@ -388,12 +391,11 @@ class _RecordedPage:
         return getattr(self._query, name)
 
 
-def _admitted_ids_under_record(
-    driver: LanceDbEmbeddedStore, admission: StaticAdmission
-) -> tuple[list[str], _PageReads, float]:
-    """What ``_admitted_ids`` returns, what it read out of each page, and what it cost."""
+def _one_recorded_run(
+    driver: LanceDbEmbeddedStore, admission: StaticAdmission, *, reads: _PageReads
+) -> tuple[list[str], float]:
+    """One ``_admitted_ids`` run behind the recorder: the ids, and what it cost."""
     original = driver._page_query  # noqa: SLF001 - the page the instrument times
-    reads = _PageReads(pages=[], unrecorded=[])
 
     def recorded(where: str | None, *, cursor: str | None, columns: Sequence[str]) -> Any:
         query = original(where, cursor=cursor, columns=columns)
@@ -405,7 +407,28 @@ def _admitted_ids_under_record(
         ids = driver._admitted_ids(admission)  # noqa: SLF001 - fidelity against the driver
     finally:
         del driver._page_query  # type: ignore[misc]
-    return ids, reads, (time.perf_counter() - began) * 1000.0
+    return ids, (time.perf_counter() - began) * 1000.0
+
+
+def _admitted_ids_under_record(
+    driver: LanceDbEmbeddedStore, admission: StaticAdmission, *, runs: int
+) -> tuple[list[str], _PageReads, float]:
+    """What ``_admitted_ids`` returns, what it read out of its first run, and what it best cost.
+
+    The walk is run ``runs`` times and the fastest run is published, because the timed
+    walk is compared the same way: one run against the fastest of five would inflate
+    the ratio on a loaded host, and a defect inside the page query itself — where the
+    driver and the mirrored walk take the same slow path — would read as a divergence
+    that is not there. Only the first run's pages are checked: the ids are the same in
+    every run, and a page read the guard cannot see shows up there whichever run it is.
+    """
+    first_reads = _PageReads(pages=[], unrecorded=[])
+    ids, first_ms = _one_recorded_run(driver, admission, reads=first_reads)
+    costs = [first_ms]
+    for _ in range(max(1, runs) - 1):
+        _, run_ms = _one_recorded_run(driver, admission, reads=_PageReads(pages=[], unrecorded=[]))
+        costs.append(run_ms)
+    return ids, first_reads, min(costs)
 
 
 def walk_pages(
@@ -428,9 +451,11 @@ def walk_pages(
     the ids it returns must be the ids it read out of them. Reading a page through a
     method the recorder does not know is refused by that name. The last check is the
     one no sequence can answer: a driver can read every correct page and then re-walk
-    the table another way, so the driver's own walk must not cost more than
-    ``_DRIVER_WALK_BAR`` times the fastest timed round — a gross-divergence bound,
-    not a precision claim.
+    the table another way, so the driver's own walk is run as often as the timed one
+    and the fastest of each is compared — one run against the fastest of five would
+    inflate the ratio on a loaded host, and a defect inside the page query itself makes
+    both sides slow together. A driver past ``_DRIVER_WALK_BAR`` is refused; the bound
+    is a gross-divergence check, not a precision claim.
     ``bars`` refuses a walk past either calibrated bar, and it refuses *before* the
     cost bound: a walk whose ratios are past a calibrated bar is diagnosed as a walk,
     and the cost bound is left for the shape whose ratios look healthy.
@@ -465,14 +490,16 @@ def walk_pages(
     ids = samples[0].ids
     pages = len(samples[0].per_page)
     rounds = tuple(sample.round_ for sample in samples)
-    driver_walk_ms: float | None = None
+    driver_walk_best_ms: float | None = None
     if verify:
         if any(sample.ids != ids for sample in samples):
             raise RuntimeError(
                 f"the walk returned {len(ids)} ids in one round and {len(samples[-1].ids)} in"
                 f" another: the instrument no longer mirrors _admitted_ids"
             )
-        expected, reads, driver_walk_ms = _admitted_ids_under_record(driver, admission)
+        expected, reads, driver_walk_best_ms = _admitted_ids_under_record(
+            driver, admission, runs=max(1, repeats)
+        )
         if expected != ids:
             raise RuntimeError(
                 f"the paged walk returned {len(ids)} ids but the driver returned"
@@ -506,7 +533,7 @@ def walk_pages(
         total_ms=statistics.median(round_.walk_ms for round_ in rounds),
         single_scan_ms=statistics.median(round_.single_scan_ms for round_ in rounds),
         one_pass_ids_ms=statistics.median(round_.one_pass_ids_ms for round_ in rounds),
-        driver_walk_ms=driver_walk_ms,
+        driver_walk_best_ms=driver_walk_best_ms,
     )
     if bars is not None:
         if bars.raw is not None and walk.walk_over_single_scan > bars.raw:
@@ -522,11 +549,11 @@ def walk_pages(
                 f" re-reading rows the earlier pages already returned"
             )
     timed_walk_ms = min(round_.walk_ms for round_ in rounds)
-    if driver_walk_ms is not None and driver_walk_ms > _DRIVER_WALK_BAR * timed_walk_ms:
+    if driver_walk_best_ms is not None and driver_walk_best_ms > _DRIVER_WALK_BAR * timed_walk_ms:
         raise RuntimeError(
-            f"the driver's own admission walk took {driver_walk_ms:.1f} ms against the"
+            f"the driver's own admission walk took {driver_walk_best_ms:.1f} ms against the"
             f" {timed_walk_ms:.1f} ms the timed walk took at its fastest,"
-            f" {driver_walk_ms / timed_walk_ms:.2f}x past the gross-divergence bound of"
+            f" {driver_walk_best_ms / timed_walk_ms:.2f}x past the gross-divergence bound of"
             f" {_DRIVER_WALK_BAR:.2f}x: it is paying for work the timed pages do not cover"
         )
     return walk
@@ -535,27 +562,30 @@ def walk_pages(
 def cost_block(walk: AdmissionWalk) -> dict[str, Any]:
     """How the driver's own walk priced against the timed one, and the bound it is read against.
 
-    The bound is a gross-divergence check, not a precision claim: the driver's own
-    admission walk and the timed walk do the same work, so an honest driver lands near
-    1.0 and only a walk that pays for work the timed pages do not cover leaves it.
+    Both sides are the fastest of their runs: the driver's own admission walk is repeated
+    as often as the timed walk and the minimum of each is what divides the other, so a
+    load that slows one run cannot read as a divergence. The bound is a
+    gross-divergence check, not a precision claim: the two do the same work, so an
+    honest driver lands near 1.0 and only a walk that pays for work the timed pages do
+    not cover leaves it.
     """
-    if walk.driver_walk_ms is None or not walk.rounds:
+    if walk.driver_walk_best_ms is None or not walk.rounds:
         return {
             "compared": False,
             "note": "the driver's own walk was not compared with the timed one in this run",
         }
     timed_ms = min(round_.walk_ms for round_ in walk.rounds)
-    ratio = walk.driver_walk_ms / timed_ms if timed_ms > 0 else 0.0
+    ratio = walk.driver_walk_best_ms / timed_ms if timed_ms > 0 else 0.0
     return {
         "compared": True,
-        "driver_walk_ms": round(walk.driver_walk_ms, 1),
+        "driver_walk_best_ms": round(walk.driver_walk_best_ms, 1),
         "timed_walk_best_ms": round(timed_ms, 1),
         "ratio": round(ratio, 2),
         "bar": _DRIVER_WALK_BAR,
         "margin": round(_DRIVER_WALK_BAR - ratio, 2),
         "within": ratio <= _DRIVER_WALK_BAR,
         "note": (
-            "the driver's own walk against the fastest timed round: a gross-divergence bound, not a"
+            "fastest driver run against the fastest timed round: a gross-divergence bound, not a"
             " precision claim, because the two do the same work"
         ),
     }
@@ -1146,7 +1176,7 @@ def render_markdown(record: dict[str, Any]) -> str:
     for entry in record["corpora"]:
         cost = entry["driver_cost"]
         cells = (
-            f"{cost['driver_walk_ms']} | {cost['timed_walk_best_ms']} | {cost['ratio']}"
+            f"{cost['driver_walk_best_ms']} | {cost['timed_walk_best_ms']} | {cost['ratio']}"
             f" | {cost['bar']} | {cost['margin']}"
             if cost["compared"]
             else "not compared | not compared | not compared | not compared | not compared"

@@ -398,8 +398,10 @@ def test_the_instrument_times_the_drivers_own_page_query(
     walk = walk_mod.walk_pages(driver, admission, repeats=2)
 
     assert walk.pages == 3
-    # Two measured rounds, then the verify walk: every page is the driver's own.
-    assert asked == [None, "c1", "c3"] * 3
+    # Two measured rounds, then the guard's two driver runs — the same count, so the
+    # cost bound compares like with like: every page is the driver's own.
+    assert asked == [None, "c1", "c3"] * 4
+    assert walk.driver_walk_best_ms is not None
 
 
 def test_the_published_ratio_is_the_median_of_the_rounds(
@@ -701,6 +703,52 @@ def test_a_single_scale_record_claims_no_growth_and_no_projection() -> None:
     assert "None" not in shape_line
 
 
+#: The guard's own seam, captured before any test patches it.
+_REAL_GUARD = walk_mod._admitted_ids_under_record  # noqa: SLF001 - the guard's own seam
+_REAL_RUN = walk_mod._one_recorded_run  # noqa: SLF001 - one timed run of the driver's walk
+
+
+def test_the_driver_walk_is_estimated_like_the_timed_one(
+    driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bound compares the fastest driver run with the fastest timed round.
+
+    One run against the fastest of five inflates the ratio on a loaded host, and a
+    defect inside the page query makes the driver and the timed walk slow together:
+    the two sides must be estimated the same way for either reading to mean anything.
+    """
+    monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
+    budget = [1000.0, 1.0, 2.0]
+    calls = {"n": 0}
+
+    def staged(driver: LanceDbEmbeddedStore, admission: Any, *, reads: Any) -> tuple[Any, float]:
+        ids, _ = _REAL_RUN(driver, admission, reads=reads)
+        value = budget[calls["n"]]
+        calls["n"] += 1
+        return ids, value
+
+    monkeypatch.setattr(walk_mod, "_one_recorded_run", staged)
+
+    _, _, best = walk_mod._admitted_ids_under_record(driver, admission, runs=3)  # noqa: SLF001
+
+    assert calls["n"] == 3, "the driver's walk runs as often as the timed walk"
+    assert best == 1.0, "the fastest run is the estimate: a disturbance only adds time"
+
+    budget[:] = [1000.0]
+    calls["n"] = 0
+    _, _, single = walk_mod._admitted_ids_under_record(driver, admission, runs=1)  # noqa: SLF001
+
+    assert calls["n"] == 1
+    assert single == 1000.0, "one sample is what a single run reports, and why it is not used"
+
+
+def _expensive_guard(driver: LanceDbEmbeddedStore, admission: Any, *, runs: int) -> tuple[Any, Any, float]:
+    """The guard's seam with a reported cost: an expensive walk without being a slow one."""
+    ids, reads, _ = _REAL_GUARD(driver, admission, runs=runs)
+    return ids, reads, 5000.0
+
+
 def test_the_record_refuses_a_walk_that_costs_far_more_than_the_one_it_timed(
     driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -713,13 +761,7 @@ def test_the_record_refuses_a_walk_that_costs_far_more_than_the_one_it_timed(
     """
     monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
     admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
-    real = walk_mod._admitted_ids_under_record  # noqa: SLF001 - the guard's own seam
-
-    def expensive(driver: LanceDbEmbeddedStore, admission: Any) -> Any:
-        ids, reads, _ = real(driver, admission)
-        return ids, reads, 5000.0
-
-    monkeypatch.setattr(walk_mod, "_admitted_ids_under_record", expensive)
+    monkeypatch.setattr(walk_mod, "_admitted_ids_under_record", _expensive_guard)
 
     with pytest.raises(RuntimeError, match="gross-divergence bound"):
         walk_mod.walk_pages(driver, admission)
@@ -736,13 +778,7 @@ def test_the_calibrated_bar_refuses_before_the_cost_bound(
     """
     monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
     admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
-    real = walk_mod._admitted_ids_under_record  # noqa: SLF001 - the guard's own seam
-
-    def expensive(driver: LanceDbEmbeddedStore, admission: Any) -> Any:
-        ids, reads, _ = real(driver, admission)
-        return ids, reads, 5000.0
-
-    monkeypatch.setattr(walk_mod, "_admitted_ids_under_record", expensive)
+    monkeypatch.setattr(walk_mod, "_admitted_ids_under_record", _expensive_guard)
 
     with pytest.raises(RuntimeError, match="raw projection scan"):
         walk_mod.walk_pages(driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=0.05, one_pass=99.0))
@@ -761,7 +797,7 @@ def test_the_cost_block_publishes_the_margin_it_held() -> None:
         total_ms=inside.total_ms,
         single_scan_ms=inside.single_scan_ms,
         one_pass_ids_ms=inside.one_pass_ids_ms,
-        driver_walk_ms=95.0,
+        driver_walk_best_ms=95.0,
     )
     outside_walk = walk_mod.AdmissionWalk(
         ids=inside.ids,
@@ -770,13 +806,13 @@ def test_the_cost_block_publishes_the_margin_it_held() -> None:
         total_ms=inside.total_ms,
         single_scan_ms=inside.single_scan_ms,
         one_pass_ids_ms=inside.one_pass_ids_ms,
-        driver_walk_ms=400.0,
+        driver_walk_best_ms=400.0,
     )
 
     block = walk_mod.cost_block(inside_walk)
 
     assert block["compared"] is True
-    assert block["driver_walk_ms"] == 95.0
+    assert block["driver_walk_best_ms"] == 95.0
     assert block["timed_walk_best_ms"] == 200.0
     assert block["ratio"] == 0.47
     assert block["bar"] == walk_mod._DRIVER_WALK_BAR  # noqa: SLF001 - the published bound
@@ -1016,7 +1052,7 @@ def test_the_markdown_publishes_the_rounds_the_median_rests_on() -> None:
         },
         driver_cost={
             "compared": True,
-            "driver_walk_ms": 231.0,
+            "driver_walk_best_ms": 231.0,
             "timed_walk_best_ms": 214.0,
             "ratio": 1.08,
             "bar": 1.8,
