@@ -608,6 +608,7 @@ def _entry(
     hydration_ms: float = 10.0,
     bars: dict[str, object] | None = None,
     walk_ms_per_round: tuple[float, ...] | None = None,
+    driver_cost: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """One corpus entry with a real per-page list (cursor, rows, ms)."""
     page_ms = [ms for _, _, ms in pages]
@@ -656,6 +657,12 @@ def _entry(
         }
         if bars is None
         else bars,
+        "driver_cost": {
+            "compared": False,
+            "note": "the driver's own walk was not compared in this run",
+        }
+        if driver_cost is None
+        else driver_cost,
         "per_page": [{"cursor": cursor, "rows": page_rows, "ms": ms} for cursor, page_rows, ms in pages],
         "dataset": {
             "live_rows": rows,
@@ -692,6 +699,101 @@ def test_a_single_scale_record_claims_no_growth_and_no_projection() -> None:
     shape_line = next(line for line in markdown.splitlines() if line.startswith("- shape:"))
     assert shape_line == "- shape: **not measured**"
     assert "None" not in shape_line
+
+
+def test_the_record_refuses_a_walk_that_costs_far_more_than_the_one_it_timed(
+    driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cost is the only separator left: a driver can read every page and re-walk anyway.
+
+    The ids, the pages they were read from and the page count can all be right while
+    the driver's own walk pays for work the timed pages do not cover. The bound is a
+    gross divergence, not a precision claim, so the record refuses only what a walk
+    doing the same work cannot reach.
+    """
+    monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
+    real = walk_mod._admitted_ids_under_record  # noqa: SLF001 - the guard's own seam
+
+    def expensive(driver: LanceDbEmbeddedStore, admission: Any) -> Any:
+        ids, reads, _ = real(driver, admission)
+        return ids, reads, 5000.0
+
+    monkeypatch.setattr(walk_mod, "_admitted_ids_under_record", expensive)
+
+    with pytest.raises(RuntimeError, match="gross-divergence bound"):
+        walk_mod.walk_pages(driver, admission)
+
+
+def test_the_cost_block_publishes_the_margin_it_held() -> None:
+    """The record says by how much the driver's own walk sat inside the bound."""
+    inside = _walk_with_ratios((1.0,), (1.0,))
+    inside_walk = walk_mod.AdmissionWalk(
+        ids=inside.ids,
+        per_page=inside.per_page,
+        rounds=inside.rounds,
+        total_ms=inside.total_ms,
+        single_scan_ms=inside.single_scan_ms,
+        one_pass_ids_ms=inside.one_pass_ids_ms,
+        driver_walk_ms=95.0,
+    )
+    outside_walk = walk_mod.AdmissionWalk(
+        ids=inside.ids,
+        per_page=inside.per_page,
+        rounds=inside.rounds,
+        total_ms=inside.total_ms,
+        single_scan_ms=inside.single_scan_ms,
+        one_pass_ids_ms=inside.one_pass_ids_ms,
+        driver_walk_ms=400.0,
+    )
+
+    block = walk_mod.cost_block(inside_walk)
+
+    assert block["compared"] is True
+    assert block["driver_walk_ms"] == 95.0
+    assert block["timed_walk_best_ms"] == 200.0
+    assert block["ratio"] == 0.47
+    assert block["bar"] == walk_mod._DRIVER_WALK_BAR  # noqa: SLF001 - the published bound
+    assert block["margin"] == round(walk_mod._DRIVER_WALK_BAR - 0.47, 2)  # noqa: SLF001
+    assert block["within"] is True
+    assert walk_mod.cost_block(outside_walk)["ratio"] == 2.0
+    assert walk_mod.cost_block(outside_walk)["within"] is False
+    assert walk_mod.cost_block(_walk_with_ratios((1.0,), (1.0,)))["compared"] is False
+
+
+def _batches_read_admitted_ids() -> Any:
+    """``_admitted_ids`` that reads every page through a method the guard does not record."""
+
+    def admitted_ids(self: Any, admission: Any) -> list[str]:
+        page_size = int(lancedb_embedded._SCAN_PAGE)
+        where = self._filter_sql(admission.to_filter())
+        ids: list[str] = []
+        cursor: str | None = None
+        while True:
+            batches = self._page_query(where, cursor=cursor, columns=("chunk_id",)).to_batches()
+            page = [{"chunk_id": value} for batch in batches for value in batch.column("chunk_id")]
+            ids.extend(str(row["chunk_id"]) for row in page)
+            if len(page) < page_size:
+                return ids
+            cursor = ids[-1]
+
+    return admitted_ids
+
+
+def test_the_record_names_the_unrecorded_read_instead_of_blaming_the_mirror(
+    driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page taken through another method is named, because the instrument still mirrors."""
+    monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
+    expected = driver._admitted_ids(admission)  # noqa: SLF001 - the sequence the walk must match
+    mutant = _batches_read_admitted_ids()
+    assert mutant(driver, admission) == expected, "the mutant returns the same ids"
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_admitted_ids", mutant)
+
+    with pytest.raises(RuntimeError, match="through \\['to_batches'\\]"):
+        walk_mod.walk_pages(driver, admission)
 
 
 def test_the_record_publishes_the_exponent_the_gate_reads_beside_the_median_one() -> None:
@@ -731,6 +833,8 @@ def test_the_record_publishes_the_exponent_the_gate_reads_beside_the_median_one(
     assert growth["exponent"] == 1.41, "the median basis is the disturbed reading"
     assert growth["exponent_best_round"] == 1.15, "the fastest rounds are what the gate reads"
     assert "median" in growth["exponent_basis"] and "fastest round" in growth["exponent_basis"]
+    assert growth["gate_bar"] == 1.35, "the bar the exponent is read against travels with it"
+    assert growth["within_gate"] is True
     assert small["walk_ms_per_round"] == [215.0, 218.0, 220.0]
     assert small["walk_best_ms"] == 215.0
 
@@ -738,13 +842,40 @@ def test_the_record_publishes_the_exponent_the_gate_reads_beside_the_median_one(
 
     assert verdict["worst_exponent"] == 1.15
     assert verdict["worst_exponent_median"] == 1.41
+    assert verdict["gate_bar"] == 1.35
+    assert verdict["bands"] == {"linear_at": 1.25, "quadratic_at": 1.5}
     assert verdict["shape"] == "linear", "the shape word follows the gate's statistic"
     assert "1.15" in verdict["statement"] and "1.41" in verdict["statement"]
+    assert "gate of 1.35" in verdict["statement"]
 
     markdown = walk_mod.render_markdown(record)
-    shape_line = next(line for line in markdown.splitlines() if line.startswith("- shape:"))
+    lines = markdown.splitlines()
+    shape_line = next(line for line in lines if line.startswith("- shape:"))
 
     assert "1.15" in shape_line and "1.41" in shape_line
+    assert "gate bar 1.35" in shape_line
+    assert any("the gate bar is 1.35" in line for line in lines)
+
+
+def test_the_growth_gate_bar_is_published_even_when_the_gate_is_passed() -> None:
+    """A reader has to see the bar beside the exponent, or 1.31 cannot be read as a pass."""
+    small = _entry(name="synthetic-50000", shape="synthetic", rows=50_000, pages=[(None, 50_000, 40.0)])
+    large = _entry(
+        name="synthetic-150000",
+        shape="synthetic",
+        rows=150_000,
+        pages=[(None, 50_000, 70.0), ("000000049999", 50_000, 90.0), ("000000099999", 50_000, 110.0)],
+        walk_ms_per_round=(110.0, 200.0, 220.0),
+    )
+
+    record = walk_mod.build_record([small, large], page_size=50_000)
+    growth = record["growth"][0]
+
+    assert growth["exponent"] == 1.74, "the median basis reads superlinear here"
+    assert growth["exponent"] > growth["gate_bar"]
+    assert growth["within_gate"] is True, "the gate reads the fastest round, which passes"
+    assert growth["exponent_best_round"] == 1.02
+    assert growth["gate_bar"] == walk_mod.GROWTH_BAR
 
 
 def test_a_two_scale_record_projects_from_the_measured_per_page_cost() -> None:
@@ -857,6 +988,16 @@ def test_the_markdown_publishes_the_rounds_the_median_rests_on() -> None:
             "margin_one_pass": 0.11,
             "within": True,
         },
+        driver_cost={
+            "compared": True,
+            "driver_walk_ms": 231.0,
+            "timed_walk_best_ms": 214.0,
+            "ratio": 1.08,
+            "bar": 1.8,
+            "margin": 0.72,
+            "within": True,
+            "note": "a gross-divergence bound, not a precision claim",
+        },
     )
 
     markdown = walk_mod.render_markdown(walk_mod.build_record([corpus, synthetic], page_size=50_000))
@@ -878,6 +1019,10 @@ def test_the_markdown_publishes_the_rounds_the_median_rests_on() -> None:
     )
     assert calibrated.endswith("| 1.4 | 1.3 | 0.14 | 0.11 |"), calibrated
     assert corpus["rounds"] == 3
+
+    cost_header = next(line for line in lines if line.startswith("| corpus | driver ms |"))
+    assert "fastest timed round ms" in cost_header and "bound" in cost_header
+    assert any(line.startswith("| synthetic-170000 | 231.0 | 214.0 | 1.08 | 1.8 | 0.72 |") for line in lines)
 
 
 def test_the_page_fit_publishes_a_falling_page_cost_as_it_is_measured() -> None:

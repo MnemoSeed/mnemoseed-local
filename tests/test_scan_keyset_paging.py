@@ -38,8 +38,9 @@ _HUGE_ROWS = 300_000
 
 #: The calibrated bars live in the instrument (``walk_mod.calibrated_bars``) so a
 #: publication and this gate can never disagree about the same measurement.
-#: The growth gate is this file's own: the exponent between the two measured scales.
-_GROWTH_BAR = 1.35
+#: The growth gate is the instrument's own published constant, so the record's bar and
+#: this gate cannot disagree about the same exponent.
+_GROWTH_BAR = walk_mod.GROWTH_BAR
 
 _FACE_COLUMNS = (
     "chunk_id",
