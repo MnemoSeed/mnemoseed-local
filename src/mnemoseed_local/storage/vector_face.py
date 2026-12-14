@@ -202,6 +202,20 @@ def face_row_from_columns(row: dict[str, object]) -> FaceRow:
     )
 
 
+#: Bytes one row object holds. ``band_bytes`` prices the arrays a band keeps
+#: and not the rows it answers with, so a report publishes that cost beside them.
+_ROW_BYTES = sys.getsizeof(
+    FaceRow(
+        chunk_id="",
+        explicit_pin=False,
+        source="",
+        confidence=0.0,
+        ingested_at=0.0,
+        consolidated=False,
+    )
+)
+
+
 class VectorFace:
     """Dense vectors of every row, aligned with its admission columns."""
 
@@ -248,7 +262,8 @@ class VectorFace:
 
         The row objects and the id index are the process's own, and a band is
         the store's rows in memory either way; these arrays are what a band
-        costs above the matrix.
+        costs above the matrix. ``used`` and ``row_bytes`` are what this figure
+        leaves out: the slots a read walks and the row objects it answers with.
         """
         return (
             int(self._vectors.nbytes)
@@ -257,6 +272,21 @@ class VectorFace:
             + int(self._ingested.nbytes)
             + int(self._consolidated.nbytes)
         )
+
+    @property
+    def used(self) -> int:
+        """Slots the matrix holds: the live rows and the tombstones not yet reclaimed."""
+        return self._used
+
+    @property
+    def row_bytes(self) -> int:
+        """Bytes the live rows' own objects hold, which ``band_bytes`` does not price.
+
+        An estimate: a superseded slot keeps its row object until a compaction
+        reclaims it, and that leftover is what ``used`` counts above the live
+        rows rather than a second row cost.
+        """
+        return _ROW_BYTES * self._live
 
     def set_consolidated(self, chunk_ids: list[str]) -> None:
         """Follow a consolidation flag written on the vector row."""
@@ -289,11 +319,23 @@ class VectorFace:
     # ------------------------------------------------------------- mutation
 
     def load(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
-        """Replace the whole band with `entries` (startup build / rebuild)."""
+        """Replace the whole band with `entries` (startup build / rebuild).
+
+        One id holds one slot: a repeated id keeps its first entry and its later
+        copies are dropped, so the live count, the id index and the slot list
+        cannot disagree about which row is reachable.
+        """
         with self._lock:
             self._load(entries)
 
     def _load(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
+        unique: list[tuple[FaceRow, numpy.ndarray]] = []
+        seen: set[str] = set()
+        for row, vector in entries:
+            if row.chunk_id not in seen:
+                seen.add(row.chunk_id)
+                unique.append((row, vector))
+        entries = unique
         capacity = len(entries) + max(1, int(len(entries) * _BUILD_HEADROOM))
         vectors = numpy.zeros((capacity, self._dimensions), dtype=numpy.float32)
         slots: list[FaceRow | None] = [None] * capacity
@@ -355,9 +397,10 @@ class VectorFace:
             self._norms[slot] = _norm_of(vector)
             self._slots[slot] = row
             self._set_columns(slot, row)
-            self._live += 1
             previous = self._index.get(row.chunk_id)
-            if previous is not None:
+            if previous is None:
+                self._live += 1
+            else:
                 self._retire(previous, drop=False)
             self._index[row.chunk_id] = slot
             self._used += 1
@@ -370,13 +413,14 @@ class VectorFace:
         what makes the slot unreachable; the ingestion column is left as it was,
         exactly as a discard leaves it, because no admission reads a column of a
         slot whose code no profile matches. The bytes and the row object stay:
-        the row is kept for a superseded slot and dropped for a deleted one.
+        the row is kept for a superseded slot and dropped for a deleted one. The
+        live count belongs to the caller, which knows whether the row it retires
+        is replaced by one or gone.
         """
         if drop:
             self._slots[slot] = None
         self._profile_codes[slot] = _NO_PROFILE
         self._consolidated[slot] = _NO_PROFILE
-        self._live -= 1
 
     def _set_columns(self, slot: int, row: FaceRow) -> None:
         """Record the admission columns of one slot's row."""
@@ -394,6 +438,7 @@ class VectorFace:
             slot = self._index.pop(chunk_id, None)
             if slot is not None:
                 self._retire(slot, drop=True)
+                self._live -= 1
         self._maybe_compact()
 
     def _maybe_compact(self) -> None:
@@ -434,10 +479,10 @@ class VectorFace:
         next write doubles a matrix that was just rebuilt to exactly the live
         row count.
         """
-        kept = [
-            (slot, self._slots[slot])
+        kept: list[tuple[int, FaceRow]] = [
+            (slot, row)
             for slot in range(self._used)
-            if self._profile_codes[slot] != _NO_PROFILE
+            if (row := self._slots[slot]) is not None and self._profile_codes[slot] != _NO_PROFILE
         ]
         capacity = len(kept) + max(1, int(len(kept) * _BUILD_HEADROOM))
         vectors = numpy.zeros((capacity, self._dimensions), dtype=numpy.float32)
@@ -448,7 +493,6 @@ class VectorFace:
             vectors[position] = self._vectors[source_slot]
             norms[position] = self._norms[source_slot]
             slots[position] = row
-            assert row is not None
             index[row.chunk_id] = position
         self._vectors = vectors
         self._norms = norms
@@ -488,7 +532,10 @@ class VectorFace:
         place: a consolidation flag is raised and a tombstone is cleared on the
         slot they belong to. One read therefore answers from one committed
         version of the columns, which is what makes its answer the scan's answer
-        and not a third one assembled from two.
+        and not a third one assembled from two. The id index and the used mark
+        are read inside that same hold, so every slot they name is inside this
+        read's snapshot and needs no filter — the ranking resolves its ids after
+        the lock is released and therefore does.
         """
         with self._lock:
             code = self._profiles.get(admission.profile_id)
@@ -506,7 +553,7 @@ class VectorFace:
                 wanted = numpy.zeros(used, dtype=bool)
                 for chunk_id in admission.chunk_ids:
                     slot = self._index.get(chunk_id)
-                    if slot is not None and slot < used:
+                    if slot is not None:
                         wanted[slot] = True
                 mask &= wanted
             rows = [

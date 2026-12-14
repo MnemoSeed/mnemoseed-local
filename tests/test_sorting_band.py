@@ -225,12 +225,17 @@ def test_a_filter_the_band_does_not_cover_answers_through_the_scan(tmp_path: Pat
 
 
 def test_the_band_reports_the_arrays_it_holds(tmp_path: Path) -> None:
-    """The band's own cost above the matrix is the admission columns.
+    """The band's own cost above the matrix is a norm and the admission columns.
 
-    A column is 13 B per reserved slot, and a slot outlives its row as a
-    tombstone until a compaction reclaims it, so the columns are bounded by the
-    tombstone cap the compaction trigger enforces — ``len(face) * _COMPACT_RATIO``
-    — times the headroom a full build reserves.
+    A reserved slot costs 17 B — a norm (4), a profile code (4), an ingestion
+    time (8) and a flag (1) — so this figure follows the capacity and not the
+    live row count. Which term bounds the capacity depends on the shape: the
+    tombstone ratio (``len(face) * _COMPACT_RATIO``) only binds once a band's
+    live rows put the compaction trigger above the floor, and below that floor a
+    band walks up to ``_COMPACT_FLOOR + 1`` slots whatever its live row count.
+    This shape has superseded nothing, so its figure is the build's own; the
+    churned bound is pinned in ``test_the_columns_cost_seventeen_bytes_per_reserved_slot``
+    and in the band's own compaction oracle.
     """
     store, scores = _stack(tmp_path / "chunks.lance")
     for index in range(8):

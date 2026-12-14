@@ -41,7 +41,9 @@ _INDEX_FIELDS = {
     "path",
     "identity",
     "band_rows",
+    "band_slots",
     "band_bytes",
+    "band_row_bytes",
     "band_build_us_per_row",
     "band_built_at",
     "band_commit_mib",
@@ -201,6 +203,37 @@ def test_the_per_row_figure_is_the_build_cost_divided_by_its_rows(
 
     assert block["band_rows"] == rows
     assert block["band_build_us_per_row"] * block["band_rows"] == pytest.approx(elapsed_us)
+
+
+def test_the_block_shows_the_slots_a_rewrite_leaves_behind(tmp_path: Path) -> None:
+    """A same-id write costs a slot, and the block is where that shows.
+
+    ``band_rows`` is the live count and does not move when a row replaces a row.
+    ``band_slots`` is what a read walks, because the superseded slot stays in the
+    matrix until a compaction reclaims it, and ``band_row_bytes`` is the row cost
+    ``band_bytes`` does not price at all. Without the slot count the inflation a
+    rewrite workload pays is invisible on the surface that measures the band.
+    """
+    rows = 4
+    driver = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    for index in range(rows):
+        _one_row(driver, f"c{index}")
+    scores = ScoreStore(tmp_path / "scores.db")
+    driver.attach_scores(scores)
+    stores = Stores(instances={"vector": {DEFAULT_INSTANCE: driver}}, report=ValidationReport(ok=True))
+    try:
+        driver.select_recall_path("split")
+        before = stores.index_state
+        for _ in range(3):
+            _one_row(driver, "c0")
+        after = stores.index_state
+    finally:
+        scores.close()
+
+    assert before["band_rows"] == after["band_rows"] == rows, "one live row per id, rewritten or not"
+    assert before["band_slots"] == rows, "a build reserves one slot per row"
+    assert after["band_slots"] == rows + 3, "each rewrite left a slot behind"
+    assert after["band_row_bytes"] == before["band_row_bytes"] > 0, "the row cost follows the rows"
 
 
 # --------------------------------------------------------------- it builds nothing

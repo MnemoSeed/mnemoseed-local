@@ -11,6 +11,11 @@ read reports. Two halves make that true, and the oracles here are the halves:
   read's arrays end where the snapshot ended: a slot past it is not indexable in
   the whole-matrix branch and not scoreable in the gather branch.
 
+Two more hold the same line a level up: the live count a store-count tripwire
+compares never moves inside a write that replaces a row with a row, and the
+admission columns ``select`` admits by are read in one hold with the row it
+returns, so a flag raised in between cannot answer past its own predicate.
+
 Every oracle is deterministic. The write is fired from inside the read it races,
 by a container subclass whose read hook runs one real ``face.add`` where the
 branch reads, so no oracle rests on thread pressure. What a read may report is
@@ -24,8 +29,14 @@ from typing import Any
 
 import numpy
 
+from mnemoseed_local.storage import vector_face
 from mnemoseed_local.storage.ports import StaticAdmission
 from mnemoseed_local.storage.vector_face import FaceRow, VectorFace
+
+#: How long a hooked read waits for the write it injected to land before it
+#: carries on, and how long a test waits for the hook's own thread.
+_WINDOW_WAIT_S = 0.4
+_JOIN_TIMEOUT_S = 10.0
 
 _DIM = 16
 _PROFILE = "alice"
@@ -92,8 +103,9 @@ class _Committed:
         expected = self._answers.get(row.chunk_id, {}).get(id(row))
         return expected is not None and abs(expected - similarity) <= _TOLERANCE
 
-    def score_of(self, row: FaceRow) -> float:
-        return self._answers[row.chunk_id][id(row)]
+    def holds(self, row: FaceRow) -> bool:
+        """Whether this row object is one the run committed (identity, not value)."""
+        return id(row) in self._answers.get(row.chunk_id, {})
 
 
 class _WriteAtTheRead:
@@ -105,7 +117,10 @@ class _WriteAtTheRead:
     the denominator the read already took and before the vectors it has not read
     yet, which is the only window in which one score can come from two commits.
     The write takes the face's public path, so the only thing ordering the two
-    is the face's own structure.
+    is the face's own structure. The write may also grow the matrix, which
+    replaces the face's own reference; the read in flight holds the view this
+    hook wrapped and a grow copies rather than rewrites it, so the hook holds
+    for the whole arm either way.
     """
 
     def __init__(self, face: VectorFace, entries: list[tuple[FaceRow, numpy.ndarray]], *, at: str) -> None:
@@ -278,8 +293,8 @@ def test_a_hot_row_read_under_a_writer_is_always_one_committed_version() -> None
     try:
         for _ in range(200):
             for row in face.select(admission):
-                if not committed.admits(row, committed.score_of(row)):
-                    errors.append(f"select reported {row.ingested_at}")
+                if not committed.holds(row):
+                    errors.append(f"select reported a row no version committed: {row.ingested_at}")
             for row, similarity in face.rank(["hot"], _QUERY):
                 if not committed.admits(row, similarity):
                     errors.append(f"rank reported {row.ingested_at} at {similarity}")
@@ -332,23 +347,44 @@ def test_same_id_writes_are_reclaimed_by_a_compaction() -> None:
 
     A superseded slot is unreachable but still walked by every read, so the
     trigger has to count it: a delete-only count is zero for a workload that
-    only rewrites, and the matrix grows one slot per write forever. The cap the
-    trigger enforces is ``_live`` times the tombstone ratio, which is what the
-    band's column bytes scale with too.
+    only rewrites, and the matrix grows one slot per write forever.
+
+    The trigger has two terms and this shape is above the floor, so the ratio is
+    the one that binds and every mutation is sampled rather than the last: below
+    the floor a band walks its tombstones up to the floor whatever its live row
+    count, and it cannot state this bound at all.
     """
     old = (_row("hot"), _vector(1.0))
-    face, ids = _band(15, old)
+    face, ids = _band(39, old)
+    live = len(face)
+    assert live == 40, "the warm rows and the rewritten one"
+    assert live * 2 > vector_face._COMPACT_FLOOR, "the ratio, not the floor, bounds this shape"
+    assert vector_face._COMPACT_RATIO == 2, "the tombstone cap the trigger is pinned to"
 
-    for index in range(64):
+    for index in range(120):
         face.add([(_row("hot", ingested_at=float(index + 2)), _vector(0.2))])
+        assert face.used <= 2 * live, f"write {index} left {face.used} slots for {live} live rows"
 
-    assert len(face) == len(ids), "one row per id, however many times it is written"
-    assert face._used <= 2 * len(face), "the tombstone cap bounds the slots a read walks"  # noqa: SLF001
-    assert face.band_bytes - face.vectors_bytes < 64 * len(face)
+    assert len(face) == live, "one row per id, however many times it is written"
+    assert face.band_bytes - face.vectors_bytes < 64 * live, "the columns the ratio bounds"
     ((row, similarity),) = face.rank(["hot"], _QUERY)
-    assert row.ingested_at == 65.0
+    assert row.ingested_at == 121.0
     assert abs(similarity - 0.2) <= _TOLERANCE
-    assert len(face.rank(ids, _QUERY)) == len(ids), "a compaction keeps every live id"
+    assert len(face.rank(ids, _QUERY)) == live, "a compaction keeps every live id"
+
+
+def test_the_columns_cost_seventeen_bytes_per_reserved_slot() -> None:
+    """What the band holds above the matrix is priced per reserved slot.
+
+    A norm (4 B), a profile code (4), an ingestion time (8) and a flag (1) are
+    reserved together by a build or a grow, so the figure follows the capacity
+    and never the live row count. That is why the report publishes the slots
+    beside these bytes: a rewrite workload pays more of them than it has rows.
+    """
+    face, _ = _band(39, (_row("hot"), _vector(1.0)))
+    reserved = len(face) + max(1, int(len(face) * vector_face._BUILD_HEADROOM))
+
+    assert face.band_bytes - face.vectors_bytes == 17 * reserved
 
 
 def test_band_bytes_prices_the_arrays_and_leaves_the_rows_to_the_report() -> None:
@@ -394,3 +430,144 @@ def test_an_id_published_past_the_snapshot_is_dropped_not_scored() -> None:
     assert sorted(row.chunk_id for row, _ in reported) == sorted(ids)
     after = face.rank([*ids, "fresh"], _QUERY)
     assert "fresh" in [row.chunk_id for row, _ in after]
+
+
+def test_a_repeated_id_loads_as_one_row() -> None:
+    """One id holds one slot, so a repeated entry cannot inflate the count.
+
+    A build pages the store by chunk id and the store merges on it, so the same
+    id twice is not a shape a build produces; a band that counted both copies
+    would report more live rows than ids and leave a slot the index never
+    reaches, which is also what a compaction would then keep.
+    """
+    face = VectorFace(dimensions=_DIM)
+    face.load([(_row("dup"), _vector(1.0)), (_row("dup", ingested_at=2.0), _vector(0.2))])
+
+    assert len(face) == 1, "one id is one live row"
+    assert face.used == 1, "and one slot"
+    assert [row.ingested_at for row in face.select(StaticAdmission(profile_id=_PROFILE))] == [1.0]
+
+
+# ------------------------------------------- the count a tripwire compares
+
+
+class _CountAtThePublish:
+    """Samples the live count wherever one write touches the id index.
+
+    A supersede replaces one row with one row, so the count a reader outside the
+    lock compares with the store's row count has to be that number throughout
+    the write. A delta split in two statements is a window in which it is not.
+    """
+
+    def __init__(self, face: VectorFace) -> None:
+        self._face = face
+        self.samples: list[int] = []
+
+    def install(self) -> _CountAtThePublish:
+        hook = self
+
+        class _Index(dict[str, int]):
+            def get(self, key: str, default: int | None = None) -> int | None:
+                hook.samples.append(len(hook._face))
+                return dict.get(self, key, default)
+
+            def __setitem__(self, key: str, value: int) -> None:
+                dict.__setitem__(self, key, value)
+                hook.samples.append(len(hook._face))
+
+        self._face._index = _Index(self._face._index)  # noqa: SLF001
+        return self
+
+
+def test_a_same_id_write_never_moves_the_count_a_tripwire_compares() -> None:
+    """A supersede ends where it began, so the count may not pass through two.
+
+    The tripwire compares the face's live count with the store's row count
+    without taking the lock. A row replaced by a row leaves that count equal, so
+    a count that steps up and back down inside the write is a window in which a
+    read outside the lock sees a mismatch and rebuilds the whole matrix.
+    """
+    face, _ = _band(9, (_row("hot"), _vector(1.0)))
+    live = len(face)
+    hook = _CountAtThePublish(face).install()
+
+    face.add([(_row("hot", ingested_at=2.0), _vector(0.5))])
+
+    assert hook.samples, "the write never touched the id index"
+    assert hook.samples == [live] * len(hook.samples), hook.samples
+    assert len(face) == live
+
+
+# ------------------------------------------- the flag a select's mask reads
+
+
+class _FlagRaisedAtTheMask:
+    """A consolidation flag raised between one select's mask and its row read.
+
+    The flag column is handed over wrapped, so the comparison that ends the
+    predicate calls back here once it has produced its own verdict: the mask
+    already holds the old one while the row has not been read yet. The write
+    takes the face's public path, so what orders the two is the face's own
+    locking at both ends and not this harness.
+    """
+
+    def __init__(self, face: VectorFace, chunk_id: str) -> None:
+        self._face = face
+        self._chunk_id = chunk_id
+        self._wanted = threading.Event()
+        self._reported = threading.Event()
+        self._writer: threading.Thread | None = None
+        self.landed = False
+
+    def __enter__(self) -> _FlagRaisedAtTheMask:
+        trigger = self._trigger
+
+        class _FlagColumn(numpy.ndarray):
+            def __eq__(self, other: Any) -> Any:
+                comparison = numpy.ndarray.__eq__(self, other)
+                trigger()
+                return comparison
+
+        self._face._consolidated = self._face._consolidated.view(_FlagColumn)  # noqa: SLF001
+        self._writer = threading.Thread(target=self._commit, daemon=True)
+        self._writer.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._wanted.set()
+        if self._writer is not None:
+            self._writer.join(_JOIN_TIMEOUT_S)
+
+    def _trigger(self) -> None:
+        if self._wanted.is_set():
+            return
+        self._wanted.set()
+        self._reported.wait(_WINDOW_WAIT_S)
+
+    def _commit(self) -> None:
+        self._wanted.wait()
+        self._face.set_consolidated([self._chunk_id])
+        self.landed = True
+        self._reported.set()
+
+
+def test_a_consolidation_landing_mid_select_cannot_answer_past_its_predicate() -> None:
+    """select answers from the columns its own predicate read.
+
+    The flag is raised on a published slot in place, so a read that computed its
+    mask and then read the row could report a row whose flag the predicate it
+    was chosen by rejects — one row from two committed versions, which is the
+    tear the lock over these columns exists to prevent.
+    """
+    face = VectorFace(dimensions=_DIM)
+    face.load([(_row("hot"), _vector(1.0))])
+    admission = StaticAdmission(profile_id=_PROFILE, consolidated=False)
+
+    with _FlagRaisedAtTheMask(face, "hot") as flag:
+        admitted = face.select(admission)
+
+    assert flag.landed, "the injected consolidation never committed"
+    assert [candidate.chunk_id for candidate in admitted] == ["hot"]
+    assert admitted[0].consolidated is False, "the row contradicts the predicate that admitted it"
+    later = face.select(admission)
+    assert later == [], "the read after the flag landed admits nothing"
