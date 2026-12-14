@@ -431,7 +431,9 @@ def walk_pages(
     the table another way, so the driver's own walk must not cost more than
     ``_DRIVER_WALK_BAR`` times the fastest timed round — a gross-divergence bound,
     not a precision claim.
-    ``bars`` refuses a walk past either calibrated bar.
+    ``bars`` refuses a walk past either calibrated bar, and it refuses *before* the
+    cost bound: a walk whose ratios are past a calibrated bar is diagnosed as a walk,
+    and the cost bound is left for the shape whose ratios look healthy.
 
     The guard is anchored on ``_admitted_ids``: it is the method the instrument
     mirrors, so a read path whose admission scan moves behind another method needs
@@ -497,14 +499,6 @@ def walk_pages(
                 f"the paged walk returned {len(ids)} ids but one unbounded scan of the"
                 f" same clause returned {len(samples[0].one_pass_ids)}: the walk is not one pass"
             )
-        timed_walk_ms = min(round_.walk_ms for round_ in rounds)
-        if driver_walk_ms > _DRIVER_WALK_BAR * timed_walk_ms:
-            raise RuntimeError(
-                f"the driver's own admission walk took {driver_walk_ms:.1f} ms against the"
-                f" {timed_walk_ms:.1f} ms the timed walk took at its fastest,"
-                f" {driver_walk_ms / timed_walk_ms:.2f}x past the gross-divergence bound of"
-                f" {_DRIVER_WALK_BAR:.2f}x: it is paying for work the timed pages do not cover"
-            )
     walk = AdmissionWalk(
         ids=ids,
         per_page=_median_pages(samples),
@@ -527,6 +521,14 @@ def walk_pages(
                 f" {len(ids)} rows, past the calibrated bar of {bars.one_pass:.2f}x: its pages are"
                 f" re-reading rows the earlier pages already returned"
             )
+    timed_walk_ms = min(round_.walk_ms for round_ in rounds)
+    if driver_walk_ms is not None and driver_walk_ms > _DRIVER_WALK_BAR * timed_walk_ms:
+        raise RuntimeError(
+            f"the driver's own admission walk took {driver_walk_ms:.1f} ms against the"
+            f" {timed_walk_ms:.1f} ms the timed walk took at its fastest,"
+            f" {driver_walk_ms / timed_walk_ms:.2f}x past the gross-divergence bound of"
+            f" {_DRIVER_WALK_BAR:.2f}x: it is paying for work the timed pages do not cover"
+        )
     return walk
 
 

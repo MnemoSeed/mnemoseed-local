@@ -725,6 +725,32 @@ def test_the_record_refuses_a_walk_that_costs_far_more_than_the_one_it_timed(
         walk_mod.walk_pages(driver, admission)
 
 
+def test_the_calibrated_bar_refuses_before_the_cost_bound(
+    driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A walk past a bar is diagnosed as a walk; the cost bound is the last resort.
+
+    The offset cursor is far past the calibrated bars *and* slower than the timed
+    walk, so both checks can fire. The record has to say what it saw first — the
+    bars — and keep the cost bound for the shape whose ratios look healthy.
+    """
+    monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
+    real = walk_mod._admitted_ids_under_record  # noqa: SLF001 - the guard's own seam
+
+    def expensive(driver: LanceDbEmbeddedStore, admission: Any) -> Any:
+        ids, reads, _ = real(driver, admission)
+        return ids, reads, 5000.0
+
+    monkeypatch.setattr(walk_mod, "_admitted_ids_under_record", expensive)
+
+    with pytest.raises(RuntimeError, match="raw projection scan"):
+        walk_mod.walk_pages(driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=0.05, one_pass=99.0))
+
+    with pytest.raises(RuntimeError, match="gross-divergence bound"):
+        walk_mod.walk_pages(driver, admission, repeats=1)
+
+
 def test_the_cost_block_publishes_the_margin_it_held() -> None:
     """The record says by how much the driver's own walk sat inside the bound."""
     inside = _walk_with_ratios((1.0,), (1.0,))
