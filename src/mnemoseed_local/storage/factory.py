@@ -179,6 +179,12 @@ class Stores:
         instant is ``None``, and the identity is published as its state only —
         the route is unauthenticated, so no identity value and no dataset
         location leaves through it.
+
+        ``band_rows`` is the live count and ``band_slots`` is what a read walks:
+        a superseded row leaves a slot behind until a compaction reclaims it, and
+        ``band_bytes`` is capacity-priced, so the slots are the only figure that
+        shows that cost. ``band_row_bytes`` is the row objects beside them, which
+        ``band_bytes`` does not price at all.
         """
         driver = self._vector_driver()
         face = _measured(lambda: driver.face, None)
@@ -186,7 +192,9 @@ class Stores:
             "path": self.recall_path,
             "identity": _measured(lambda: driver.dataset_identity, DATASET_IDENTITY_UNKNOWN),
             "band_rows": None if face is None else _measured(lambda: len(face), None),
+            "band_slots": None if face is None else _measured(lambda: face.used, None),
             "band_bytes": None if face is None else _measured(lambda: int(face.band_bytes), None),
+            "band_row_bytes": None if face is None else _measured(lambda: face.row_bytes, None),
             "band_build_us_per_row": _measured(lambda: driver.band_build_us_per_row, None),
             "band_built_at": _measured(lambda: driver.band_built_at, None),
             "band_commit_mib": _measured(lambda: driver.band_commit_mib, None),
