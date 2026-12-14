@@ -191,6 +191,34 @@ def test_a_purged_range_leaves_the_face_without_a_rebuild(tmp_path: Path) -> Non
     assert _search(store) == ["kept"]
 
 
+def test_a_same_id_rewrite_keeps_the_face_counted_as_the_store_counts(tmp_path: Path) -> None:
+    """A re-upsert leaves one live row, so the face must still count one.
+
+    The tripwire compares the store's row count with the face's live rows, and a
+    same-id write leaves that count where it was. A face that grows a row per
+    rewrite fails the comparison on every read and pays a full rebuild of the
+    matrix instead — once a second, for as long as the process serves, with a
+    climbing rebuild counter as the only symptom.
+    """
+    clock = _Clock()
+    store, scores = _stack(tmp_path, clock)
+    for index in range(6):
+        _write(store, scores, f"c{index:02d}", 0.5)
+    _write(store, scores, "hot", 0.2)
+    _engage_split(store, scores)
+    assert store.face is not None
+    assert store.face_rebuilds == 1
+
+    for _ in range(40):
+        _write(store, scores, "hot", 0.99)
+        clock.now += 5.0
+        _search(store)
+        assert len(store.face) == store.row_count
+        assert store.face_rebuilds == 1
+
+    assert _focal_score(store, "hot") > 0.95, "the newest version is the one served"
+
+
 def test_a_consolidation_flag_reaches_the_face(tmp_path: Path) -> None:
     store, scores = _stack(tmp_path)
     _write(store, scores, "c00", 0.9)

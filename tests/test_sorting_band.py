@@ -225,7 +225,13 @@ def test_a_filter_the_band_does_not_cover_answers_through_the_scan(tmp_path: Pat
 
 
 def test_the_band_reports_the_arrays_it_holds(tmp_path: Path) -> None:
-    """The band's own cost above the matrix is the admission columns."""
+    """The band's own cost above the matrix is the admission columns.
+
+    A column is 13 B per reserved slot, and a slot outlives its row as a
+    tombstone until a compaction reclaims it, so the columns are bounded by the
+    tombstone cap the compaction trigger enforces — ``len(face) * _COMPACT_RATIO``
+    — times the headroom a full build reserves.
+    """
     store, scores = _stack(tmp_path / "chunks.lance")
     for index in range(8):
         _write(store, scores, f"c{index:02d}", 0.5)
@@ -234,7 +240,7 @@ def test_the_band_reports_the_arrays_it_holds(tmp_path: Path) -> None:
     assert face is not None
 
     assert face.band_bytes > face.vectors_bytes
-    assert face.band_bytes - face.vectors_bytes < 32 * len(face)
+    assert face.band_bytes - face.vectors_bytes < 64 * len(face)
 
 
 # ------------------------------------------------------------------ parity
