@@ -230,6 +230,40 @@ def test_the_sum_check_reports_a_residual_outside_the_tolerance() -> None:
     assert inside["margin_ms"] == 44.7
 
 
+def test_the_tolerance_is_an_absolute_floor_and_says_so_at_compacted_scale() -> None:
+    """A flat residual against a small total: the record must name its own rule.
+
+    The recorded compacted payloads carry a residual of about 6 ms against a
+    total of 110–123 ms, so the share term binds and four of five processes read
+    as outside. A floor scaled to the total would only restate that share, so the
+    record publishes the floor as absolute, the term that bound the comparison,
+    and the residual's share of the total. The uncompacted row below applies the
+    same rule at 535.83 ms; it is arithmetic on the same residual, not a claim
+    that the residual stays there.
+    """
+    compacted = stages.sum_check({"p50_ms": 5.75, "p95_ms": 6.9}, {"p50_ms": 110.0})
+
+    assert compacted["tolerance_ms"] == 5.5  # the 5% share, not the floor
+    assert compacted["ok"] is False
+    assert compacted["gated"] is False
+    assert compacted["tolerance_bound_by"] == "share"
+    assert compacted["floor_is_absolute"] is True
+    assert compacted["residual_share_of_total_p50"] == pytest.approx(0.0523)
+    assert "absolute floor" in compacted["tolerance_rule"]
+    assert "does not scale" in compacted["tolerance_rule"]
+
+    uncompacted = stages.sum_check({"p50_ms": 5.75, "p95_ms": 6.9}, {"p50_ms": 535.83})
+
+    assert uncompacted["tolerance_ms"] == pytest.approx(26.7915, abs=1e-3)
+    assert uncompacted["ok"] is True, "the same flat residual sits inside the same rule"
+    assert uncompacted["residual_share_of_total_p50"] == pytest.approx(0.0107)
+
+    tiny = stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": 12.0})
+
+    assert tiny["tolerance_ms"] == _SUM_TOLERANCE_FLOOR_MS
+    assert tiny["tolerance_bound_by"] == "floor", "the absolute floor binds below 20 ms"
+
+
 def test_a_residual_outside_the_tolerance_does_not_fail_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -350,6 +384,7 @@ def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
             "dim": _DIM,
             "fragments": 1,
             "tombstones": 0,
+            "tombstones_all_files": 0,
             "compacted": True,
             "live_bytes": 1024 * 1024,
             "retained_versions": 2,
@@ -358,6 +393,7 @@ def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
                 "rows": _ROWS,
                 "fragments": 1,
                 "tombstones": 0,
+                "tombstones_all_files": 0,
                 "live_bytes": 1024 * 1024,
                 "retained_versions": 2,
                 "change_seq": 1,
@@ -490,12 +526,56 @@ def test_the_markdown_carries_the_verdict_the_shares_and_the_tail_note() -> None
     assert "- tail: the p95 is reported, not gated" in markdown
     assert "| **total (search)** |" in markdown
     assert "not the sum of the stage p50s" in markdown
-    # The artifact beside the JSON has to answer "which shape" too.
-    assert "- shape: 6 rows, dim 8, 1 live fragment(s), 0 tombstone(s), compacted True" in markdown
-    assert "- fence: unchanged (pre: 1 fragment(s), 0 tombstone(s), 1.0 MiB live)" in markdown
+    # The artifact beside the JSON has to answer "which shape" too, and a
+    # tombstone figure has to carry the scope it counted.
+    assert (
+        "- shape: 6 rows, dim 8, 1 live fragment(s), 0 tombstone(s) in served fragments, compacted True"
+        in markdown
+    )
+    assert (
+        "- fence: unchanged (pre: 1 fragment(s), 0 tombstone(s) in served fragments, 1.0 MiB live)"
+        in markdown
+    )
     assert "- band: 6 rows, 1.0 MiB" in markdown
     assert "pair: the pair is the published build's: build 1 of 1" in markdown
     assert "- code: 0123456789ab (constants 0123456789abcdef)" in markdown
+
+
+def test_the_markdown_names_the_scope_of_every_tombstone_figure() -> None:
+    """The baseline's two counts are different answers: the render says which is which."""
+    values = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    record = _record(values)
+    for block in (record["shape"], record["shape"]["pre"]):  # type: ignore[index]
+        block["tombstones"] = 76_119
+        block["tombstones_all_files"] = 445_008
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    expected = "76,119 tombstone(s) in served fragments (445,008 in all deletion files on disk)"
+    assert expected in markdown  # the measured shape
+    assert markdown.count(expected) == 2  # and the fence's pre-reading
+
+
+def test_the_markdown_publishes_the_tolerance_rule_and_the_term_that_bound_it() -> None:
+    """A reader must be able to tell a proportional bar from an absolute floor."""
+    values = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    record = _record(values)
+    record["sum_check"] = stages.sum_check({"p50_ms": 5.75, "p95_ms": 6.9}, {"p50_ms": 110.0})
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    assert "absolute floor" in markdown
+    assert "does not scale" in markdown
+    assert "the share term bound it" in markdown
+    assert "5.2% of the total" in markdown
 
 
 def test_the_installed_home_is_refused_by_name() -> None:

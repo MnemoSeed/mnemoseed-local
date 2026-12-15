@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import statistics
 import threading
 import time
@@ -34,6 +35,7 @@ from mnemoseed_local.storage.maintenance import (
     MaintenanceState,
     maintenance_path,
     read_maintenance_state,
+    write_maintenance_state,
 )
 from mnemoseed_local.storage.version_gate import STORAGE_MARKER_NAME
 from mnemoseed_local.util import atomic_file
@@ -390,6 +392,7 @@ def test_the_state_is_cached_beside_the_dataset_marker(tmp_path: Path) -> None:
             "retained_versions",
             "live_bytes",
             "live_deleted_rows",
+            "deleted_rows_all_files",
             "tombstones_at",
             "last_compact_at",
             "last_compact_s",
@@ -456,6 +459,38 @@ def test_an_unreadable_deletion_listing_leaves_the_tombstone_count_unknown(
 
         assert state.live_deleted_rows is None
         assert state.live_fragments == _BATCHES, "the readable fields still report"
+    finally:
+        scores.close()
+
+
+def test_the_tombstone_count_publishes_the_scope_it_counted(tmp_path: Path) -> None:
+    """A rewrite orphans the deletion files it came from: two scopes, two numbers.
+
+    The served count is what a read walks. The all-files count is what the
+    directory still holds, which is larger once anything has been compacted
+    without pruning — the two are different answers to different questions, so
+    the record carries both instead of one figure with an implied scope.
+    """
+    store, scores = _fragment(tmp_path)
+    try:
+        deleted = len(range(0, _ROWS, _DELETED_EVERY))
+        before = store.refresh_maintenance_state()
+        assert before.live_deleted_rows == deleted
+        assert before.deleted_rows_all_files == deleted, "nothing has been orphaned yet"
+
+        store.maintain()
+
+        compacted = store.refresh_maintenance_state()
+        assert compacted.live_deleted_rows == 0, "the rewritten dataset carries no tombstone"
+        assert compacted.deleted_rows_all_files == deleted, (
+            "the deletion files the rewrite orphaned are still on disk, and still counted"
+        )
+
+        store.delete_chunk("c0001")
+
+        mixed = store.refresh_maintenance_state()
+        assert mixed.live_deleted_rows == 1, "one tombstone landed in the fragment now served"
+        assert mixed.deleted_rows_all_files == deleted + 1
     finally:
         scores.close()
 
@@ -552,6 +587,9 @@ def test_healthz_serves_the_cached_state_and_never_measures(
     assert {name: value for name, value in block.items() if name != "auto"} == cached.as_dict()
     assert set(block["auto"]) == {"enabled", "last_tick_at", "next_tick_at"}
     assert body["maintenance"]["live_deleted_rows"] == 0
+    assert body["maintenance"]["deleted_rows_all_files"] == len(range(0, _ROWS, _DELETED_EVERY)), (
+        "the block publishes both scopes: the rewrite serves none, the files are still on disk"
+    )
     assert body["maintenance"]["fragments_after"] is not None
 
 
@@ -745,6 +783,98 @@ def test_the_compact_verb_runs_offline_and_prints_the_shape_it_changed(
     payload = json.loads(maintenance_path(uri).read_text(encoding="utf-8"))
     assert payload["fragments_before"] == _BATCHES
     assert payload["live_deleted_rows"] == 0
+
+
+def test_the_compact_log_names_both_sides_and_the_dataset_they_came_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One dataset, two readings: the pair must say which figure is which.
+
+    The rewritten dataset is the smaller one, so a reader who takes the second
+    figure as the starting point gets the direction of the compaction backwards
+    and loses what it bought.
+    """
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch, baseurl=f"http://{LOOPBACK_HOST}:{unused_loopback_port()}")
+    store, scores = _fragment(tmp_path)
+    before = store.refresh_maintenance_state()
+    scores.close()
+
+    assert main(["maintain", "--compact"]) == 0
+
+    out = capsys.readouterr().out
+    assert "before = the dataset as found" in out
+    assert "after = the same dataset rewritten" in out
+    payload = json.loads(maintenance_path(uri).read_text(encoding="utf-8"))
+    row = next(line for line in out.splitlines() if "live bytes" in line)
+    figures = [int(value.replace(",", "")) for value in re.findall(r"([\d,]+) B", row)]
+    assert figures == [before.live_bytes, payload["live_bytes"]], (
+        f"the pair must run as found -> rewritten, not the other way round: {row}"
+    )
+    assert figures[1] < figures[0], "this fixture's rewrite shrinks the dataset"
+    tombstones = next(line for line in out.splitlines() if "tombstones" in line)
+    assert "in served fragments" in tombstones
+    assert "in all deletion files on disk" in tombstones
+
+
+def test_the_compact_log_reports_an_unreadable_after_side_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A post-rewrite reading nobody could take is not the last snapshot's figure.
+
+    The snapshot outlives the process that wrote it, so printing it in the
+    after slot would publish another moment's measurement as this run's.
+    """
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    from mnemoseed_local.cli import main
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+
+    uri = _cli_home(tmp_path, monkeypatch, baseurl=f"http://{LOOPBACK_HOST}:{unused_loopback_port()}")
+    store, scores = _fragment(tmp_path)
+    scores.close()
+    write_maintenance_state(uri, MaintenanceState(live_bytes=999_999_999, live_deleted_rows=777))
+
+    real_stats = driver_module._engine_stats  # noqa: SLF001 - the engine read under test
+    reads = {"n": 0}
+
+    def unreadable_after(table: Any) -> Any:
+        reads["n"] += 1
+        return real_stats(table) if reads["n"] == 1 else {}
+
+    monkeypatch.setattr(driver_module, "_engine_stats", unreadable_after)
+
+    assert main(["maintain", "--compact"]) == 0
+
+    out = capsys.readouterr().out
+    assert "999,999,999" not in out, "a cached figure must not stand in for this run's reading"
+    row = next(line for line in out.splitlines() if "live bytes" in line)
+    assert row.rstrip().endswith("unknown")
+
+
+def test_the_status_verb_names_the_scope_of_its_tombstone_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The served count and the on-disk count are different questions."""
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch)
+    store, scores = _fragment(tmp_path)
+    store.maintain()
+    store.delete_chunk("c0001")
+    before = store.refresh_maintenance_state()
+    scores.close()
+    assert (before.live_deleted_rows, before.deleted_rows_all_files) == (1, _ROWS // _DELETED_EVERY + 1)
+
+    assert main(["maintain", "--status"]) == 0
+
+    out = capsys.readouterr().out
+    assert f"{before.live_deleted_rows:,} in served fragments" in out
+    assert f"({before.deleted_rows_all_files:,} in all deletion files on disk)" in out
+    assert uri.exists()
 
 
 def test_the_compact_verb_keeps_a_completed_compaction_when_the_snapshot_cannot_be_written(

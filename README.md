@@ -110,7 +110,11 @@ columns it no longer needs: their current values already live in `scores.db`.
 It is a maintenance verb and a one-way one.
 
 1. `mnemoseed-local off` — the migration refuses to run while the service is on,
-   and holds the start/stop transition lock for the whole rebuild.
+   and holds the start/stop transition lock for the whole rebuild. It exits 0
+   once the service is off, including a home where no daemon was running: the
+   disabled marker is what the next step needs, so its absence of a daemon is
+   the state reached, not a failed switch. A daemon that is recorded and will
+   not verify still exits non-zero, because nothing has ruled it out.
 2. `mnemoseed-local migrate --dry-run` — rows, target paths, and the disk the
    rebuild needs (a worst case of about three times the dataset).
 3. `mnemoseed-local migrate` — copies the dataset and `scores.db` into
@@ -146,10 +150,18 @@ reports and rewrites it. Two permissions share the one verb:
   simply reports that there is no dataset. The tombstone count is the one number
   the automatic tick does not read (it costs a scan per deletion file), so it is
   carried from the last `--status` or the last real rewrite, and the snapshot
-  records when it was counted.
+  records when it was counted. It is published with its scope: `live_deleted_rows`
+  counts the deletion files whose fragment the served version still serves rows
+  from, and `deleted_rows_all_files` counts every deletion file the directory
+  holds — a rewrite orphans the files it came from without removing them, so the
+  second is larger on any home that has ever been compacted without pruning, and
+  both are printed when they differ.
 - `mnemoseed-local maintain --compact` merges the fragments in place and keeps
   every version. It is **non-destructive**: a reader pinned to an older version
-  still opens it, so the version depth a home accumulated stays.
+  still opens it, so the version depth a home accumulated stays. Its log names
+  both sides of every pair it prints: the figures on the left are the dataset as
+  found, the ones on the right are the same dataset after the rewrite, each read
+  by the run itself.
 - `mnemoseed-local maintain --prune` merges the fragments and reclaims the
   versions behind the latest one. It is **destructive**, so it shows the
   estimate first — the depth it holds and how many versions it could reclaim —

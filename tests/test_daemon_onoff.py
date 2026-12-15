@@ -237,6 +237,46 @@ def test_off_unreachable_daemon_still_converges(home: Path, monkeypatch, capsys)
     assert "error:" not in out
 
 
+def test_off_on_a_home_with_no_daemon_record_is_not_a_failure(home: Path, monkeypatch, capsys) -> None:
+    """A home with nothing recorded as running is the off state, not an error.
+
+    The marker is what makes the next verb admissible, so the verb reports the
+    state it reached and exits 0: a scripted operator chaining `off` with a
+    rewrite must not read a refused endpoint lookup as a failed switch.
+    """
+    monkeypatch.delenv("MNEMOSEED_LOCAL_BASEURL", raising=False)
+    assert not (home / "endpoint.json").exists()
+
+    assert main(["off"]) == 0
+
+    captured = capsys.readouterr()
+    assert "daemon not running" in captured.out
+    assert "memory service disabled" in captured.out
+    assert "error:" not in captured.err
+    assert (home / "daemon.off").exists(), "off must write the disabled marker"
+
+
+def test_off_reports_a_record_that_cannot_be_read_as_a_failure(home: Path, monkeypatch, capsys) -> None:
+    """A record that exists and does not verify leaves the daemon unruled-out.
+
+    Only an absent record (or one whose process is gone) is the home's own
+    answer that nothing is serving; an unreadable one must keep the verb's
+    non-zero exit, because a daemon may still be writing.
+    """
+    from mnemoseed_local.endpoint import StaleEndpointError
+
+    def _unreadable(args: Any) -> DaemonClient:
+        del args
+        raise StaleEndpointError("the endpoint record at home/endpoint.json cannot be read: held open")
+
+    monkeypatch.setattr("mnemoseed_local.rest_client.resolve_client", _unreadable)
+
+    assert main(["off"]) == 1
+
+    assert "error:" in capsys.readouterr().err
+    assert (home / "daemon.off").exists(), "the marker still lands: the state converged"
+
+
 def test_off_idempotent_when_marker_present(home: Path, monkeypatch, capsys) -> None:
     """Already disabled and no daemon running: rc 0, 'already off', no
     repeated shutdown POST, no extra note."""

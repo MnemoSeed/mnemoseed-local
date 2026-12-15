@@ -82,14 +82,22 @@ STAGES: tuple[str, ...] = (
 )
 
 #: The residual is allowed this much slack against the measured ``search``: the
-#: tolerance is the larger of a share of the total and a small floor, so a
+#: tolerance is the larger of a share of the total and an absolute floor, so a
 #: sub-millisecond home is not compared against its own timer noise alone. The
-#: comparison is published with the record and does not fail a run: the residual
-#: is the glue between two independently timed arms, so on a loaded box it can
-#: sit a millisecond outside a fixed share on a payload whose segments are
-#: complete and mutually consistent.
+#: floor stays absolute because the readings that exist put the residual at a
+#: flat ~6 ms while the total moved between about 110 and 123 ms: it does not
+#: track the total there, so a floor scaled with the total would restate the
+#: share and let the compacted case pass without measuring anything. The
+#: comparison is published with its rule, the term that bound it and the
+#: residual's share, and it does not fail a run.
 _SUM_TOLERANCE_SHARE = 0.05
 _SUM_TOLERANCE_FLOOR_MS = 1.0
+
+#: The rule as the record publishes it, built from the terms so the two cannot drift.
+_SUM_TOLERANCE_RULE = (
+    f"max({_SUM_TOLERANCE_FLOOR_MS:.1f} ms absolute floor,"
+    f" {_SUM_TOLERANCE_SHARE * 100:.1f}% of the measured total p50); the floor does not scale"
+)
 
 #: A residual this large a share of the total is not a tolerance overrun: it is the
 #: size of a stage, so it says the decomposition itself leaves a step unexplained
@@ -262,8 +270,14 @@ def sum_check(residual_stats: dict[str, Any], total_stats: dict[str, Any]) -> di
     A per-sample identity (total = sum of the stages + residual) holds by
     construction, so the residual is not a correctness gap: it is the glue between
     the separately timed pass and the real search, and its p50 moves with the
-    machine's load as well as with the decomposition. The comparison below is
-    published with its margin and is never the thing that fails a run.
+    machine's load as well as with the decomposition.
+
+    The bar is published with its rule, the term that bound it and the residual's
+    share of the total, and it never fails a run. It does not scale: the readings
+    that exist put the residual at a flat ~6 ms while the compacted total moved
+    between about 110 and 123 ms, so on such a payload it is a larger share of
+    the total than on an uncompacted one at 535 ms, and the record says which
+    term decided the comparison instead of hiding that behind one number.
 
     A residual far past the tolerance is a different finding from one a millisecond
     over it — it is the size of a stage — so it is flagged separately and still
@@ -283,6 +297,9 @@ def sum_check(residual_stats: dict[str, Any], total_stats: dict[str, Any]) -> di
         "residual_p95_ms": round(float(residual_stats["p95_ms"]), 3),
         "residual_share_of_total_p50": round(share, 4),
         "tolerance_ms": round(tolerance, 3),
+        "tolerance_rule": _SUM_TOLERANCE_RULE,
+        "tolerance_bound_by": "floor" if tolerance == _SUM_TOLERANCE_FLOOR_MS else "share",
+        "floor_is_absolute": True,
         "ok": abs(residual_p50) <= tolerance,
         "margin_ms": round(tolerance - abs(residual_p50), 3),
         "gated": False,
@@ -567,12 +584,32 @@ def _mib_text(value: Any) -> str:
     return "unknown" if value is None else f"{float(value) / (1024.0 * 1024.0):.1f} MiB"
 
 
+def _count_text(value: Any) -> str:
+    """A row count with its thousands separators, or ``unknown`` when nobody read it."""
+    return "unknown" if value is None else f"{int(value):,}"
+
+
+def _tombstone_text(shape: dict[str, Any]) -> str:
+    """A tombstone figure with the scope it counted, and the wider one beside it.
+
+    The two scopes answer different questions, so a figure without its own reads
+    as a contradiction between two records of the same store: the served scope is
+    what a read walks, the all-files scope is what the directory holds.
+    """
+    served = shape.get("tombstones")
+    all_files = shape.get("tombstones_all_files")
+    text = f"{_count_text(served)} tombstone(s) in served fragments"
+    if all_files is not None and all_files != served:
+        text += f" ({_count_text(all_files)} in all deletion files on disk)"
+    return text
+
+
 def _shape_line(record: dict[str, Any]) -> str:
     """The store this record measured, so the rendered artifact can name it too."""
     shape = record["shape"]
     return (
         f"- shape: {shape['rows']} rows, dim {shape['dim']}, {shape['fragments']} live fragment(s),"
-        f" {shape['tombstones']} tombstone(s), compacted {shape['compacted']},"
+        f" {_tombstone_text(shape)}, compacted {shape['compacted']},"
         f" {_mib_text(shape['live_bytes'])} live, retained versions {shape['retained_versions']}"
     )
 
@@ -585,7 +622,7 @@ def _fence_line(record: dict[str, Any]) -> str:
         return "- fence: not compared (a lone reading)"
     moved = ", ".join(shape["changed_during_run"] or []) or "unchanged"
     return (
-        f"- fence: {moved} (pre: {pre['fragments']} fragment(s), {pre['tombstones']} tombstone(s),"
+        f"- fence: {moved} (pre: {pre['fragments']} fragment(s), {_tombstone_text(pre)},"
         f" {_mib_text(pre['live_bytes'])} live)"
     )
 
@@ -658,6 +695,7 @@ def render_markdown(record: dict[str, Any]) -> str:
         f" {'inside' if check['ok'] else 'outside'} the tolerance, by {check['margin_ms']} ms"
         f" ({check['residual_share_of_total_p50']:.1%} of the total, reported, not gated)"
     )
+    append(f"- rule: {check['tolerance_rule']} -> the {check['tolerance_bound_by']} term bound it")
     append(f"- {check['wide_note']}")
     append(f"- tail: {check['tail_note']}")
     append(f"- us per row (store search): {record['us_per_row_store_search']}")

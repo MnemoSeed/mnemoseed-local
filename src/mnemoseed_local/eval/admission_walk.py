@@ -658,20 +658,26 @@ def dataset_shape(table: Any, uri: Path) -> dict[str, Any]:
     which includes every retained version. The live fragment count is what a
     read actually opens, so both are reported: a compacted dataset can hold
     thousands of files and still be one fragment.
+
+    The two tombstone figures are the same distinction one level down: the
+    served scope counts the deletion files whose fragment still serves a row,
+    while the all-files scope counts every deletion file the directory holds. A
+    compaction orphans the files it came from without removing them, so the two
+    differ on any home that has ever been rewritten, and each is published.
     """
+    from mnemoseed_local.storage.drivers.lancedb_embedded import deletion_row_scopes
+
     root = Path(uri)
     stats = table.stats()
     fragment_stats = stats.get("fragment_stats") or {}
-    versions = table.list_versions()
-    deletion_rows = 0
-    if versions:
-        deletion_rows = int((versions[-1].get("metadata") or {}).get("total_deletion_file_rows", 0))
+    scopes = deletion_row_scopes(table, root)
     return {
         "live_rows": int(stats.get("num_rows", table.count_rows())),
         "live_fragments": int(fragment_stats.get("num_fragments", 0)),
         "live_small_fragments": int(fragment_stats.get("num_small_fragments", 0)),
         "live_bytes": int(stats.get("total_bytes", 0)),
-        "live_deleted_rows": deletion_rows,
+        "live_deleted_rows": scopes.served,
+        "deleted_rows_all_files": scopes.all_files,
         "data_files": sum(1 for _ in root.rglob("data/*.lance")),
         "version_manifests": sum(1 for _ in root.rglob("_versions/*.manifest")),
     }
@@ -1110,6 +1116,11 @@ def _hydration_effect(corpora: list[dict[str, Any]]) -> dict[str, Any] | None:
     }
 
 
+def _count_cell(value: int | None) -> str:
+    """A row count as the table publishes it, or ``unknown`` when nobody read it."""
+    return "unknown" if value is None else f"{int(value):,}"
+
+
 def render_markdown(record: dict[str, Any]) -> str:
     """The human-readable U4 record (the JSON carries the per-page detail)."""
     lines: list[str] = []
@@ -1203,15 +1214,19 @@ def render_markdown(record: dict[str, Any]) -> str:
     append("## Dataset shape and the hydrated candidate window")
     append("")
     append(
-        "| corpus | rows | live fragments | live deleted rows | live MiB | data files on disk"
+        "| corpus | rows | live fragments | deleted rows (served fragments)"
+        " | deleted rows (all deletion files) | live MiB | data files on disk"
         " | version manifests | hydration window | hydration ms | per candidate ms |"
     )
-    append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for entry in record["corpora"]:
         dataset = entry["dataset"]
+        served = _count_cell(dataset["live_deleted_rows"])
+        all_files = _count_cell(dataset["deleted_rows_all_files"])
         append(
             f"| {entry['name']} | {entry['rows']} | {dataset['live_fragments']}"
-            f" | {dataset['live_deleted_rows']} | {round(int(dataset['live_bytes']) / 2**20, 1)}"
+            f" | {served} | {all_files}"
+            f" | {round(int(dataset['live_bytes']) / 2**20, 1)}"
             f" | {dataset['data_files']} | {dataset['version_manifests']}"
             f" | {entry['hydration']['window']} | {entry['hydration']['median_ms']}"
             f" | {entry['hydration']['per_candidate_ms']} |"

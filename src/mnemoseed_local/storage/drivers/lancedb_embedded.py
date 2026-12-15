@@ -56,6 +56,7 @@ from mnemoseed_local.storage.dataset_identity import (
     report_mismatch,
 )
 from mnemoseed_local.storage.maintenance import (
+    DeletionScopes,
     MaintenanceMeasure,
     MaintenanceResult,
     MaintenanceState,
@@ -150,6 +151,86 @@ _DELETIONS_DIR = "_deletions"
 #: A row address carries its fragment in the high half and its offset in the low
 #: half, so a live row id identifies the fragment that serves it.
 _ROWID_FRAGMENT_SHIFT = 32
+
+
+def _dataset_dir(table: LanceTable, uri: str | os.PathLike[str] | None = None) -> str:
+    """The table's own directory: version records and deletion files live in it.
+
+    The engine exposes it directly. The fallback is the layout ``connect(uri)``
+    produces — one directory named after the table — so a caller that hands in
+    the store's URI instead of the dataset's still resolves the same place.
+    """
+    path = getattr(table, "_dataset_path", None)
+    if isinstance(path, str) and path:
+        return path
+    name = str(getattr(table, "name", None) or _DEFAULT_TABLE)
+    return os.path.join("" if uri is None else str(uri), f"{name}.lance")
+
+
+def _deletion_files(dataset_dir: str | os.PathLike[str]) -> list[tuple[int, str]] | None:
+    """On-disk deletion files with the fragment each was written against.
+
+    ``None`` when the directory cannot be listed: no files and an unreadable
+    directory are different answers, and only one of them is a count.
+    """
+    directory = os.path.join(str(dataset_dir), _DELETIONS_DIR)
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        logger.debug("the deletion directory at %s cannot be listed", directory, exc_info=True)
+        return None
+    found: list[tuple[int, str]] = []
+    for name in names:
+        fragment, _, _ = name.partition("-")
+        if not name.endswith(".arrow") or not fragment.isdigit():
+            continue
+        found.append((int(fragment), os.path.join(directory, name)))
+    return found
+
+
+def _live_fragment_ids(table: LanceTable) -> set[int] | None:
+    """The fragments the current version serves rows from."""
+    try:
+        total = int(table.count_rows())
+        rows = table.search().select(["_rowid"]).limit(max(total, 1)).to_list()
+        return {int(row["_rowid"]) >> _ROWID_FRAGMENT_SHIFT for row in rows}
+    except Exception:
+        # An unreadable row address leaves the tombstone count unknown
+        # instead of reporting deletion files that cannot be placed.
+        logger.debug("the dataset %s could not read its live row addresses", table.name, exc_info=True)
+        return None
+
+
+def deletion_row_scopes(table: LanceTable, uri: str | os.PathLike[str] | None = None) -> DeletionScopes:
+    """Rows in the dataset's deletion files, by the scope each figure counts.
+
+    A deletion file is written against one fragment. A compaction rewrites its
+    fragments and leaves their files on disk until a prune removes the versions
+    that owned them, so the files alone are not the answer to "what does the
+    served dataset carry": only the ones whose fragment still serves a row
+    describe it. One pass reads both scopes, because the walk opens every file
+    either way.
+    """
+    files = _deletion_files(_dataset_dir(table, uri))
+    if files is None:
+        return DeletionScopes(None, None)
+    if not files:
+        return DeletionScopes(0, 0)
+    live = _live_fragment_ids(table)
+    served = 0
+    all_files = 0
+    for fragment_id, path in files:
+        try:
+            rows = int(pa.ipc.open_file(path).read_all().num_rows)
+        except OSError, pa.ArrowException:
+            logger.debug("a deletion file at %s could not be read", path, exc_info=True)
+            return DeletionScopes(None, None)
+        all_files += rows
+        if live is not None and fragment_id in live:
+            served += rows
+    return DeletionScopes(served if live is not None else None, all_files)
 
 
 def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
@@ -667,11 +748,13 @@ class LanceDbEmbeddedStore:
         observation, so a number nobody read is worse than no number.
         """
         stats = _engine_stats(self._table)
+        scopes = DeletionScopes(None, None) if shape_only else self._deletion_row_scopes()
         return MaintenanceMeasure(
             live_fragments=_engine_count(stats, "fragment_stats", "num_fragments"),
             retained_versions=self._retained_versions(),
             live_bytes=_engine_count(stats, "total_bytes"),
-            live_deleted_rows=None if shape_only else self._live_deleted_rows(),
+            live_deleted_rows=scopes.served,
+            deleted_rows_all_files=scopes.all_files,
         )
 
     def note_maintenance(
@@ -727,7 +810,10 @@ class LanceDbEmbeddedStore:
                 logger.warning("the engine at %s offers no compaction", self._uri)
                 state = self._merge_maintenance(measure=before, outcome=MaintenanceStatus.UNSUPPORTED)
                 return MaintenanceResult(
-                    MaintenanceStatus.UNSUPPORTED, state, before, self._cache_maintenance(state)
+                    MaintenanceStatus.UNSUPPORTED,
+                    state,
+                    before,
+                    cached=self._cache_maintenance(state),
                 )
             self._table.checkout_latest()
             if adopted:
@@ -746,7 +832,9 @@ class LanceDbEmbeddedStore:
             prune=(before.retained_versions, after.retained_versions) if prune else None,
             outcome=MaintenanceStatus.DONE,
         )
-        return MaintenanceResult(MaintenanceStatus.DONE, state, before, self._cache_maintenance(state))
+        return MaintenanceResult(
+            MaintenanceStatus.DONE, state, before, after, cached=self._cache_maintenance(state)
+        )
 
     def _compact(self, *, prune: bool = False) -> bool:
         """Rewrite the fragments; ``True`` when a foreign commit had to be adopted.
@@ -791,73 +879,13 @@ class LanceDbEmbeddedStore:
             return None
         return sum(1 for name in names if name.endswith(".manifest"))
 
-    def _live_deleted_rows(self) -> int | None:
-        """The tombstone rows the served dataset still carries.
-
-        A deletion file is written against one fragment. A compaction rewrites
-        its fragments and leaves their files on disk until a prune removes the
-        versions that owned them, so the files alone are not the answer: only
-        the ones whose fragment still serves a row describe the live dataset.
-        """
-        deletions = self._deletion_files()
-        if deletions is None:
-            return None
-        if not deletions:
-            return 0
-        live = self._live_fragment_ids()
-        if live is None:
-            return None
-        tombstones = 0
-        for fragment_id, path in deletions:
-            if fragment_id not in live:
-                continue
-            try:
-                tombstones += int(pa.ipc.open_file(path).read_all().num_rows)
-            except OSError, pa.ArrowException:
-                logger.debug("a deletion file at %s could not be read", path, exc_info=True)
-                return None
-        return tombstones
-
-    def _deletion_files(self) -> list[tuple[int, str]] | None:
-        """On-disk deletion files with the fragment each was written against.
-
-        ``None`` when the directory cannot be listed: no files and an unreadable
-        directory are different answers, and only one of them is a count.
-        """
-        directory = os.path.join(self._table_dir(), _DELETIONS_DIR)
-        try:
-            names = os.listdir(directory)
-        except FileNotFoundError:
-            return []
-        except OSError:
-            logger.debug("the deletion directory at %s cannot be listed", directory, exc_info=True)
-            return None
-        found: list[tuple[int, str]] = []
-        for name in names:
-            fragment, _, _ = name.partition("-")
-            if not name.endswith(".arrow") or not fragment.isdigit():
-                continue
-            found.append((int(fragment), os.path.join(directory, name)))
-        return found
+    def _deletion_row_scopes(self) -> DeletionScopes:
+        """This dataset's deletion files under both published scopes."""
+        return deletion_row_scopes(self._table, self._uri)
 
     def _table_dir(self) -> str:
         """The table's own directory: version records and deletion files live in it."""
-        path = getattr(self._table, "_dataset_path", None)
-        if isinstance(path, str) and path:
-            return path
-        return os.path.join(self._uri, f"{self.table_name}.lance")
-
-    def _live_fragment_ids(self) -> set[int] | None:
-        """The fragments the current version serves rows from."""
-        try:
-            total = int(self._table.count_rows())
-            rows = self._table.search().select(["_rowid"]).limit(max(total, 1)).to_list()
-            return {int(row["_rowid"]) >> _ROWID_FRAGMENT_SHIFT for row in rows}
-        except Exception:
-            # An unreadable row address leaves the tombstone count unknown
-            # instead of reporting deletion files that cannot be placed.
-            logger.debug("the store at %s could not read its live row addresses", self._uri, exc_info=True)
-            return None
+        return _dataset_dir(self._table, self._uri)
 
     def _record_maintenance(
         self,

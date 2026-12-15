@@ -275,15 +275,16 @@ def test_a_tick_never_reads_the_tombstone_walk(tmp_path: Path, monkeypatch: pyte
         full = store.refresh_maintenance_state()
         assert full.live_deleted_rows is not None and full.tombstones_at is not None
 
-        def never_walk(self: Any) -> None:
+        def never_walk(self: Any) -> Any:
             raise AssertionError("the automatic tick walked the tombstones")
 
-        monkeypatch.setattr(LanceDbEmbeddedStore, "_live_deleted_rows", never_walk)
+        monkeypatch.setattr(LanceDbEmbeddedStore, "_deletion_row_scopes", never_walk)
         monkeypatch.setattr(LanceDbEmbeddedStore, "maintain", lambda self, **kwargs: _busy())
         measured = store.measure_maintenance(shape_only=True)
         assert measured.live_fragments == 70
         assert measured.retained_versions is not None and measured.live_bytes is not None
         assert measured.live_deleted_rows is None, "the walk is not part of a cheap measure"
+        assert measured.deleted_rows_all_files is None
 
         loop = MaintenanceLoop(store, clock=_Clock())
         try:
@@ -294,6 +295,7 @@ def test_a_tick_never_reads_the_tombstone_walk(tmp_path: Path, monkeypatch: pyte
         assert tick.reason == BLOCKED_BUSY, "the tick decided without the walk"
         cached = store.maintenance_state()
         assert cached.live_deleted_rows == full.live_deleted_rows, "the last full count survives"
+        assert cached.deleted_rows_all_files == full.deleted_rows_all_files
         assert cached.tombstones_at == full.tombstones_at, "an unwalked count is not re-dated"
     finally:
         scores.close()

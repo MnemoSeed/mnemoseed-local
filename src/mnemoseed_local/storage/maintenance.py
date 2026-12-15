@@ -29,6 +29,7 @@ from mnemoseed_local.util.atomic_file import write_text_atomically
 __all__ = [
     "BLOCKED_DUE_MANUAL",
     "MAINTENANCE_STATE_NAME",
+    "DeletionScopes",
     "MaintenanceMeasure",
     "MaintenanceResult",
     "MaintenanceState",
@@ -64,13 +65,31 @@ class MaintenanceStatus(StrEnum):
 
 
 @dataclass(frozen=True)
+class DeletionScopes:
+    """Rows in the dataset's deletion files, under the two scopes a record publishes.
+
+    A deletion file is written against one fragment and outlives it: a
+    compaction rewrites the fragment and leaves the file on disk until a prune
+    removes the version that owned it. So the files describe more than the
+    served dataset does, and a tombstone figure means nothing without the scope
+    it counted. Each field is ``None`` when that scope could not be read.
+    """
+
+    #: Rows deleted in fragments the served version still serves a row from.
+    served: int | None = None
+    #: Rows in every deletion file the dataset directory holds.
+    all_files: int | None = None
+
+
+@dataclass(frozen=True)
 class MaintenanceMeasure:
-    """The four numbers one measurement reads from the dataset."""
+    """The numbers one measurement reads from the dataset."""
 
     live_fragments: int | None = None
     retained_versions: int | None = None
     live_bytes: int | None = None
     live_deleted_rows: int | None = None
+    deleted_rows_all_files: int | None = None
 
     def observed(self) -> dict[str, int]:
         """The fields this measurement actually read, for merging into a cache."""
@@ -84,10 +103,13 @@ class MaintenanceState:
     live_fragments: int | None = None
     retained_versions: int | None = None
     live_bytes: int | None = None
-    #: Rows deleted in fragments the dataset still serves. Only the full
-    #: measurement walks them, so a cheap tick leaves the last count in place and
-    #: ``tombstones_at`` says when it was read.
+    #: Rows deleted in fragments the dataset still serves, and the rows in every
+    #: deletion file the directory holds — the second is larger once anything has
+    #: been compacted without pruning, so each figure carries its scope. Only the
+    #: full measurement walks them, so a cheap tick leaves the last count in place
+    #: and ``tombstones_at`` says when it was read.
     live_deleted_rows: int | None = None
+    deleted_rows_all_files: int | None = None
     tombstones_at: float | None = None
     last_compact_at: float | None = None
     last_compact_s: float | None = None
@@ -123,6 +145,7 @@ class MaintenanceState:
             retained_versions=count("retained_versions"),
             live_bytes=count("live_bytes"),
             live_deleted_rows=count("live_deleted_rows"),
+            deleted_rows_all_files=count("deleted_rows_all_files"),
             tombstones_at=at("tombstones_at"),
             last_compact_at=at("last_compact_at"),
             last_compact_s=at("last_compact_s"),
@@ -139,11 +162,18 @@ class MaintenanceState:
 
 @dataclass(frozen=True)
 class MaintenanceResult:
-    """What a maintenance call did, and the dataset as it left it."""
+    """What a maintenance call did, and the dataset as it left it.
+
+    ``before`` and ``after`` are the two readings this call took itself. The
+    cached ``state`` is a merge across calls — a field this call could not read
+    keeps whatever the last one measured — so a log that pairs the two sides of
+    a rewrite reads them from here, never from the snapshot.
+    """
 
     status: MaintenanceStatus
     state: MaintenanceState
     before: MaintenanceMeasure | None = field(default=None)
+    after: MaintenanceMeasure | None = field(default=None)
     #: False when the snapshot could not be written; the call still did its work.
     cached: bool = True
 

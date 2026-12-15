@@ -583,11 +583,13 @@ def test_the_live_shape_counts_tombstones_and_separates_fragments_from_files(
     appended = walk_mod.dataset_shape(store._table, uri)  # noqa: SLF001
     assert appended["live_fragments"] == 2
     assert appended["live_deleted_rows"] == 0
+    assert appended["deleted_rows_all_files"] == 0
 
     store.delete_chunk("000000000003")
-    store.delete_chunk("000000000007")
+    store.delete_chunk("000000000103")
     deleted = walk_mod.dataset_shape(store._table, uri)  # noqa: SLF001
-    assert deleted["live_deleted_rows"] == 2
+    assert deleted["live_deleted_rows"] == 2, "one tombstone in each served fragment"
+    assert deleted["deleted_rows_all_files"] == 2
     assert deleted["live_rows"] == 198
 
     store._table.optimize(  # noqa: SLF001 - fixture surgery, versions retained
@@ -596,7 +598,8 @@ def test_the_live_shape_counts_tombstones_and_separates_fragments_from_files(
     compacted = walk_mod.dataset_shape(store._table, uri)  # noqa: SLF001
     assert compacted["live_fragments"] == 1
     assert compacted["data_files"] > compacted["live_fragments"]
-    assert compacted["live_deleted_rows"] == 0
+    assert compacted["live_deleted_rows"] == 0, "the rewritten dataset serves no tombstone"
+    assert compacted["deleted_rows_all_files"] == 2, "the orphaned deletion files are still on disk"
     assert compacted["live_rows"] == 198
 
 
@@ -672,6 +675,7 @@ def _entry(
             "live_small_fragments": 0,
             "live_bytes": rows * 64,
             "live_deleted_rows": 0,
+            "deleted_rows_all_files": 0,
             "data_files": live_fragments,
             "version_manifests": live_fragments,
         },
@@ -1085,6 +1089,26 @@ def test_the_markdown_publishes_the_rounds_the_median_rests_on() -> None:
     cost_header = next(line for line in lines if line.startswith("| corpus | driver ms |"))
     assert "fastest timed round ms" in cost_header and "bound" in cost_header
     assert any(line.startswith("| synthetic-170000 | 231.0 | 214.0 | 1.08 | 1.8 | 0.72 |") for line in lines)
+
+
+def test_the_dataset_table_names_both_tombstone_scopes() -> None:
+    """A tombstone figure without its scope cannot be interpreted by a reader.
+
+    The baseline publishes both: the rows deleted in fragments the served
+    version still owns, and the rows in every deletion file the directory holds.
+    """
+    corpus = _entry(name="real-corpus-copy", shape="corpus-copy", rows=21_894, pages=[(None, 21_209, 200.0)])
+    corpus["dataset"]["live_deleted_rows"] = 76_119  # type: ignore[index]
+    corpus["dataset"]["deleted_rows_all_files"] = 445_008  # type: ignore[index]
+
+    markdown = walk_mod.render_markdown(walk_mod.build_record([corpus], page_size=50_000))
+    lines = markdown.splitlines()
+
+    header = next(line for line in lines if line.startswith("| corpus | rows | live fragments |"))
+    assert "deleted rows (served fragments)" in header
+    assert "deleted rows (all deletion files)" in header
+    row = next(line for line in lines if line.startswith("| real-corpus-copy | 21894 |") and "76,119" in line)
+    assert "| 76,119 | 445,008 |" in row, row
 
 
 def test_the_page_fit_publishes_a_falling_page_cost_as_it_is_measured() -> None:
