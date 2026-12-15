@@ -503,12 +503,15 @@ def cmd_off(args: argparse.Namespace) -> int:
             print("already off: memory service is disabled")
         try:
             client = resolve_client(args)
-        except endpoint.NoLiveEndpointError:
-            # No record — or one whose process is gone — is the home's own
-            # answer that nothing is serving: the disabled marker is written and
-            # the daemon is not running, which is the state this verb exists to
-            # reach. Only a record that will not verify leaves it unruled-out.
-            print(_OFF_NO_DAEMON_LINE)
+        except endpoint.NoEndpointRecordError:
+            # The home carries no record at all, so nothing is recorded as
+            # running: the disabled marker is written and the daemon is not,
+            # which is the state this verb exists to reach. A record that does
+            # exist is a different answer — its process may read as gone, or an
+            # unverifiable record may still be a daemon — so that one keeps the
+            # non-zero exit.
+            if not was_disabled:
+                print(_OFF_NO_DAEMON_LINE)
             return 0
         except Exception as exc:
             return _client_error(exc)
@@ -1054,11 +1057,15 @@ def _tombstone_text(served: int | None, all_files: int | None) -> str:
 
 
 def _tombstone_pair(before: MaintenanceMeasure, after: MaintenanceMeasure) -> str:
-    """The served count across a rewrite, with the on-disk count beside it."""
+    """The served count across a rewrite, with the on-disk count beside it.
+
+    The wider pair is only published when this run read every one of its
+    figures: a side nobody could measure would otherwise render as a change.
+    """
     served = (before.live_deleted_rows, after.live_deleted_rows)
     all_files = (before.deleted_rows_all_files, after.deleted_rows_all_files)
     text = f"{_count(served[0])} -> {_count(served[1])} in served fragments"
-    if all_files[0] is not None and all_files != served:
+    if None not in all_files and all_files != served:
         text += f" ({_count(all_files[0])} -> {_count(all_files[1])} in all deletion files on disk)"
     return text
 

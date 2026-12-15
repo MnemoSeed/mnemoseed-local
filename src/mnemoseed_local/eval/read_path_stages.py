@@ -99,6 +99,16 @@ _SUM_TOLERANCE_RULE = (
     f" {_SUM_TOLERANCE_SHARE * 100:.1f}% of the measured total p50); the floor does not scale"
 )
 
+#: Two terms this close are the same bar: neither decided the comparison.
+_SUM_TOLERANCE_TIE_MS = 1e-9
+
+#: How the rendered record says which term decided the comparison.
+_BOUND_TEXT = {
+    "floor": "the absolute floor bound it",
+    "share": "the share term bound it",
+    "both": "both terms land on the same bar",
+}
+
 #: A residual this large a share of the total is not a tolerance overrun: it is the
 #: size of a stage, so it says the decomposition itself leaves a step unexplained
 #: rather than that the two arms were timed a moment apart. Still reported, never
@@ -264,6 +274,17 @@ def _face_probe_ms(driver: LanceDbEmbeddedStore, *, attempts: int = _FACE_PROBE_
     return round(statistics.median(samples), 3) if samples else 0.0
 
 
+def _tolerance_bound(share_term: float) -> str:
+    """Which term of the tolerance decided the comparison.
+
+    A total whose share term lands exactly on the floor is neither: the bar is
+    the same number either way, so the record says so instead of picking one.
+    """
+    if abs(share_term - _SUM_TOLERANCE_FLOOR_MS) <= _SUM_TOLERANCE_TIE_MS:
+        return "both"
+    return "share" if share_term > _SUM_TOLERANCE_FLOOR_MS else "floor"
+
+
 def sum_check(residual_stats: dict[str, Any], total_stats: dict[str, Any]) -> dict[str, Any]:
     """The accounting report: the residual's p50 against a share of the measured total.
 
@@ -285,7 +306,8 @@ def sum_check(residual_stats: dict[str, Any], total_stats: dict[str, Any]) -> di
     """
     residual_p50 = float(residual_stats["p50_ms"])
     total_p50 = float(total_stats["p50_ms"])
-    tolerance = max(_SUM_TOLERANCE_FLOOR_MS, _SUM_TOLERANCE_SHARE * total_p50)
+    share_term = _SUM_TOLERANCE_SHARE * total_p50
+    tolerance = max(_SUM_TOLERANCE_FLOOR_MS, share_term)
     share = abs(residual_p50) / total_p50 if total_p50 else 0.0
     wide = share > _SUM_ANOMALY_SHARE
     return {
@@ -298,7 +320,7 @@ def sum_check(residual_stats: dict[str, Any], total_stats: dict[str, Any]) -> di
         "residual_share_of_total_p50": round(share, 4),
         "tolerance_ms": round(tolerance, 3),
         "tolerance_rule": _SUM_TOLERANCE_RULE,
-        "tolerance_bound_by": "floor" if tolerance == _SUM_TOLERANCE_FLOOR_MS else "share",
+        "tolerance_bound_by": _tolerance_bound(share_term),
         "floor_is_absolute": True,
         "ok": abs(residual_p50) <= tolerance,
         "margin_ms": round(tolerance - abs(residual_p50), 3),
@@ -594,9 +616,11 @@ def _tombstone_text(shape: dict[str, Any]) -> str:
 
     The two scopes answer different questions, so a figure without its own reads
     as a contradiction between two records of the same store: the served scope is
-    what a read walks, the all-files scope is what the directory holds.
+    what a read walks, the all-files scope is what the directory holds. A record
+    written before the wider figure was published carries the served one under
+    its older key and renders the same way, without the parenthetical.
     """
-    served = shape.get("tombstones")
+    served = shape.get("tombstones_served", shape.get("tombstones"))
     all_files = shape.get("tombstones_all_files")
     text = f"{_count_text(served)} tombstone(s) in served fragments"
     if all_files is not None and all_files != served:
@@ -695,7 +719,7 @@ def render_markdown(record: dict[str, Any]) -> str:
         f" {'inside' if check['ok'] else 'outside'} the tolerance, by {check['margin_ms']} ms"
         f" ({check['residual_share_of_total_p50']:.1%} of the total, reported, not gated)"
     )
-    append(f"- rule: {check['tolerance_rule']} -> the {check['tolerance_bound_by']} term bound it")
+    append(f"- rule: {check['tolerance_rule']} -> {_BOUND_TEXT[check['tolerance_bound_by']]}")
     append(f"- {check['wide_note']}")
     append(f"- tail: {check['tail_note']}")
     append(f"- us per row (store search): {record['us_per_row_store_search']}")

@@ -480,7 +480,7 @@ _SHAPE_KEYS = (
     "rows",
     "dim",
     "fragments",
-    "tombstones",
+    "tombstones_served",
     "tombstones_all_files",
     "compacted",
     "live_bytes",
@@ -709,14 +709,14 @@ def test_the_shape_block_names_the_scope_of_each_tombstone_figure(tmp_path: Path
     store.delete_chunk("c1")
 
     before = parity.shape_block(store, rows=1)
-    assert before["tombstones"] == 1, "the fragment still serves c0"
+    assert before["tombstones_served"] == 1, "the fragment still serves c0"
     assert before["tombstones_all_files"] == 1
 
     store._table.optimize()  # noqa: SLF001 - the compaction under measurement
     store._table = store._db.open_table(store.table_name)  # noqa: SLF001
 
     after = parity.shape_block(store, rows=1)
-    assert after["tombstones"] == 0, "the rewrite materialises the deletion"
+    assert after["tombstones_served"] == 0, "the rewrite materialises the deletion"
     assert after["tombstones_all_files"] == 1, "and leaves the replaced file on disk"
 
 

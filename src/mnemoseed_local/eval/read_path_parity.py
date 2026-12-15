@@ -203,7 +203,13 @@ def select_probes(stores: Any, queries: int, *, page_limit: int = 4000) -> list[
 
 #: The facts R31's shape fence compares: a store that moved while it was measured
 #: moves at least one of them.
-_FENCE_FIELDS: tuple[str, ...] = ("rows", "fragments", "tombstones", "live_bytes", "change_seq")
+_FENCE_FIELDS: tuple[str, ...] = (
+    "rows",
+    "fragments",
+    "tombstones_served",
+    "live_bytes",
+    "change_seq",
+)
 
 #: The driver that logs its face build, and the line it prints around it. The
 #: readings are printed in whole MiB, so a pair is matched to the published
@@ -375,7 +381,7 @@ def fence_facts(driver: Any, *, rows: int, change_seq: int | None = None) -> dic
     return {
         "rows": rows,
         "fragments": measure.live_fragments,
-        "tombstones": measure.live_deleted_rows,
+        "tombstones_served": measure.live_deleted_rows,
         "tombstones_all_files": measure.deleted_rows_all_files,
         "live_bytes": measure.live_bytes,
         "retained_versions": measure.retained_versions,
@@ -401,7 +407,7 @@ def shape_block(
         "rows": post["rows"],
         "dim": int(driver.dimensions),
         "fragments": fragments,
-        "tombstones": post["tombstones"],
+        "tombstones_served": post["tombstones_served"],
         "tombstones_all_files": post["tombstones_all_files"],
         "compacted": None if fragments is None else fragments == 1,
         "live_bytes": post["live_bytes"],

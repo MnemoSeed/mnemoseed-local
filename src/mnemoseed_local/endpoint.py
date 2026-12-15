@@ -39,6 +39,19 @@ class NoLiveEndpointError(StaleEndpointError):
     statement about the home, not a failure to read it — a caller that has to
     decide whether a daemon is there can act on it, while any other stale record
     leaves the question open.
+
+    The two shapes are not interchangeable. ``NoEndpointRecordError`` is the
+    home answering that it carries no record at all; a record whose process
+    reads as gone still names a daemon this machine cannot see behind, because
+    the pid check is a cheap pre-filter that reads access-denied as "gone".
+    """
+
+
+class NoEndpointRecordError(NoLiveEndpointError):
+    """The home carries no endpoint record at all: nothing is recorded as running.
+
+    A caller acting on "nothing serves this home" keys on this class; one that
+    only needs "no daemon is answering" keys on the parent.
     """
 
 
@@ -108,7 +121,7 @@ def require_endpoint(*, path: Path | None = None) -> EndpointRecord:
     try:
         raw = target.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
-        raise NoLiveEndpointError(f"no daemon endpoint record at {target}") from exc
+        raise NoEndpointRecordError(f"no daemon endpoint record at {target}") from exc
     except (OSError, ValueError) as exc:
         raise StaleEndpointError(f"the endpoint record at {target} cannot be read: {exc}") from exc
     try:
@@ -168,8 +181,9 @@ def resolve(
     the daemon credential. An explicit override skips the check with a warning;
     ``allow_missing`` does the same when no record exists at all. A record that
     exists but does not verify — including one that cannot be parsed — is never
-    treated as absent: only ``NoLiveEndpointError`` is the home's own answer
-    that no daemon is there.
+    treated as absent: only a home with no record at all
+    (``NoEndpointRecordError``) is that home's own answer, while a record whose
+    process reads as gone raises the parent and leaves the question open.
     """
     requested = requested_base_url.rstrip("/")
     if override:

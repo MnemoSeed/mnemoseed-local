@@ -111,10 +111,12 @@ It is a maintenance verb and a one-way one.
 
 1. `mnemoseed-local off` — the migration refuses to run while the service is on,
    and holds the start/stop transition lock for the whole rebuild. It exits 0
-   once the service is off, including a home where no daemon was running: the
-   disabled marker is what the next step needs, so its absence of a daemon is
-   the state reached, not a failed switch. A daemon that is recorded and will
-   not verify still exits non-zero, because nothing has ruled it out.
+   once the service is off, including a home that carries no daemon record at
+   all: the disabled marker is what the next step needs, so "nothing is
+   recorded as running here" is the state reached, not a failed switch. A
+   record that does exist — a process that reads as gone, a record that cannot
+   be parsed, one that does not answer the handshake — still exits non-zero,
+   because nothing has ruled that daemon out.
 2. `mnemoseed-local migrate --dry-run` — rows, target paths, and the disk the
    rebuild needs (a worst case of about three times the dataset).
 3. `mnemoseed-local migrate` — copies the dataset and `scores.db` into

@@ -877,6 +877,82 @@ def test_the_status_verb_names_the_scope_of_its_tombstone_count(
     assert uri.exists()
 
 
+def test_the_compact_log_reports_an_unreadable_after_scope_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A wider figure nobody read after the rewrite is not rendered as a change.
+
+    The pair would otherwise read "20 -> unknown in all deletion files on disk",
+    which invites a reader to see a movement this run never measured.
+    """
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    from mnemoseed_local.cli import main
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+    from mnemoseed_local.storage.maintenance import DeletionScopes
+
+    _cli_home(tmp_path, monkeypatch, baseurl=f"http://{LOOPBACK_HOST}:{unused_loopback_port()}")
+    store, scores = _fragment(tmp_path)
+    scores.close()
+
+    real_scopes = driver_module.deletion_row_scopes  # noqa: SLF001 - the walk under test
+    reads = {"n": 0}
+
+    def unreadable_after(table: Any, uri: Any = None) -> Any:
+        reads["n"] += 1
+        return real_scopes(table, uri) if reads["n"] == 1 else DeletionScopes(None, None)
+
+    monkeypatch.setattr(driver_module, "deletion_row_scopes", unreadable_after)
+
+    assert main(["maintain", "--compact"]) == 0
+
+    row = next(line for line in capsys.readouterr().out.splitlines() if "tombstones" in line)
+    assert row.rstrip().endswith(f"{len(range(0, _ROWS, _DELETED_EVERY))} -> unknown in served fragments"), (
+        row
+    )
+    assert "all deletion files" not in row
+
+
+def test_the_status_verb_omits_the_wider_scope_when_the_two_agree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A home that was never rewritten has one tombstone answer, and says only it.
+
+    The wider figure is published when it differs: printing it beside an
+    identical number would suggest two readings where there is one.
+    """
+    from mnemoseed_local.cli import main
+
+    uri = _cli_home(tmp_path, monkeypatch)
+    store, scores = _fragment(tmp_path)
+    state = store.refresh_maintenance_state()
+    scores.close()
+    assert state.live_deleted_rows == state.deleted_rows_all_files == len(range(0, _ROWS, _DELETED_EVERY))
+    assert uri.exists()
+
+    assert main(["maintain", "--status"]) == 0
+
+    row = next(line for line in capsys.readouterr().out.splitlines() if "tombstones" in line)
+    assert row.rstrip().endswith(f"{state.live_deleted_rows:,} in served fragments"), row
+    assert "all deletion files" not in row
+
+
+def test_a_wider_figure_with_an_unreadable_side_is_not_rendered_as_a_movement() -> None:
+    """The pair is a unit of text: half of it is not published as a change.
+
+    The driver reads both scopes in one walk, so this shape reaches the renderer
+    only from a measure that could not read the wider scope; the line still must
+    not offer "20 -> unknown" as something the run observed.
+    """
+    from mnemoseed_local.cli import _tombstone_pair  # noqa: SLF001 - the rendered line
+    from mnemoseed_local.storage.maintenance import MaintenanceMeasure
+
+    before = MaintenanceMeasure(live_deleted_rows=20, deleted_rows_all_files=20)
+    after = MaintenanceMeasure(live_deleted_rows=7, deleted_rows_all_files=None)
+
+    assert _tombstone_pair(before, after) == "20 -> 7 in served fragments"
+
+
 def test_the_compact_verb_keeps_a_completed_compaction_when_the_snapshot_cannot_be_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

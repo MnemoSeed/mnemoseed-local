@@ -263,6 +263,11 @@ def test_the_tolerance_is_an_absolute_floor_and_says_so_at_compacted_scale() -> 
     assert tiny["tolerance_ms"] == _SUM_TOLERANCE_FLOOR_MS
     assert tiny["tolerance_bound_by"] == "floor", "the absolute floor binds below 20 ms"
 
+    tie = stages.sum_check({"p50_ms": 0.3, "p95_ms": 0.4}, {"p50_ms": 20.0})
+
+    assert tie["tolerance_ms"] == _SUM_TOLERANCE_FLOOR_MS, "5% of 20 ms lands on the floor"
+    assert tie["tolerance_bound_by"] == "both", "neither term decided a bar both produce"
+
 
 def test_a_residual_outside_the_tolerance_does_not_fail_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -383,7 +388,7 @@ def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
             "rows": _ROWS,
             "dim": _DIM,
             "fragments": 1,
-            "tombstones": 0,
+            "tombstones_served": 0,
             "tombstones_all_files": 0,
             "compacted": True,
             "live_bytes": 1024 * 1024,
@@ -392,7 +397,7 @@ def _record(stage_values: dict[str, dict[str, float]]) -> dict[str, object]:
             "pre": {
                 "rows": _ROWS,
                 "fragments": 1,
-                "tombstones": 0,
+                "tombstones_served": 0,
                 "tombstones_all_files": 0,
                 "live_bytes": 1024 * 1024,
                 "retained_versions": 2,
@@ -549,7 +554,7 @@ def test_the_markdown_names_the_scope_of_every_tombstone_figure() -> None:
     }
     record = _record(values)
     for block in (record["shape"], record["shape"]["pre"]):  # type: ignore[index]
-        block["tombstones"] = 76_119
+        block["tombstones_served"] = 76_119
         block["tombstones_all_files"] = 445_008
     record["verdict"] = stages._verdict(record)  # noqa: SLF001
 
@@ -558,6 +563,25 @@ def test_the_markdown_names_the_scope_of_every_tombstone_figure() -> None:
     expected = "76,119 tombstone(s) in served fragments (445,008 in all deletion files on disk)"
     assert expected in markdown  # the measured shape
     assert markdown.count(expected) == 2  # and the fence's pre-reading
+
+
+def test_the_markdown_reads_a_record_written_before_the_scope_was_published() -> None:
+    """An older record carries the served count under its previous key, and renders."""
+    values = {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+    record = _record(values)
+    for block in (record["shape"], record["shape"]["pre"]):  # type: ignore[index]
+        block["tombstones"] = 129_194
+        del block["tombstones_served"]
+        del block["tombstones_all_files"]
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    assert "129,194 tombstone(s) in served fragments" in markdown
+    assert "all deletion files" not in markdown, "a record that never counted them claims nothing"
 
 
 def test_the_markdown_publishes_the_tolerance_rule_and_the_term_that_bound_it() -> None:
