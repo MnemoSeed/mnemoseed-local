@@ -165,17 +165,25 @@ def render_markdown(record: dict[str, Any]) -> str:
     append("")
     append("| metric | before | after |")
     append("| --- | --- | --- |")
+    # Each tombstone row carries the scope it counted: the served count and the
+    # count over every deletion file the directory holds answer different
+    # questions.
+    labels = {
+        "live_deleted_rows": "live_deleted_rows (served fragments)",
+        "deleted_rows_all_files": "deleted_rows_all_files (every deletion file)",
+    }
     for key in (
         "rows",
         "live_fragments",
         "live_small_fragments",
         "live_deleted_rows",
+        "deleted_rows_all_files",
         "live_bytes",
         "data_files",
         "version_manifests",
         "ids_sha256",
     ):
-        append(f"| {key} | {before[key]} | {after[key]} |")
+        append(f"| {labels.get(key, key)} | {before[key]} | {after[key]} |")
     append("")
     return "\n".join(lines)
 

@@ -69,6 +69,7 @@ from mnemoseed_local.rest_client import DaemonClient, DaemonRestError, DaemonUna
 if TYPE_CHECKING:
     from mnemoseed_local.daemon.observability import RefinementStatus
     from mnemoseed_local.storage.maintenance import (
+        MaintenanceMeasure,
         MaintenanceResult,
         MaintenanceState,
     )
@@ -430,6 +431,12 @@ _OFF_POLL_INTERVAL_S = 0.5
 #: answers) must not park the poll for the client's 30s timeout.
 _OFF_PROBE_TIMEOUT_S = 1.0
 
+#: What `off` reports when nothing is serving: the marker it wrote is what makes
+#: the next verb admissible, so the state is reached and the verb says so. Both
+#: shapes of "not running" — an absent record and an unreachable listener —
+#: report this one line, because they are the same answer to the operator.
+_OFF_NO_DAEMON_LINE = "daemon not running; memory service disabled"
+
 
 def _probe_client(client: DaemonClient) -> DaemonClient:
     """A short-timeout copy of the client for liveness probes. Test fakes are
@@ -466,6 +473,10 @@ def cmd_off(args: argparse.Namespace) -> int:
     lock then makes the final marker check and stop/start transition atomic; it
     is released after the listener is confirmed gone (or after a truthful
     timeout while the marker remains).
+
+    The exit status is the state, not the protocol: a home with nothing
+    recorded as running exits 0 with the marker written, because that is what
+    `off` is asked to reach and what makes `migrate` admissible.
     """
     from mnemoseed_local.daemon_state import (
         CoordinationTimeout,
@@ -492,6 +503,16 @@ def cmd_off(args: argparse.Namespace) -> int:
             print("already off: memory service is disabled")
         try:
             client = resolve_client(args)
+        except endpoint.NoEndpointRecordError:
+            # The home carries no record at all, so nothing is recorded as
+            # running: the disabled marker is written and the daemon is not,
+            # which is the state this verb exists to reach. A record that does
+            # exist is a different answer — its process may read as gone, or an
+            # unverifiable record may still be a daemon — so that one keeps the
+            # non-zero exit.
+            if not was_disabled:
+                print(_OFF_NO_DAEMON_LINE)
+            return 0
         except Exception as exc:
             return _client_error(exc)
         probe = _probe_client(client)
@@ -516,7 +537,7 @@ def cmd_off(args: argparse.Namespace) -> int:
             try:
                 client.post("/daemon/shutdown")
             except DaemonUnavailableError:
-                print("daemon not running; memory service disabled")
+                print(_OFF_NO_DAEMON_LINE)
                 return 0
             except DaemonRestError as exc:
                 if exc.status == _HTTP_UNAUTHORIZED:
@@ -905,11 +926,13 @@ def _maintain_rewrite(args: argparse.Namespace, *, prune: bool) -> int:
             return 1
         print(f"{'pruned' if prune else 'compacted'}: {store.uri}")
         measured = result.before or MaintenanceMeasure()
+        left = result.after or MaintenanceMeasure()
         _print_migration_fields(
             (
-                ("fragments:", _changed(measured.live_fragments, result.state.fragments_after, _count)),
-                ("live bytes:", _changed(measured.live_bytes, result.state.live_bytes, _bytes)),
-                ("tombstones:", _changed(measured.live_deleted_rows, result.state.live_deleted_rows, _count)),
+                ("sides:", "before = the dataset as found, after = the same dataset rewritten"),
+                ("fragments:", _changed(measured.live_fragments, left.live_fragments, _count)),
+                ("live bytes:", _changed(measured.live_bytes, left.live_bytes, _bytes)),
+                ("tombstones:", _tombstone_pair(measured, left)),
                 ("versions:", _versions_line(result.state, prune=prune)),
                 ("wall time:", f"{result.state.last_compact_s:.3f} s"),
             )
@@ -1017,12 +1040,42 @@ def _changed(start: int | None, after: int | None, render: Callable[[int | None]
     return f"{render(start)} -> {render(after)}"
 
 
+def _tombstone_text(served: int | None, all_files: int | None) -> str:
+    """A tombstone figure with the scope it counted, and the wider one beside it.
+
+    The two are different questions: the served scope is what a read walks, the
+    all-files scope is what the directory holds. When they differ both are
+    published, because one number without its scope reads as a contradiction
+    between two records of the same store.
+    """
+    if served is None and all_files is None:
+        return "unknown"
+    text = f"{_count(served)} in served fragments"
+    if all_files is not None and all_files != served:
+        text += f" ({_count(all_files)} in all deletion files on disk)"
+    return text
+
+
+def _tombstone_pair(before: MaintenanceMeasure, after: MaintenanceMeasure) -> str:
+    """The served count across a rewrite, with the on-disk count beside it.
+
+    The wider pair is only published when this run read every one of its
+    figures: a side nobody could measure would otherwise render as a change.
+    """
+    served = (before.live_deleted_rows, after.live_deleted_rows)
+    all_files = (before.deleted_rows_all_files, after.deleted_rows_all_files)
+    text = f"{_count(served[0])} -> {_count(served[1])} in served fragments"
+    if None not in all_files and all_files != served:
+        text += f" ({_count(all_files[0])} -> {_count(all_files[1])} in all deletion files on disk)"
+    return text
+
+
 def _maintenance_fields(state: MaintenanceState) -> tuple[tuple[str, str], ...]:
     return (
         ("fragments:", _count(state.live_fragments)),
         ("versions:", _count(state.retained_versions)),
         ("live bytes:", _bytes(state.live_bytes)),
-        ("tombstones:", _count(state.live_deleted_rows)),
+        ("tombstones:", _tombstone_text(state.live_deleted_rows, state.deleted_rows_all_files)),
         ("last compact:", _compact_line(state)),
         ("last prune:", _prune_line(state)),
         ("blocked:", state.blocked_reason or "none"),
@@ -3078,7 +3131,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_on.add_argument("--port", type=int, default=7788)
     p_on.add_argument("--baseurl", default=None, help="daemon base URL override")
 
-    p_off = sub.add_parser("off", help="stop the daemon and disable the memory service")
+    p_off = sub.add_parser(
+        "off",
+        help="stop the daemon and disable the memory service (exit 0 when nothing is running)",
+    )
     p_off.add_argument("--baseurl", default=None, help="daemon base URL override")
 
     p_status = sub.add_parser("status", help="daemon health + resolved config")

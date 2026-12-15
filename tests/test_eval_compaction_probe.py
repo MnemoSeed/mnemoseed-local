@@ -38,12 +38,21 @@ def _stamp(chunk_id: str) -> ChunkStamp:
     )
 
 
-def _home(tmp_path: Path, *, rows: int = 6) -> Path:
+def _home(tmp_path: Path, *, batches: int = 3, per_batch: int = 2) -> Path:
+    """A home shaped like ingest leaves it: several fragments and a tombstone.
+
+    A batch is one commit, so one fragment: two rows per batch leave a fragment
+    that still serves a row after one of them is deleted, which is what makes
+    the deletion a tombstone rather than a dropped fragment.
+    """
     store = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
-    for index in range(rows):
-        vector = [0.0] * _DIM
-        vector[index % _DIM] = 1.0
-        store.upsert_chunk(_stamp(f"c{index}"), vector, None)
+    for batch in range(batches):
+        members = []
+        for index in range(batch * per_batch, (batch + 1) * per_batch):
+            vector = [0.0] * _DIM
+            vector[index % _DIM] = 1.0
+            members.append((_stamp(f"c{index}"), vector, None))
+        store.upsert_chunks(members)
     store.delete_chunk("c1")
     return tmp_path
 
@@ -62,6 +71,22 @@ def test_the_probe_compacts_and_proves_the_content_survived(tmp_path: Path) -> N
     assert record["before"]["ids_sha256"] == record["after"]["ids_sha256"]
     assert record["optimize_call"] == "optimize(cleanup_older_than=timedelta(days=3650))"
     assert record["rows_preserved"] == 5
+
+
+def test_the_probe_publishes_both_tombstone_scopes(tmp_path: Path) -> None:
+    """A deletion file outlives the rows it describes: the scopes are published apart."""
+    home = _home(tmp_path)
+
+    record = compaction_probe.probe(home)
+
+    assert record["before"]["live_deleted_rows"] == 1, "its fragment still serves the other row"
+    assert record["before"]["deleted_rows_all_files"] == 1
+    assert record["after"]["live_deleted_rows"] == 0
+    assert record["after"]["deleted_rows_all_files"] == 1, "the file is on disk regardless"
+
+    markdown = compaction_probe.render_markdown(record)
+    assert "| live_deleted_rows (served fragments) |" in markdown
+    assert "| deleted_rows_all_files (every deletion file) |" in markdown
 
 
 def test_the_probe_measures_a_copy_that_carries_daemon_markers(tmp_path: Path) -> None:

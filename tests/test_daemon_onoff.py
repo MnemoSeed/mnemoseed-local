@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_DIR", tmp_path)
     monkeypatch.setattr("mnemoseed_local.config.CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.delenv("STORAGE_MODE", raising=False)
+    monkeypatch.delenv("MNEMOSEED_LOCAL_BASEURL", raising=False)
     return tmp_path
 
 
@@ -75,6 +77,15 @@ def test_set_disabled_creates_a_missing_home(home: Path, monkeypatch: pytest.Mon
 
 
 # ---------------------------------------------------------------- CLI fakes
+
+
+def _record(home: Path, *, pid: int, base_url: str, instance_id: str = "instance-a") -> None:
+    """Leave an endpoint record in the hermetic home, exactly as a daemon would."""
+    from mnemoseed_local import endpoint
+
+    endpoint.write_endpoint(
+        endpoint.EndpointRecord(pid=pid, instance_id=instance_id, base_url=base_url, started_at=0.0)
+    )
 
 
 class _FakeDaemonClient:
@@ -235,6 +246,84 @@ def test_off_unreachable_daemon_still_converges(home: Path, monkeypatch, capsys)
     out = capsys.readouterr().out
     assert "memory service disabled" in out
     assert "error:" not in out
+
+
+def test_off_on_a_home_with_no_daemon_record_is_not_a_failure(home: Path, capsys) -> None:
+    """A home with no record at all is the off state, not an error.
+
+    The marker is what makes the next verb admissible, so the verb reports the
+    state it reached and exits 0: a scripted operator chaining `off` with a
+    rewrite must not read a refused endpoint lookup as a failed switch.
+    """
+    assert not (home / "endpoint.json").exists()
+
+    assert main(["off"]) == 0
+
+    captured = capsys.readouterr()
+    assert "daemon not running" in captured.out
+    assert "memory service disabled" in captured.out
+    assert "error:" not in captured.err
+    assert (home / "daemon.off").exists(), "off must write the disabled marker"
+
+
+def test_off_exits_non_zero_when_the_recorded_process_reads_as_gone(home: Path, monkeypatch, capsys) -> None:
+    """A record whose process is gone names a daemon this machine cannot see behind.
+
+    The pid check is a cheap pre-filter that reads an access-denied probe as
+    "gone", so it may not stand in for "nothing serves this home": only a home
+    with no record at all is that answer, and this one keeps the non-zero exit.
+    """
+    _record(home, pid=4242, base_url="http://127.0.0.1:1")
+    monkeypatch.setattr("mnemoseed_local.endpoint._pid_alive", lambda pid: False)
+
+    assert main(["off"]) == 1
+
+    captured = capsys.readouterr()
+    assert "error:" in captured.err
+    assert "is not running" in captured.err
+    assert "memory service disabled" not in captured.out, "no success line for an unruled-out daemon"
+    assert (home / "daemon.off").exists(), "the marker is written before the lookup"
+
+
+def test_off_exits_non_zero_when_the_record_cannot_be_read(home: Path, capsys) -> None:
+    """An unparseable record leaves the question open: a daemon may still be there."""
+    (home / "endpoint.json").write_text("{ not a record", encoding="utf-8")
+
+    assert main(["off"]) == 1
+
+    captured = capsys.readouterr()
+    assert "error:" in captured.err
+    assert "is not readable JSON" in captured.err
+    assert "memory service disabled" not in captured.out
+    assert (home / "daemon.off").exists(), "the marker still lands: the state converged"
+
+
+def test_off_exits_non_zero_when_the_recorded_daemon_does_not_verify(home: Path, capsys) -> None:
+    """A live pid with nothing answering the handshake is still an unruled-out daemon."""
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    _record(home, pid=os.getpid(), base_url=f"http://{LOOPBACK_HOST}:{unused_loopback_port()}")
+
+    assert main(["off"]) == 1
+
+    captured = capsys.readouterr()
+    assert "error:" in captured.err
+    assert "verification failed" in captured.err
+    assert "memory service disabled" not in captured.out
+    assert (home / "daemon.off").exists()
+
+
+def test_off_already_off_with_no_record_prints_one_line(home: Path, capsys) -> None:
+    """The already-off report is the whole answer when no daemon is recorded.
+
+    A second line announcing that nothing is running would repeat what the first
+    already said, and an operator reading stdout sees the state twice.
+    """
+    set_disabled()
+
+    assert main(["off"]) == 0
+
+    assert capsys.readouterr().out.strip() == "already off: memory service is disabled"
 
 
 def test_off_idempotent_when_marker_present(home: Path, monkeypatch, capsys) -> None:

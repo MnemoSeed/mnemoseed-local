@@ -480,7 +480,8 @@ _SHAPE_KEYS = (
     "rows",
     "dim",
     "fragments",
-    "tombstones",
+    "tombstones_served",
+    "tombstones_all_files",
     "compacted",
     "live_bytes",
     "retained_versions",
@@ -688,6 +689,35 @@ def test_the_fence_names_a_shape_that_compacted_during_the_run(
     assert block["pre"]["fragments"] == _ROWS
     assert {"fragments", "live_bytes"} <= set(block["changed_during_run"])
     assert "rows" not in block["changed_during_run"]
+
+
+def test_the_shape_block_names_the_scope_of_each_tombstone_figure(tmp_path: Path) -> None:
+    """The served count and the on-disk count are different answers, both published.
+
+    A deletion file outlives the rows it describes: after the rewrite nothing
+    serves the tombstone, while the replaced file stays in the directory. One
+    number without its scope reads as a contradiction between two records of the
+    same store.
+    """
+    store = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    vectors = []
+    for index in range(2):
+        vector = [0.0] * _DIM
+        vector[index] = 1.0
+        vectors.append(vector)
+    store.upsert_chunks([(_stamp(f"c{index}"), vectors[index], None) for index in range(2)])
+    store.delete_chunk("c1")
+
+    before = parity.shape_block(store, rows=1)
+    assert before["tombstones_served"] == 1, "the fragment still serves c0"
+    assert before["tombstones_all_files"] == 1
+
+    store._table.optimize()  # noqa: SLF001 - the compaction under measurement
+    store._table = store._db.open_table(store.table_name)  # noqa: SLF001
+
+    after = parity.shape_block(store, rows=1)
+    assert after["tombstones_served"] == 0, "the rewrite materialises the deletion"
+    assert after["tombstones_all_files"] == 1, "and leaves the replaced file on disk"
 
 
 def test_the_fence_names_a_score_write_during_the_run(
