@@ -102,7 +102,7 @@
   **旧值作废**：S5g 的 `83e2af37…` 与 S5h 初稿的 `a5968727…` 是**未留存公式的临时聚合**，复现不出，均由上式取代；两片的「组成」断言（文件数、三个禁止物不存在）各自独立成立。
 - **迁移**（MEASURED）：`rows 21,894`、`seeded now 21,894`、`score_rows 21,894 / seed_state complete`、`carried_forward 0`、`orphan_scores 0`、`already_migrated False→True`、`restored False`、`dataset_id ba9629452a4448c0884e6bd8b774baf9`、`reclaimed 788,184 B`、post `score_columns_present=[]`、`vector_schema_version=2`。
 - **compaction**（MEASURED）：fragments **1,661 → 1**、tombstones **129,194 → 0**、live **1,090,539,089 → 160,337,448 B**（1,040.0 → 152.9 MiB）；rows 与 `ids_sha256 577ecc80…03b4` 内容不变。
-- **成本**（MEASURED，5 进程 p50 / spread）：store p50 **123.71 ms / 4.70（3.8%）**、e2e p50 **508.15 ms / 12.06（2.4%）**、`us_per_row_store_search` **5.650 / 0.214（3.8%）**、matmul 5.18 ms、face build 0.388 s / 94.1 MiB。
+- **成本**（MEASURED，5 进程 p50 / spread）：store p50 **123.71 ms / 4.70（3.8%）**、e2e p50 **508.15 ms / 12.06（2.4%）**、`us_per_row_store_search` **5.650 / 0.214（3.8%）**、matmul 5.18 ms、face build 0.388 s / 94.1 MiB。 2026-12-15 同会话复测 **106.85 ms / 4.880（−13.63%）**：同形状、更低绝对值，成因未分离，不得并排当同一读数。
 - **逐段**（MEASURED，5 进程 p50 / **run 间 spread**）：face_check 0.00/0.00 · admit 4.11/**0.25** · face_rank 23.52/**1.67** · score_join 5.82/**0.29** · gate 16.85/**1.86** · hydrate 55.41/**2.17** · fuse 6.42/**0.54** · **total 122.56 / 6.94（5.7%）**；admitted 21,209、gated 10,459（49.31%）、hits 20、fidelity 120/0 mismatch。
 - **band**（MEASURED）：`band_rows 21,894`、`band_bytes 94.46 MiB`、`band_build_us_per_row 17.167`、`band_commit_mib 908.6`、`commit_before_mib 806`、**marginal 102.6 MiB**（= after − before；stages 臂 896.5 − 793.0 = **103.5**）、lag 0、identity match、path split。
 - **`admitted / band_rows = 96.87%`**（MEASURED）。
@@ -126,15 +126,19 @@
 **边际提交的舍入口径（2026-12-12 QA 复核）**：`commit_before_mib` 来自驱动的 `%.0f` 日志行（**整数**），而 `band_commit_mib` 是 1 位小数，因此 `marginal = after − before` 必然带 **±0.5 MiB** 的舍入，且**每对必须用同一 arm 的两个数**（cost 对 cost、stages 对 stages）。先前记录把 stages 臂的 103.5 写进了 cost 行；170k 的 cost 行则带着一个**任何一对都推不出**的 792.2（在两臂上 `before ∈ ℤ` 时不可达）——两处均已按上式改为 102.6 / 103.5 与 790.9 / 792.0。
 ### 本片未覆盖（如实）
 
-- **21,894 uncompacted 未跑**：契约把「能重测的具名形状」列为四条，本片只跑了 compacted；uncompacted 需一次新副本 + 78 s 迁移。**不贴 INHERITED**，标 `NOT-RUN-IN-S5H`，待 owner 决定是否补（一次副本的量）。
+- **21,894 uncompacted —— 2026-12-15 已补测（#527），同一副本、同一会话的两臂**：未压缩 **535.83 ms** store p50 / 24.474 µs·row / e2e 1,437.69 ms（1,661 fragments、**76,119** tombstones、1,040.0 MiB live）；压缩后 **106.85 ms** / 4.880 µs·row / e2e 485.17 ms（1 fragment、0 tombstones、152.9 MiB）。**比值 5.01× store / 2.96× e2e / 9.33× hydrate**；`face_rank`/`score_join`/`gate`/`fuse` 两臂持平（1.00×/0.99×/1.00×/——），`band_bytes` 两臂**逐字节相同**（94.46 MiB）⇒ **compaction 只买回 fragment 绑定段，别的一概不受布局影响**。10 个独立进程/臂，`changed_during_run: []` 全程，`code_rev 22bffe2a3513`、`instrument_sha256 9ae378aca0c2524b`（这两项补上了本节 I-1 的空缺）。
+  - **值不可逐字复现**：compacted 的 123.71 ms 在本次会话读到 **106.85 ms（−13.63%）**，七个段全部同向低 1.6–18.5%，且差距 16.9 ms 是本次自身 spread（4.66 ms）的 3.6×。**同形状、更低绝对值，成因未分离**——不得把两组数字并排当作同一读数。
+  - **tombstone 计数口径更正**：记录里的 129,194 **不可复现**。今天的 baseline 自身（只读探测）读作 **76,119**，`_live_deleted_rows` 只数**被服务分片**的删除文件（914/4,248）；全部删除文件求和是 **445,008**。任何 tombstone 数字必须带这个口径，否则无法解释。
+  - 未压缩臂与 S5p 的 948.5 ms **也不可比**（本次 535.83）：不同代码版本/机器状态，并排引用正是本节反复禁止的错误。
+
 - **合成族规模律不可判**：本片只有一个合成点（170k），R32.2 要求「同一生成器合成族内逐段比较」无法成立；且合成每行成本约为真实的 **2.1×**（face_rank 2.32 vs 1.11 µs/admitted row），**不得**由此读出跨形状定律。
 - **`read_path_stages` 的 `sum_check` 余量偏薄**：真实语料 2/5 进程、170k 1/5 进程落在 `max(1 ms, 5%)` 容差外（载荷本身完整且互洽）。不当作有效性闸。
 
 ### QA 复核后的标签更正（2026-12-12）
 
 
-- `948.5 ms`（S5p，21,894 **uncompacted**）标 **`NOT-RUN-IN-S5H`**（#527）；它与本片 **123.71 ms**（compacted）是**跨布局**两臂，相差 7.7×，**不得并排**。
-- `255.5–278.4 ms`（r1，compacted 同形状）标 `SUPERSEDED-BY-481-s5h:real-21994-compacted`——本片同形状实测 123.71 ms，差 **2.07×**。
+- `948.5 ms`（S5p，21,894 **uncompacted**）标 **`SUPERSEDED-BY-481-s5h:real-21994-uncompacted`**：#527 于同一副本同一会话实测 **535.83 ms**（1,661 fragments / 76,119 tombstones）；两者差 **1.77×**，来自不同代码版本与机器状态，**不得并排**。
+- `255.5–278.4 ms`（r1，compacted 同形状）标 `SUPERSEDED-BY-481-s5h:real-21994-compacted`——本片同形状实测 **106.85 ms（2026-12-15）**，差 **2.39–2.61×**；记录里旧的 123.71 ms 亦按 −13.6% 标注。
 - `NOT-RUN-IN-S5H` 已补进 R29 的五态表（第六态），不再是无出处的私设标签。
 
 ### 本片两臂缺哪几个溯源字段（QA I-1，如实交代）
