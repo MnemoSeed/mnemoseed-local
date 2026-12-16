@@ -57,6 +57,7 @@ from mnemoseed_local.eval.read_path_parity import (
     shape_block,
 )
 from mnemoseed_local.eval.record_files import write_record
+from mnemoseed_local.util.tombstones import format_tombstones
 
 if TYPE_CHECKING:
     from mnemoseed_local.schema.stamp import ChunkStamp
@@ -81,15 +82,7 @@ STAGES: tuple[str, ...] = (
     "fuse",
 )
 
-#: The residual is allowed this much slack against the measured ``search``: the
-#: tolerance is the larger of a share of the total and an absolute floor, so a
-#: sub-millisecond home is not compared against its own timer noise alone. The
-#: floor stays absolute because the readings that exist put the residual at a
-#: flat ~6 ms while the total moved between about 110 and 123 ms: it does not
-#: track the total there, so a floor scaled with the total would restate the
-#: share and let the compacted case pass without measuring anything. The
-#: comparison is published with its rule, the term that bound it and the
-#: residual's share, and it does not fail a run.
+#: The residual tolerance is max(absolute floor, share of the measured total).
 _SUM_TOLERANCE_SHARE = 0.05
 _SUM_TOLERANCE_FLOOR_MS = 1.0
 
@@ -286,24 +279,7 @@ def _tolerance_bound(share_term: float) -> str:
 
 
 def sum_check(residual_stats: dict[str, Any], total_stats: dict[str, Any]) -> dict[str, Any]:
-    """The accounting report: the residual's p50 against a share of the measured total.
-
-    A per-sample identity (total = sum of the stages + residual) holds by
-    construction, so the residual is not a correctness gap: it is the glue between
-    the separately timed pass and the real search, and its p50 moves with the
-    machine's load as well as with the decomposition.
-
-    The bar is published with its rule, the term that bound it and the residual's
-    share of the total, and it never fails a run. It does not scale: the readings
-    that exist put the residual at a flat ~6 ms while the compacted total moved
-    between about 110 and 123 ms, so on such a payload it is a larger share of
-    the total than on an uncompacted one at 535 ms, and the record says which
-    term decided the comparison instead of hiding that behind one number.
-
-    A residual far past the tolerance is a different finding from one a millisecond
-    over it — it is the size of a stage — so it is flagged separately and still
-    reported, never gated.
-    """
+    """Reports residual size and the binding tolerance term, without failing a run."""
     residual_p50 = float(residual_stats["p50_ms"])
     total_p50 = float(total_stats["p50_ms"])
     share_term = _SUM_TOLERANCE_SHARE * total_p50
@@ -606,26 +582,11 @@ def _mib_text(value: Any) -> str:
     return "unknown" if value is None else f"{float(value) / (1024.0 * 1024.0):.1f} MiB"
 
 
-def _count_text(value: Any) -> str:
-    """A row count with its thousands separators, or ``unknown`` when nobody read it."""
-    return "unknown" if value is None else f"{int(value):,}"
-
-
 def _tombstone_text(shape: dict[str, Any]) -> str:
-    """A tombstone figure with the scope it counted, and the wider one beside it.
-
-    The two scopes answer different questions, so a figure without its own reads
-    as a contradiction between two records of the same store: the served scope is
-    what a read walks, the all-files scope is what the directory holds. A record
-    written before the wider figure was published carries the served one under
-    its older key and renders the same way, without the parenthetical.
-    """
+    """A tombstone figure with the scope it counted, and the wider one beside it."""
     served = shape.get("tombstones_served", shape.get("tombstones"))
     all_files = shape.get("tombstones_all_files")
-    text = f"{_count_text(served)} tombstone(s) in served fragments"
-    if all_files is not None and all_files != served:
-        text += f" ({_count_text(all_files)} in all deletion files on disk)"
-    return text
+    return format_tombstones(served, all_files, noun="tombstone(s)")
 
 
 def _shape_line(record: dict[str, Any]) -> str:
