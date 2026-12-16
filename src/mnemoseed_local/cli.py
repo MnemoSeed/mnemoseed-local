@@ -65,6 +65,7 @@ from mnemoseed_local.hosts.install import (
 from mnemoseed_local.mcp_gateway import instructions
 from mnemoseed_local.mcp_gateway.reliable_client import DAEMON_AUTH_HINT, DAEMON_DOWN_HINT
 from mnemoseed_local.rest_client import DaemonClient, DaemonRestError, DaemonUnavailableError
+from mnemoseed_local.util.tombstones import format_tombstones
 
 if TYPE_CHECKING:
     from mnemoseed_local.daemon.observability import RefinementStatus
@@ -1041,33 +1042,17 @@ def _changed(start: int | None, after: int | None, render: Callable[[int | None]
 
 
 def _tombstone_text(served: int | None, all_files: int | None) -> str:
-    """A tombstone figure with the scope it counted, and the wider one beside it.
-
-    The two are different questions: the served scope is what a read walks, the
-    all-files scope is what the directory holds. When they differ both are
-    published, because one number without its scope reads as a contradiction
-    between two records of the same store.
-    """
+    """A tombstone figure with the scope it counted, or a bare ``unknown``."""
     if served is None and all_files is None:
         return "unknown"
-    text = f"{_count(served)} in served fragments"
-    if all_files is not None and all_files != served:
-        text += f" ({_count(all_files)} in all deletion files on disk)"
-    return text
+    return format_tombstones(served, all_files)
 
 
 def _tombstone_pair(before: MaintenanceMeasure, after: MaintenanceMeasure) -> str:
-    """The served count across a rewrite, with the on-disk count beside it.
-
-    The wider pair is only published when this run read every one of its
-    figures: a side nobody could measure would otherwise render as a change.
-    """
+    """The served count across a rewrite, with the on-disk count beside it."""
     served = (before.live_deleted_rows, after.live_deleted_rows)
     all_files = (before.deleted_rows_all_files, after.deleted_rows_all_files)
-    text = f"{_count(served[0])} -> {_count(served[1])} in served fragments"
-    if None not in all_files and all_files != served:
-        text += f" ({_count(all_files[0])} -> {_count(all_files[1])} in all deletion files on disk)"
-    return text
+    return format_tombstones(served, all_files)
 
 
 def _maintenance_fields(state: MaintenanceState) -> tuple[tuple[str, str], ...]:
