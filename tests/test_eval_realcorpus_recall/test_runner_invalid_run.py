@@ -24,6 +24,7 @@ def _args(tmp_path: Path, pin: Path, queries: Path) -> argparse.Namespace:
         home=str(tmp_path / "home"),
         out=str(tmp_path / "report.jsonl"),
         profile_id="default",
+        ad_hoc=True,
     )
 
 
@@ -31,8 +32,8 @@ def _inputs(tmp_path: Path) -> tuple[Path, Path]:
     pin = tmp_path / "pin.json"
     write_manifest(
         CorpusManifest(
-            corpus_manifest_sha256="a",
-            config_sha256="b",
+            corpus_manifest_sha256="a" * 64,
+            config_sha256="b" * 64,
             embedder_model_version="c",
             code_revision="d",
         ),
@@ -82,3 +83,6 @@ def test_invalid_run_writes_unknown_report(tmp_path: Path, monkeypatch: Any) -> 
     assert captured[0]["verdict"] == "UNKNOWN"
     assert captured[0]["contract"]["invalid_runs"] == 1
     assert captured[0]["contract"]["bars"]["B1"]["verdict"] == "UNKNOWN"
+    assert "synthetic drift" in captured[0]["error"]
+    assert captured[0]["query_mode"] == "ad-hoc"
+    assert captured[0]["authority"] == "diagnostic"
