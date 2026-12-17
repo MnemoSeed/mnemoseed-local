@@ -253,19 +253,42 @@ def _resolve_config_value(value: Any, field: str, home: Path, lives: tuple[Path,
     return None
 
 
-def _storage_path_fields(raw: dict[str, Any]) -> list[tuple[str, Any]]:
+def _toml_literal(value: Any) -> str:
+    from datetime import date, datetime, time
+
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return str(value)
+    if isinstance(value, datetime | date | time):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_literal(item) for item in value) + "]"
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise InvalidRun("unsupported config value")
+        body = ", ".join(f"{_toml_literal(key)} = {_toml_literal(item)}" for key, item in value.items())
+        return "{ " + body + " }" if value else "{}"
+    raise InvalidRun("unsupported config value")
+
+
+def _storage_path_entries(raw: dict[str, Any]) -> Iterator[tuple[dict[str, Any], str]]:
+    def entries(table: dict[str, Any]) -> Iterator[tuple[dict[str, Any], str]]:
+        for key in ("path", "uri", "model_dir"):
+            if key in table:
+                yield table, key
+
     storage = raw.get("storage")
     if storage is None:
-        return []
+        return
     if not isinstance(storage, dict):
         raise InvalidRun("invalid storage config")
-    fields: list[tuple[str, Any]] = []
     for layer in storage.values():
         if not isinstance(layer, dict):
             raise InvalidRun("invalid storage layer")
-        for key in ("path", "uri", "model_dir"):
-            if key in layer:
-                fields.append((key, layer[key]))
+        yield from entries(layer)
         instances = layer.get("instances")
         if instances is None:
             continue
@@ -274,8 +297,7 @@ def _storage_path_fields(raw: dict[str, Any]) -> list[tuple[str, Any]]:
         for entry in instances.values():
             if not isinstance(entry, dict):
                 raise InvalidRun("invalid storage instance")
-            fields.extend((key, entry[key]) for key in ("path", "uri", "model_dir") if key in entry)
-    return fields
+            yield from entries(entry)
 
 
 def assert_port_is_spare(port: int) -> None:
@@ -407,36 +429,21 @@ def pin_home_in_config(home: Path, *, live_home: Path | None = None) -> None:
                 os.environ["MNEMOSEED_LOCAL_HOME"] = _old_home
     except (tomllib.TOMLDecodeError, ConfigError, OSError) as exc:
         raise InvalidRun(f"invalid config: {exc}") from exc
-    updates: dict[str, str] = {}
-    for field, value in _storage_path_fields(raw):
-        resolved = _resolve_config_value(value, field, home_abs, lives)
+    changed = False
+    for table, field in _storage_path_entries(raw):
+        resolved = _resolve_config_value(table[field], field, home_abs, lives)
         if resolved is not None:
-            updates[value] = resolved
-    if not updates:
+            table[field] = resolved
+            changed = True
+    if not changed:
         return
-    new_text = text
-    for old, new in updates.items():
-        forms = [(json.dumps(old, ensure_ascii=False), json.dumps(new, ensure_ascii=False))]
-        if "'" not in old and "'" not in new and "\n" not in old and "\n" not in new:
-            forms.append((f"'{old}'", f"'{new}'"))
-        if not any(old_form in new_text for old_form, _ in forms):
-            raise InvalidRun("config path could not be pinned")
-        for old_form, new_form in forms:
-            import re
-
-            _key = r"(?:path|uri|model_dir)"
-            _pattern = (
-                rf"(?m)^([ \t]*(?:{_key}|\"{_key}\"|'{_key}')[ \t]*=[ \t]*)"
-                rf"{re.escape(old_form)}"
-            )
-            replacement = r"\g<1>" + new_form.replace("\\", "\\\\")
-            new_text = re.sub(_pattern, replacement, new_text)
+    new_text = "\n".join(f"{_toml_literal(key)} = {_toml_literal(value)}" for key, value in raw.items())
     try:
         new_raw: dict[str, Any] = tomllib.loads(new_text)
     except tomllib.TOMLDecodeError as exc:
         raise InvalidRun(f"invalid pinned config: {exc}") from exc
-    for field, value in _storage_path_fields(new_raw):
-        if _resolve_config_value(value, field, home_abs, lives) is not None:
+    for table, field in _storage_path_entries(new_raw):
+        if _resolve_config_value(table[field], field, home_abs, lives) is not None:
             raise InvalidRun("live home alias remains in config")
     try:
         config.write_text(new_text, encoding="utf-8")

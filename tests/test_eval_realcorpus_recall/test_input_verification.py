@@ -348,3 +348,29 @@ def test_pin_home_in_config_ignores_invalid_storage_mode_env(
     before = dict(os.environ)
     isolation.pin_home_in_config(home)
     assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize(
+    "storage",
+    [
+        'storage.graph.path = "~/.mnemoseed-local/graph.db"',
+        'storage.graph = {path = "~/.mnemoseed-local/graph.db"}',
+        "[storage.graph]\npath = '~/.mnemoseed-local/graph.db'",
+        '[storage]\ngraph.path = "~/.mnemoseed-local/graph.db"',
+    ],
+)
+def test_pin_home_in_config_rewrites_only_storage_path(tmp_path: Path, storage: str) -> None:
+    import tomllib
+
+    from mnemoseed_local.eval.realcorpus_recall.isolation import pin_home_in_config
+
+    alias = "~/.mnemoseed-local/graph.db"
+    work = tmp_path / "work"
+    (work / "graph").mkdir(parents=True)
+    config = work / "config.toml"
+    text = f'preset = "embedded"\n{storage}\n[other]\npath = "{alias}"\n'
+    config.write_text(text, encoding="utf-8")
+    pin_home_in_config(work)
+    parsed = tomllib.loads(config.read_text(encoding="utf-8"))
+    assert Path(parsed["storage"]["graph"]["path"]).resolve() == (work / "graph.db").resolve()
+    assert parsed["other"]["path"] == alias
