@@ -1723,6 +1723,10 @@ class LanceDbEmbeddedStore:
 
     def _schema(self) -> pa.Schema:
         """The A.1 row shape: a chunk row carries no score state at all."""
+        return self.chunk_schema(self.dimensions)
+
+    @staticmethod
+    def chunk_schema(dimensions: int) -> pa.Schema:
         sparse = pa.struct(
             [
                 pa.field("indices", pa.list_(pa.int64())),
@@ -1772,7 +1776,7 @@ class LanceDbEmbeddedStore:
                 pa.field("chunk_id", pa.string()),
                 pa.field("profile_id", pa.string()),
                 pa.field("text", pa.string()),
-                pa.field("vector_dense", pa.list_(pa.float32(), self.dimensions)),
+                pa.field("vector_dense", pa.list_(pa.float32(), dimensions)),
                 pa.field("vector_sparse", sparse),
                 pa.field("session_id", pa.string()),
                 pa.field("turn_start", pa.int64()),

@@ -24,6 +24,17 @@
 - 参考对为合成向量，不用于签署，`paired-01` 两行分别为 `('z',0.5,1,2,NULL,3)` 与 `('猫',0.25,2,4,0,5)`，共 144 字节，SHA-256 为 `47b75feebfc7bfaf8320d4effb4dac285081227f85c8a258a2aacd5c3e15b5cd`。缺失、多余、重复或空 ID、额外键、`running` 或部分种子态、非有限数等非法输入均抛 `InvalidRun` 拒绝。
 - A2.1 仅冻结评分摘要，不生成或签署真实语料产物，无发布裁决权，不得据此宣称真实语料、排序或实现测试结论。A2.2、A2.3 与 A3 仍属后续，v1、CLI 与排序保持原状。后续验收须计入 WAL 已提交事务，无法核实或不完整 WAL 阻断。理论锚沿用 R4、R47。
 
+## A2.2 可见记录与评分核验（#543 设计冻结）
+
+- 公开接口固定为 `mnemoseed_local.eval.realcorpus_recall.snapshot_rows.measure_snapshot_rows(table, scores: sqlite3.Connection, *, marker: StorageMarker, dimensions: int) -> frozen SnapshotRows(row_count:int, vector_sha256:str, score_sha256:str)`。输入仅限可信合成、固定版本的静默 LanceDB `chunks` 表，独立 v2 `StorageMarker`，以及专用内存 SQLite 副本上的可信 `query_only` 活跃读事务。表 I/O 前用 `PRAGMA database_list` 核验仅 `main` 且为内存库。非法输入和驱动失败均抛 `InvalidRun`。失败即关闭，不返回部分结果。
+- WAL 备份前提为可信合成静默存储，用 `mode=ro` 打开备份，禁止 `immutable`。不提供路径、CLI 或主目录入口，不生成签名或排序。
+- 维度和 `count` 均须为严格整数，范围分别为 1..u32 和 1..u64。通过共享纯静态 `LanceDbEmbeddedStore.chunk_schema(dimensions)` 提取的精确 24 字段产品 Arrow 模式校验固定表及每批数据，并核验字段顺序、嵌套结构和可空性，同时不得改变既有 `_schema` 语义。读取固定为 `table.search().limit(None).to_batches(batch_size=512)`，并核验版本稳定和总行数。
+- 规范 JSON 覆盖全部可见字段，包括嵌套元数据和列表，不得只取评测子集。`chunk_id` 为非空唯一 UTF-8 字符串，`text` 为任意字符串并允许空串，`vector_dense` 为定长有限非空向量，`vector_sparse` 缺失或为成对等长列表并允许空列表，索引为非负整数且值为有限数。逐行转 `pylist` 后按 Python binary64 最短往返 `repr` 表示。采用紧凑 JSON，键排序，`ensure_ascii=False`，`allow_nan=False`，不做 Unicode 规范化，保留 null 和列表顺序，递归将负零归一为 `+0.0`，任意非有限值拒绝。
+- 向量摘要精确文法为 ASCII `MNEMOSEED-VECTORS/1` 加 LF、u32be(dimensions)、u64be(count)，再按 `chunk_id` 的 UTF-8 字节序逐行连接原始 32 字节 `SHA-256(row_json)`。可见删除必须改变摘要，物理布局、版本号和日志不得影响。该摘要独立覆盖全部可见记录。评分摘要仅由 #541 对同一精确 ID 集计算，两者必须同时成功返回，任一缺失即失败。
+- 已知答案为合成数据，`dataset_id=paired-01`，`dimensions=2`，其余 20 个模式字段为 null。第一行 `chunk_id="z"`、`text="alpha"`、`profile_id="p"`、`vector_dense=[0.1,-0.0]`，第二行 `chunk_id="猫"`、`text="beta"`、`profile_id="p"`、`vector_dense=[1e-45,0.5]`，经产品模式以 pyarrow 插入并转为 float32 后，`vector_sha256=d92520e6dc614851dba5725d3513abf2411ce7aef0af59d0571445eb77578c27`。评分行为 `('z',0.5,1.0,2,None,3)` 与 `('猫',0.25,2.0,4,0.0,5)`，对应 `score_sha256=47b75feebfc7bfaf8320d4effb4dac285081227f85c8a258a2aacd5c3e15b5cd`。514 行后删除一行应得 512 加 1 个存活行，并按 512 批读取。
+- 本节仅冻结契约、验证路径与合成判据，不宣称实现、真实数据、冷恢复、HTTP 重放或发布结论。真实语料验证仍受 A2.3 与 A3 约束，权威来源和签署权不在本节，禁止据此宣称召回、排序或模型结论。理论锚沿用 R4、R47。
+- 2026-12-18 实现及定向验证完成，可信合成内存备份由调用方负责。`database_list` 仅 `main` 且文件名为空不足，表 I/O 前还须核验 `PRAGMA main.journal_mode=memory` 与 `query_only` 活跃读事务。首批25项测试先红后绿，新增匿名临时数据库回归先红后绿，26项通过，独立9项控制与31项拒绝，无真实数据、签名或排序。
+
 ## WS-B 执行态对齐（待验证）
 
 - 此前目标和干扰项的 β 都是 1/7，单靠这项分数无法区分两者。操作不匹配、只讨论均不加分。匹配时按不同进度与状态证据计分并封顶。
