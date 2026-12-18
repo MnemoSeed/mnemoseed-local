@@ -35,6 +35,17 @@
 - 本节仅冻结契约、验证路径与合成判据，不宣称实现、真实数据、冷恢复、HTTP 重放或发布结论。真实语料验证仍受 A2.3 与 A3 约束，权威来源和签署权不在本节，禁止据此宣称召回、排序或模型结论。理论锚沿用 R4、R47。
 - 2026-12-18 实现及定向验证完成，可信合成内存备份由调用方负责。`database_list` 仅 `main` 且文件名为空不足，表 I/O 前还须核验 `PRAGMA main.journal_mode=memory` 与 `query_only` 活跃读事务。首批25项测试先红后绿，新增匿名临时数据库回归先红后绿，26项通过，独立9项控制与31项拒绝，无真实数据、签名或排序。
 
+## A2.3 合成语义摘要（#545 设计冻结）
+
+- 公开函数固定为 `semantic_digest(*, table, scores, marker, config_toml: bytes, model_files: Mapping[str, bytes]) -> SemanticDigest`，返回冻结且使用 slots 的 `SemanticDigest(row_count, vector_sha256, score_sha256, config_sha256, model_sha256, root_sha256, authority="diagnostic")`。所有校验或驱动失败均抛 `InvalidRun`，失败即关闭且不返回部分结果，不接受调用方提供的任何预计算哈希。
+- 调用方边界要求调用方提供可信固定版本静默合成 `chunks` 表、独立 v2 `StorageMarker` 与隔离评分连接，并独自以 `mode=ro` 打开合成源，用 `Connection.backup` 将含 WAL 的已提交状态备份至 `:memory:`，随后设 `PRAGMA query_only=ON` 并 `BEGIN`。函数先校验配置与模型再做表 I/O，然后仅调用一次 #543 的 `measure_snapshot_rows(table,scores,marker=marker,dimensions=derived)` 以取得计数、向量摘要和评分摘要并完成全部存储校验。Marker 在该调用内校验，`dataset_id` 已绑定于评分摘要，根哈希不包含独立 marker 字节或时间戳。
+- 配置为显式语义投影，仅接受严格 UTF-8 TOML 且仅用 `tomllib` 解析，拒绝 BOM、重复键、畸形表以及任意层级未知键（含 graph、meta、命名实例与路径）。缺失键按精确有效形状递归补齐，默认值为 `{"preset":"embedded","recall":{"path":"split","rescue_cue_min":0.2,"rescue_floor":0.15},"storage":{"embed":{"dimension":1024,"driver":"bge_m3_onnx","max_length":1024},"vector":{"dimensions":1024,"driver":"lancedb_embedded"}}}`。固定字段仅接受固定字符串，阈值须为 `(0,1]` 内有限数值且非布尔并经 `float()` 归一，两个维度必须相等并共同约束 Arrow 校验，`dimension`、`dimensions` 与 `max_length` 须为严格正整数 u32 且非布尔。
+- `config_sha256` 为 `SHA256(json.dumps(effective,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode("utf-8"))` 且无尾换行，模型文件键恰为 ASCII 基名 `model_quantized.onnx`、`sparse_linear.pt`、`tokenizer.json`，每项值为非空字节，`model_sha256=SHA256(b"MNEMOSEED-MODELS/1\n" + 按文件键 ASCII 升序拼接的[文件键 ASCII 字节 + \x00 + SHA256(完整字节)])`，其中每个文件名后紧跟单个零字节再跟原始 32 字节摘要，无长度前缀。
+- `root_sha256` 为 `SHA256(b"MNEMOSEED-SEMANTIC/1\n" + u64be(row_count) + vector32 + score32 + config32 + model32)`，各组成哈希均为原始 32 字节，除固定前缀内含换行外无额外分隔符或尾换行，除 `row_count` 与 `authority` 外输出哈希字段均为小写 64 字符十六进制字符串。
+- 测试固定使用 #543 的 `z` 与 `猫` 合成夹具，`dimensions=2` 与 `embed.dimension=2`，其余取默认值，模型字节为 `model_files={"model_quantized.onnx":b"onnx\x00v1","sparse_linear.pt":b"sparse","tokenizer.json":b"{}"}`，独立计算得到 `config_sha256=f4b01020c2287bdf60a7f9719bb13a72c1ff4e50552b57c5bfb7dcd2e2699039`、`model_sha256=4f48f6fabaa5421f57f8e717027e30f1af2b3512fd2d82ced11e0cbc7d3732ab`、`root_sha256=f9d8934bb4543d989f1fb3dc4eeabc106d836297db726bd4c28e127ad44afbd2`。覆盖显式与省略配置、内联、键序与数值等价、非法输入、逐分量敏感性、日志与环境独立性、不可变性、514→513 删除以及经组合路径的 WAL base、commit、uncommitted 与 checkpoint。
+- 2026-12-18 已用合成数据完成定向验证。Python 和 Node 独立计算的三个摘要一致。首批 7 项测试与 4 项回归测试均先失败、修复后通过。后者覆盖超长整数、深层 TOML、模型映射读取失败和重复文件名。另用 1024 维合成表复验，41 种无效输入均在读表前被拒绝。
+- 调用方负责提供可信的隔离备份。此接口仅用于诊断，不按路径读取数据，不执行模型，不改变 v1、CLI 或排序。本次未使用真实数据，不签署基线，不作发布裁决。A3 仍需单独授权。理论锚沿用 R4、R47。
+
 ## WS-B 执行态对齐（待验证）
 
 - 此前目标和干扰项的 β 都是 1/7，单靠这项分数无法区分两者。操作不匹配、只讨论均不加分。匹配时按不同进度与状态证据计分并封顶。
