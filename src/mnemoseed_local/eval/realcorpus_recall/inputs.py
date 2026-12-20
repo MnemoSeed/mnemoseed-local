@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import warnings
 from dataclasses import fields
@@ -16,6 +14,7 @@ from mnemoseed_local.eval.realcorpus_recall.manifest import (
     load_strict_json,
 )
 from mnemoseed_local.eval.realcorpus_recall.metrics import QuerySpec
+from mnemoseed_local.eval.realcorpus_recall.probes import frozen_digest as _frozen_digest
 
 _QUERY_KINDS = frozenset({"positive", "miss_seed", "honest_empty"})
 _QUERY_FIELDS = frozenset(field.name for field in fields(QuerySpec))
@@ -26,17 +25,6 @@ _ENTRY_KEYS = ("queries", "entries")
 
 def _warn_ad_hoc() -> None:
     warnings.warn("ad-hoc unsigned query input accepted without signature", UserWarning, stacklevel=2)
-
-
-def _frozen_digest(document: dict[str, object]) -> str:
-    payload = {key: value for key, value in document.items() if key != "frozen_sha256"}
-    encoded = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _optional_string(document: dict[str, object], key: str) -> str | None:
