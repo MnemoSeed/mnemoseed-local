@@ -1,0 +1,77 @@
+{
+  "dirs": [
+    "chunks.lance",
+    "chunks.lance/_transactions",
+    "chunks.lance/_versions",
+    "chunks.lance/data"
+  ],
+  "files": [
+    {
+      "relpath": "chunks.lance/_transactions/0-0562a055-f1cc-47e0-ad0a-633850d743f9.txn",
+      "sha256": "5836bac958a0e560fe2c059827c216cec1a1e794c91799ad064e7218b178e629",
+      "size": 1754
+    },
+    {
+      "relpath": "chunks.lance/_transactions/1-c3610356-71b1-4cf0-afed-bee1b4b68b04.txn",
+      "sha256": "46e9e4a7397a41f8223b91b4f263cb865ae497cde5d99d9ff777e79a60142e29",
+      "size": 262
+    },
+    {
+      "relpath": "chunks.lance/_transactions/2-5c88fb9d-6af6-44e6-a676-8494b02622ae.txn",
+      "sha256": "c9a0325965be31e2b66d155a9c0b236ac9b5bf5f99df1aa73a7e066d5e05983c",
+      "size": 262
+    },
+    {
+      "relpath": "chunks.lance/_transactions/3-8e8ce46e-5c2a-4153-be8f-5ddaac906288.txn",
+      "sha256": "24ad24db0c52cf166dc748f3586b42f06855733d49117d32b4b076aa6caf0412",
+      "size": 262
+    },
+    {
+      "relpath": "chunks.lance/_versions/18446744073709551611.manifest",
+      "sha256": "72ccf8418b1c0f68ed7fa0f7f0d69e3129bcd203c12e8088df0afa26d9b55796",
+      "size": 2585
+    },
+    {
+      "relpath": "chunks.lance/_versions/18446744073709551612.manifest",
+      "sha256": "fcdc1504193ff94c443f48bf9a9033967978e49d9ee2230ba8476b2f26c4c7c5",
+      "size": 2420
+    },
+    {
+      "relpath": "chunks.lance/_versions/18446744073709551613.manifest",
+      "sha256": "0495643c20f937a41578f7a968aa8e384d0f0b2a676a1c9239e1fddb06fbb3f6",
+      "size": 2255
+    },
+    {
+      "relpath": "chunks.lance/_versions/18446744073709551614.manifest",
+      "sha256": "676b3d757272d0ac185931474d29c1b90cbd4e7f484ada6249c8054bc2c63516",
+      "size": 3582
+    },
+    {
+      "relpath": "chunks.lance/_versions/latest_version_hint.json",
+      "sha256": "99fd67c89da37e7ca5f6d62c8c814dbb3dae1ba7e760c3e8ff804a45590680b2",
+      "size": 13
+    },
+    {
+      "relpath": "chunks.lance/data/011110110000101001100111303e61401984809508fc568229.lance",
+      "sha256": "f1404c06c7b5bbd6227de1f946de62c3913f8055aad14f26a7c827e4864bf9ff",
+      "size": 12200
+    },
+    {
+      "relpath": "chunks.lance/data/111101100000100100111001554db64979a7b392745f2b81c4.lance",
+      "sha256": "7231baa5982ee9f75a4b55f4d2ec27762f3910db6a3d92a32c70283485ae9652",
+      "size": 12289
+    },
+    {
+      "relpath": "chunks.lance/data/111111111000101011010111455b1d498c82b7423b764fb38a.lance",
+      "sha256": "f11c49780f86617ed9bcd2ad257546302a23786c67fcd52da58e4d205102db98",
+      "size": 12289
+    },
+    {
+      "relpath": "dataset.storage.json",
+      "sha256": "32a1dc558cbbb56ac490bf1ef9d9f02ddce259bca0bccf90e859db3b8af7d25d",
+      "size": 115
+    }
+  ],
+  "schema": "mnemoseed.chunks-lance-template/1",
+  "tree_sha256": "a70ffc77ad46193cf751d809184a71b0c327aa984ff6e9af796a65367ac15473"
+}
