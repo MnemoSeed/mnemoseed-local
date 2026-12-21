@@ -1,0 +1,28 @@
+{
+  "coverage_sha256": "752cc1b80873d36bbbe8559d4df5e056acbe6c92f1f3e2a12ff12458ce7722e2",
+  "exclusions": {
+    "relpaths": [
+      "daemon.log",
+      "daemon.log.1",
+      "secrets/daemon.credential.key"
+    ],
+    "suffixes": [
+      "-wal",
+      "-shm",
+      "-journal"
+    ]
+  },
+  "fixture_sha256": "ee88b55bfeb6d8ba0c7420331c6f431503fc8757edec6f1e0ff761b232926e0d",
+  "head": "609a9db9863115cb35e66a621789a58780662724",
+  "header": "MNEMOSEED-WRITABLE-STATE/1",
+  "payload": "{\"memory\":{\"budget_tokens\":800,\"coverage\":{\"dedup_collapsed\":0,\"floor_dropped\":1,\"fresh_evidence_chunks\":1,\"graph_hits\":1,\"pending_marked\":1,\"pool_size\":2,\"profile_chunks\":3,\"vector_hits\":1,\"watermark\":{\"end\":2,\"start\":0}},\"dropped_count\":0,\"entries\":[{\"asserted_by\":\"user\",\"conflict_group\":null,\"explicit_pin\":false,\"flags\":[],\"host\":null,\"id\":\"golden-target\",\"ingested_at\":\"2026-01-01T00:00:00.000Z\",\"kind\":\"chunk\",\"memory_marker\":\"past_observation\",\"memory_observed_at\":\"2026-01-01T00:00:00.000Z\",\"memory_provenance\":\"vector\",\"needs_reconcile\":false,\"origin_agent\":null,\"provenance_source\":\"golden-session-golden-target\",\"recent_evidence\":[],\"score\":1.8,\"serve_id\":\"5798785be6bee85f5e0b45ad\",\"session_id\":\"golden-session-golden-target\",\"source\":\"vector\",\"text\":\"Where is the LanternLedger checkpoint stored?\",\"tokens\":12,\"valid_from\":null},{\"asserted_by\":\"user\",\"conflict_group\":null,\"explicit_pin\":false,\"flags\":[\"pending_consolidation\",\"fresh_evidence\"],\"host\":null,\"id\":\"golden-node\",\"ingested_at\":null,\"kind\":\"graph\",\"memory_marker\":\"past_observation\",\"memory_observed_at\":\"2026-01-01T00:00:00.000Z\",\"memory_provenance\":\"graph\",\"needs_reconcile\":false,\"origin_agent\":null,\"provenance_source\":\"golden-graph-session\",\"recent_evidence\":[\"LanternLedger refresh for the pines.\"],\"score\":0.6400000000000001,\"serve_id\":\"5798785be6bee85f5e0b45ad\",\"session_id\":null,\"source\":\"graph\",\"text\":\"Where is the LanternLedger checkpoint stored?\",\"tokens\":12,\"valid_from\":\"2026-01-01T00:00:00.000Z\"}],\"index_residue\":{\"cache_age_s\":0.0,\"cached\":false,\"rows\":[],\"window_truncated\":false},\"tokens_used\":24}}",
+  "payload_sha256": "3da12973c2ef6635b8fce512f9a04f7b9b754092553cdde3507f2ef7cf50751d",
+  "request": {
+    "profile_id": "default",
+    "query": "Where is the LanternLedger checkpoint stored?"
+  },
+  "schema": "mnemoseed.offstate-golden/1",
+  "template_sha256": "a70ffc77ad46193cf751d809184a71b0c327aa984ff6e9af796a65367ac15473",
+  "version": "offstate-golden-v1",
+  "writable_state_digest": "5f1e31109f7580e7a0390ab4745233c7a831a06dd2a1834387e3b76572d77416"
+}

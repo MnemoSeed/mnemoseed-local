@@ -1,0 +1,2 @@
+tests/test_eval_realcorpus_recall/golden/chunks-lance-template/** binary
+tests/test_eval_realcorpus_recall/golden/*.json text eol=lf

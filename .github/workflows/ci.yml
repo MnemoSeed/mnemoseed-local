@@ -35,6 +35,25 @@ jobs:
       - name: Test
         run: uv run pytest -q
 
+  neutral-golden-portability:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: uv sync --frozen
+      - name: Neutral golden portability
+        run: uv run pytest -q tests/test_eval_realcorpus_recall/test_neutral_golden.py tests/test_eval_realcorpus_recall/test_neutral_digest.py
+
   # The cheap static gates read every commit a pull request adds, so a commit cannot
   # hide behind a green tip or a merge. The type check and the suite stay in the
   # `test` job above, where their cost is paid once.

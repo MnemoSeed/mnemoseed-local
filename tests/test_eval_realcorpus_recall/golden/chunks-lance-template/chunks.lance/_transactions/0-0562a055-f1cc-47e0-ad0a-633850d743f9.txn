@@ -1,0 +1,11 @@
+$0562a055-f1cc-47e0-ad0a-633850d743f9²°!chunk_id ÿÿÿÿÿÿÿÿÿ*string08%
+profile_id ÿÿÿÿÿÿÿÿÿ*string08text ÿÿÿÿÿÿÿÿÿ*string089vector_dense ÿÿÿÿÿÿÿÿÿ*fixed_size_list:float:6408&vector_sparse ÿÿÿÿÿÿÿÿÿ*struct0indices *list08item *int6408values *list08item *float08%
+session_id	 ÿÿÿÿÿÿÿÿÿ*string08$
+turn_start
+ ÿÿÿÿÿÿÿÿÿ*int6408"turn_end ÿÿÿÿÿÿÿÿÿ*int6408#anima_id ÿÿÿÿÿÿÿÿÿ*string08(cognitive_tier ÿÿÿÿÿÿÿÿÿ*int6408#model_id ÿÿÿÿÿÿÿÿÿ*string08%
+persona_id ÿÿÿÿÿÿÿÿÿ*string08cues ÿÿÿÿÿÿÿÿÿ*struct0project *string08host *string08task *string08
+tools_used *list08item *string08time_bucket *string08 emotion_valence *float08entities *list08item *string08#
+provenance ÿÿÿÿÿÿÿÿÿ*struct0asserted_by *string08agent_id *string08source *string08
+source_ref *string08
+confidence *float08asserted_at  *double08history! *list.struct08item" !*struct0at# "*double08action$ "*string08actor% "*string08detail& "*string08score' ÿÿÿÿÿÿÿÿÿ*struct0emotion( '*float08novelty) '*float08causal* '*float08total+ '*float08%consolidated, ÿÿÿÿÿÿÿÿÿ*bool08&ingested_at- ÿÿÿÿÿÿÿÿÿ*double08(peripheral_gaps. ÿÿÿÿÿÿÿÿÿ*bool08(needs_reconcile/ ÿÿÿÿÿÿÿÿÿ*bool08*entities_filter0 ÿÿÿÿÿÿÿÿÿ*string08%
+rules_json1 ÿÿÿÿÿÿÿÿÿ*string08%explicit_pin2 ÿÿÿÿÿÿÿÿÿ*bool08'origin_agent3 ÿÿÿÿÿÿÿÿÿ*string08,session_parent_id4 ÿÿÿÿÿÿÿÿÿ*string08
