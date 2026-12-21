@@ -54,10 +54,10 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
@@ -113,6 +113,8 @@ from mnemoseed_local.storage.ports import (
     ConsumptionSource,
     DreamRunFilter,
     EvidenceKind,
+    GraphFlag,
+    GraphStore,
     NodeFilter,
     Page,
     RecallRule,
@@ -704,6 +706,41 @@ def _group_session_tails(
 # ---------------------------------------------------------------- service
 
 
+@dataclass(frozen=True)
+class RecallExplainCandidate:
+    kind: str
+    id: str
+    score: float
+    breakdown: dict[str, float]
+    rescued: bool
+    expired_window: bool
+    selection_score: float | None
+
+
+@dataclass(frozen=True)
+class RecallExplain:
+    profile_id: str
+    query: str
+    candidates: tuple[RecallExplainCandidate, ...]
+    vector_hits: int
+    graph_hits: int
+    floor_dropped: int
+
+
+class _NoWriteGraphStore:
+    def __init__(self, graph: GraphStore) -> None:
+        self._graph = graph
+
+    def set_flags(self, nodes: Sequence[str], flags: Sequence[GraphFlag]) -> None:
+        return None
+
+    def set_read_conflict(self, node_a: str, node_b: str) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._graph, name)
+
+
 class MemoryService:
     """Daemon-owned memory engine: leverages the retrieval + storage ports."""
 
@@ -713,11 +750,14 @@ class MemoryService:
         config: Config,
         observability: Observability | None = None,
         clock: Callable[[], float] = time.time,
+        *,
+        neutral: bool = False,
     ) -> None:
         self._stores = stores
         self._config = config
         self._observability = observability
         self._clock = clock
+        self._neutral = neutral
         self._cues = CueExtractor()
         # design/09 §3.5: the rescue band thresholds ride the live config so a
         # calibration update reaches the retriever without code edits.
@@ -805,10 +845,12 @@ class MemoryService:
         self._reinforce_state_lock = threading.Lock()
         self._reinforce_idle = threading.Event()
         self._reinforce_idle.set()
-        self._reinforce_thread = threading.Thread(
-            target=self._reinforce_loop, daemon=True, name="reinforce-worker"
-        )
-        self._reinforce_thread.start()
+        self._reinforce_thread: threading.Thread | None = None
+        if not neutral:
+            self._reinforce_thread = threading.Thread(
+                target=self._reinforce_loop, daemon=True, name="reinforce-worker"
+            )
+            self._reinforce_thread.start()
         # The residue scan costs ~1.26 s per recall on the real corpus
         # (eval/2026-11-28T04-18-07Z); a per-profile TTL cache keeps the block
         # fresh while recall stops paying the scan on every call.
@@ -817,6 +859,10 @@ class MemoryService:
     @property
     def retriever(self) -> HybridRetriever:
         return self._retriever
+
+    @property
+    def neutral(self) -> bool:
+        return self._neutral
 
     def close(self, *, flush_timeout: float = 15.0, join_timeout: float = 10.0) -> None:
         """Release the retrieval engine (T4 lifecycle fix): the daemon owns the
@@ -836,8 +882,9 @@ class MemoryService:
         """
         self._reinforce_closing = True
         self._flush_reinforcement(timeout=flush_timeout)
-        self._retire_reinforcement_worker()
-        self._reinforce_thread.join(timeout=join_timeout)
+        if self._reinforce_thread is not None:
+            self._retire_reinforcement_worker()
+            self._reinforce_thread.join(timeout=join_timeout)
         # Whatever raced the closing check (or outlived the join) is dropped and
         # counted, never waited for — and the sentinel is put back, so a worker
         # that unwedges later still has a way out and releases its own handles.
@@ -924,12 +971,16 @@ class MemoryService:
                     budget_tokens=budget if budget is not None else base.budget_tokens,
                 )
             )
+        assemble_graph = cast(
+            GraphStore,
+            _NoWriteGraphStore(self._stores.graph) if self._neutral else self._stores.graph,
+        )
         context = assembler.assemble(
             recall_result,
             profile_id=profile_id,
             meta_store=self._stores.meta,
             vector_store=self._stores.vector,
-            graph_store=self._stores.graph,
+            graph_store=assemble_graph,
         )
         stamps = {
             candidate.id: candidate.item
@@ -960,6 +1011,48 @@ class MemoryService:
         payload["index_residue"] = self._index_residue(profile_id)
         return {"memory": payload}
 
+    def explain(
+        self,
+        *,
+        profile_id: str,
+        query: str,
+        host: str | None = None,
+        project: str | None = None,
+        time_bucket: str | None = None,
+    ) -> RecallExplain:
+        extracted = self._cues.extract(query, host=host, project=project, time_bucket=time_bucket)
+        result = self._retriever.recall(
+            query,
+            extracted,
+            profile_id=profile_id,
+            vector_store=self._recall_view,
+            graph_store=self._stores.graph,
+            embedder=self._stores.embed,
+            activation_snapshot=None,
+            session_id=None,
+            now=self._clock(),
+        )
+        candidates = tuple(
+            RecallExplainCandidate(
+                kind=candidate.kind,
+                id=candidate.id,
+                score=candidate.score,
+                breakdown=asdict(candidate.breakdown),
+                rescued=candidate.rescued,
+                expired_window=candidate.expired_window,
+                selection_score=candidate.selection_score,
+            )
+            for candidate in result.candidates
+        )
+        return RecallExplain(
+            profile_id=profile_id,
+            query=query,
+            candidates=candidates,
+            vector_hits=result.vector_hits,
+            graph_hits=result.graph_hits,
+            floor_dropped=result.floor_dropped,
+        )
+
     def _refresh_activation(self, context: AssembledContext, *, profile_id: str, session_id: str) -> None:
         """Refresh only entries that survived final assembly."""
         try:
@@ -988,6 +1081,8 @@ class MemoryService:
         sitting below the main floor. ``stamps`` carries the recall-time
         ChunkStamps so the worker skips per-id point reads.
         """
+        if self._neutral:
+            return
         chunk_ids = [entry.id for entry in context.entries if entry.kind == "chunk"]
         node_ids = [entry.id for entry in context.entries if entry.kind == "graph"]
         rescued = [
@@ -1117,6 +1212,8 @@ class MemoryService:
         query_hash: str | None = None,
     ) -> None:
         """Append one served row per assembled item; failures never fail recall."""
+        if self._neutral:
+            return
         try:
             for rank, (evidence_kind, evidence_id) in enumerate(pairs):
                 appended = self._stores.meta.append_consumption_event(
