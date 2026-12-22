@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import signal
 import socket
 import stat
 import subprocess
@@ -14,16 +16,27 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from urllib.parse import urlparse
 
 import httpx
 
 from mnemoseed_local.config import ConfigError, load_config
+from mnemoseed_local.credential import DaemonCredentialError, read_credential_at
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 
 RESERVED_PORTS = (7788, 4096)
 LOOPBACK_HOST = "127.0.0.1"
+DEFAULT_APP_TARGET = "mnemoseed_local.daemon.app:app"
+GRACEFUL_STOP_TIMEOUT_S = 20.0
+READINESS_TIMEOUT_S = 120.0
+STDERR_TAIL_LIMIT = 2000
+_BEARER_TOKEN = re.compile(r"(?i)\b(authorization\s*:\s*bearer\s+)\S+")
+_SIGBREAK_BOOTSTRAP = (
+    "import runpy, signal; "
+    "signal.signal(signal.SIGBREAK, signal.default_int_handler); "
+    "runpy.run_module('uvicorn', run_name='__main__', alter_sys=True)"
+)
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 _DEVICE_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
@@ -315,18 +328,24 @@ def allocate_spare_port() -> int:
     return port
 
 
-def daemon_command(port: int, *, host: str = LOOPBACK_HOST) -> list[str]:
+def daemon_command(
+    port: int,
+    *,
+    host: str = LOOPBACK_HOST,
+    app_target: str = DEFAULT_APP_TARGET,
+    factory: bool = False,
+    neutral_factory: bool = False,
+) -> list[str]:
     assert_port_is_spare(port)
-    return [
-        sys.executable,
-        "-m",
-        "uvicorn",
-        "mnemoseed_local.daemon.app:app",
-        "--host",
-        host,
-        "--port",
-        str(port),
-    ]
+    if not isinstance(app_target, str) or ":" not in app_target:
+        raise InvalidRun(f"invalid app target: {app_target!r}")
+    command = [sys.executable, "-m", "uvicorn", app_target]
+    if factory:
+        command.append("--factory")
+    command.extend(["--host", host, "--port", str(port)])
+    if neutral_factory and os.name == "nt":
+        return [sys.executable, "-c", _SIGBREAK_BOOTSTRAP, *command[3:]]
+    return command
 
 
 def daemon_env(home: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -342,48 +361,172 @@ class DaemonHandle:
     port: int
     base_url: str
     process: subprocess.Popen[bytes]
+    process_group: bool = False
 
 
-def _wait_ready(base_url: str, process: subprocess.Popen[bytes], timeout: float = 120.0) -> None:
+def home_credential(home: Path) -> str | None:
+    try:
+        return read_credential_at(Path(home))
+    except DaemonCredentialError, OSError, ValueError:
+        return None
+
+
+def scrub_readiness_stderr(text: str, *, secret: str | None = None) -> str:
+    if secret:
+        text = text.replace(secret, "[redacted]")
+    return _BEARER_TOKEN.sub(r"\1[redacted]", text)
+
+
+def bounded_stderr_tail(
+    stderr_path: Path | None, *, secret: str | None = None, limit: int = STDERR_TAIL_LIMIT
+) -> str:
+    if stderr_path is None:
+        return ""
+    try:
+        text = stderr_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return scrub_readiness_stderr(text.strip(), secret=secret)[-limit:]
+
+
+def _wait_ready(
+    base_url: str,
+    process: subprocess.Popen[bytes],
+    timeout: float = READINESS_TIMEOUT_S,
+    *,
+    stderr_path: Path | None = None,
+    secret: str | None = None,
+) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise InvalidRun("daemon exited before readiness")
+        code = process.poll()
+        if code is not None:
+            tail = bounded_stderr_tail(stderr_path, secret=secret)
+            detail = f": {tail}" if tail else ""
+            raise InvalidRun(f"daemon exited before readiness with exit code {code}{detail}")
         try:
             if httpx.get(f"{base_url}/healthz", timeout=1.0).status_code == 200:
                 return
         except httpx.HTTPError:
             pass
         time.sleep(0.2)
-    raise InvalidRun("daemon readiness timeout")
+    tail = bounded_stderr_tail(stderr_path, secret=secret)
+    detail = f": {tail}" if tail else ""
+    raise InvalidRun(f"daemon readiness timeout{detail}")
 
 
-def launch_daemon(home: Path, port: int) -> DaemonHandle:
+def launch_daemon(
+    home: Path,
+    port: int,
+    *,
+    app_target: str = DEFAULT_APP_TARGET,
+    factory: bool = False,
+    new_process_group: bool = False,
+    stderr_path: Path | None = None,
+    timeout_s: float = READINESS_TIMEOUT_S,
+    neutral_factory: bool = False,
+) -> DaemonHandle:
     assert_port_is_spare(port)
     base_url = f"http://{LOOPBACK_HOST}:{port}"
-    process = subprocess.Popen(
-        daemon_command(port),
-        env=daemon_env(home),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    handle = DaemonHandle(home=home, port=port, base_url=base_url, process=process)
+    creationflags = 0
+    start_new_session = False
+    if new_process_group:
+        if os.name == "nt":
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            start_new_session = True
+    stderr_stream: int | IO[bytes] = subprocess.DEVNULL
+    opened: IO[bytes] | None = None
+    if stderr_path is not None:
+        target = _validated_stderr_path(home, stderr_path)
+        try:
+            opened = open(target, "wb")
+        except OSError as exc:
+            raise InvalidRun(f"cannot open stderr capture: {exc}") from exc
+        stderr_stream = opened
     try:
-        _wait_ready(base_url, process)
+        process = subprocess.Popen(
+            daemon_command(
+                port,
+                app_target=app_target,
+                factory=factory,
+                neutral_factory=neutral_factory,
+            ),
+            env=daemon_env(home),
+            cwd=os.fspath(home),
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_stream,
+            creationflags=creationflags,
+            start_new_session=start_new_session,
+        )
+    except OSError as exc:
+        raise InvalidRun(f"cannot launch daemon: {exc}") from exc
+    finally:
+        if opened is not None:
+            opened.close()
+    handle = DaemonHandle(
+        home=home,
+        port=port,
+        base_url=base_url,
+        process=process,
+        process_group=new_process_group,
+    )
+    try:
+        _wait_ready(
+            base_url,
+            process,
+            timeout=timeout_s,
+            stderr_path=stderr_path,
+            secret=home_credential(home),
+        )
     except InvalidRun:
         stop_daemon(handle)
         raise
     return handle
 
 
-def stop_daemon(handle: DaemonHandle) -> None:
-    if handle.process.poll() is None:
+def _validated_stderr_path(home: Path, stderr_path: Path) -> Path:
+    home_abs = Path(os.path.abspath(os.fspath(home)))
+    temp_root = home_abs.parent
+    candidate = Path(os.path.abspath(os.fspath(stderr_path)))
+    if _same_or_within(candidate, home_abs):
+        raise InvalidRun("stderr path inside work home")
+    if not _same_or_within(candidate, temp_root):
+        raise InvalidRun("stderr path outside temp root")
+    if _lstat_optional(candidate) is not None and _is_reparse(os.lstat(candidate)):
+        raise InvalidRun("stderr path is a link")
+    parent = candidate.parent
+    parent_info = _lstat_optional(parent)
+    if parent_info is None or not stat.S_ISDIR(parent_info.st_mode):
+        raise InvalidRun("stderr path parent missing")
+    if _is_reparse(parent_info):
+        raise InvalidRun("stderr path parent is a link")
+    return candidate
+
+
+def stop_daemon(handle: DaemonHandle, *, graceful: bool = False) -> None:
+    if handle.process.poll() is not None:
+        return
+    if not graceful:
         handle.process.terminate()
         try:
             handle.process.wait(timeout=10.0)
         except subprocess.TimeoutExpired:
             handle.process.kill()
             handle.process.wait(timeout=10.0)
+        return
+    if os.name == "nt":
+        if not handle.process_group:
+            raise InvalidRun("graceful stop requires an owned process group")
+        handle.process.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        handle.process.send_signal(signal.SIGINT)
+    try:
+        code = handle.process.wait(timeout=GRACEFUL_STOP_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise InvalidRun("daemon did not stop cleanly") from exc
+    if code != 0:
+        raise InvalidRun(f"daemon did not stop cleanly: exit code {code}")
 
 
 def pin_home_in_config(home: Path, *, live_home: Path | None = None) -> None:
@@ -462,13 +605,28 @@ def resolve_home_from_env(env: dict[str, str]) -> Path:
 
 
 @contextmanager
-def daemon_context(home: Path) -> Iterator[DaemonHandle]:
+def daemon_context(
+    home: Path,
+    *,
+    app_target: str = DEFAULT_APP_TARGET,
+    factory: bool = False,
+    new_process_group: bool = False,
+    graceful_stop: bool = False,
+    stderr_path: Path | None = None,
+) -> Iterator[DaemonHandle]:
     port = allocate_spare_port()
-    handle = launch_daemon(home, port)
+    handle = launch_daemon(
+        home,
+        port,
+        app_target=app_target,
+        factory=factory,
+        new_process_group=new_process_group,
+        stderr_path=stderr_path,
+    )
     try:
         yield handle
     finally:
-        stop_daemon(handle)
+        stop_daemon(handle, graceful=graceful_stop)
 
 
 def port_of_base_url(base_url: str) -> int:
