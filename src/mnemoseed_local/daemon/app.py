@@ -489,6 +489,10 @@ class DreamWorker:
         self._resume_drained = asyncio.Event()
         self._resume_drained.set()
 
+    @property
+    def started(self) -> bool:
+        return self._task is not None
+
     def start(self) -> None:
         """Create the consumer task (idempotent; called from lifespan)."""
         if self._task is None:
@@ -1132,13 +1136,15 @@ def _release_daemon_log_handler() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config = load_config()
+    neutral = bool(getattr(app.state, "neutral", False))
     host = urlparse(config.baseurl).hostname
     if not _is_loopback_host(host):
         raise RuntimeError(
             f"daemon refuses non-loopback baseurl {config.baseurl!r}: the local MVP "
             "is localhost-only (no identity/accounts)"
         )
-    _attach_daemon_log_handler()
+    if not neutral:
+        _attach_daemon_log_handler()
     issue_credential()
     app.state.console_documents = console_documents()
     logger.info(
@@ -1151,7 +1157,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     stores = build_stores(config)
     # Score-state seeding runs off the boot path; the store reports progress
     # through score_meta.
-    stores.start_score_seed()
+    if not neutral:
+        stores.start_score_seed()
     app.state.config = config
     app.state.stores = stores
     # Since-boot observability counters (B2.12): a fresh instance per boot so
@@ -1180,7 +1187,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.drain = queue_drain_fn(app.state.ingest_queue, app.state.capture)
     # Durable replay runs before the idle sweeper can observe the restored
     # segmenter state.
-    recover_pending(app.state.ingest_queue, app.state.segmenter, app.state.drain)
+    if not neutral:
+        recover_pending(app.state.ingest_queue, app.state.segmenter, app.state.drain)
     # B6 (W-C): the drain lane runs WritingPipeline.drain off the event loop on
     # one dedicated daemon thread. Per-lifespan (drains are recoverable-critical,
     # unlike the never-closed scan singleton); teardown stops it before the
@@ -1190,66 +1198,73 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # sessions whose open turn went idle past capture.idle_flush_sec (flush
     # semantics, no settle). The segmenter flush runs on the event loop; the
     # store drain rides the shared drain lane.
-    app.state.idle_flush = IdleFlushSweeper(
-        app.state.segmenter,
-        app.state.capture,
-        config,
-        lane=app.state.drain_lane,
-        drain_fn=app.state.drain,
-    )
-    app.state.idle_flush_task = asyncio.create_task(app.state.idle_flush.run_forever())
+    if not neutral:
+        app.state.idle_flush = IdleFlushSweeper(
+            app.state.segmenter,
+            app.state.capture,
+            config,
+            lane=app.state.drain_lane,
+            drain_fn=app.state.drain,
+        )
+        app.state.idle_flush_task = asyncio.create_task(app.state.idle_flush.run_forever())
     # Dream chain thread (T1a): the capture/memory surface never blocks on a
     # dream. Started here so the worker consumes events from boot onward.
-    app.state.dream_worker.start()
+    if not neutral:
+        app.state.dream_worker.start()
     # Deferred journaled recovery: the pipeline.run chain is enqueued as RESUME
     # jobs in order AFTER the worker starts, so the expensive reflect/merge runs
     # on the worker thread and the port binds fast. The scheduler waits for
     # these to drain before its first tick.
-    for resume_pipeline, resume_snapshot in deferred_resumes:
-        app.state.dream_worker.enqueue_resume(resume_pipeline, resume_snapshot)
+    if not neutral:
+        for resume_pipeline, resume_snapshot in deferred_resumes:
+            app.state.dream_worker.enqueue_resume(resume_pipeline, resume_snapshot)
     # Memory surface (T4): one retrieval engine whose track executor is shut
     # down in teardown, before the stores close.
-    app.state.memory = MemoryService(stores, config, observability=app.state.observability)
+    app.state.memory = MemoryService(stores, config, observability=app.state.observability, neutral=neutral)
     # Retention redesign one-time migration (design/09 §4.1): existing pin
     # chunks recompute their effective weight under the flashbulb λ from their
     # own reinforcement baseline — deterministic, idempotent, marker-gated.
-    rebuild_pin_weights(stores, config)
+    if not neutral:
+        rebuild_pin_weights(stores, config)
     # Decay sweep (PRD-04 FR-4.1 / FR-4.4): the daemon-owned background loop
     # over the live config (λ / interval / enabled re-read each tick).
-    app.state.decay = DecaySweeper(stores, config)
-    app.state.decay_task = asyncio.create_task(app.state.decay.run_forever())
+    if not neutral:
+        app.state.decay = DecaySweeper(stores, config)
+        app.state.decay_task = asyncio.create_task(app.state.decay.run_forever())
     # A2 dream schedule (FR-2.1 / FR-2.4): the score-pool trigger rules
     # (floor+idle / hard deadline) are re-read from the config each tick, so a
     # configwrite change hot-applies without a restart. The scheduler emits
     # through the worker forwarder so every trigger mutation stays on the
     # worker thread.
-    scheduler_trigger = cast(DreamTrigger, _WorkerTriggerForwarder(app.state.dream_worker))
-    app.state.scheduler = DreamScheduler(
-        stores,
-        config,
-        trigger=scheduler_trigger,
-        ready=app.state.dream_readiness.refresh,
-        on_provider_ready=app.state.dream_worker.enqueue_release_deferred,
-        resume_drain=app.state.dream_worker.resume_drained,
-        # fire-time drain through the live pool: the persisted gauge files into
-        # the lifetime ledger and the in-process gauge resets together, so a
-        # later credit can never resurrect drained points
-        drain=app.state.score_pool.drain,
-    )
-    # A2.5 T1 backoff wiring: the dream pipeline reports every attempt's outcome
-    # (reflect/merge ok or error) back to the scheduler, so a failed dream
-    # re-arms its fired fingerprint and re-fires on the exponential backoff. The
-    # pipeline runs on the dream worker thread; the scheduler drains the report
-    # on its next tick (event loop), so no trigger state is ever mutated inline.
-    app.state.dream_pipeline.on_outcome = app.state.scheduler.report_outcome
-    app.state.scheduler_task = asyncio.create_task(app.state.scheduler.run_forever())
+    if not neutral:
+        scheduler_trigger = cast(DreamTrigger, _WorkerTriggerForwarder(app.state.dream_worker))
+        app.state.scheduler = DreamScheduler(
+            stores,
+            config,
+            trigger=scheduler_trigger,
+            ready=app.state.dream_readiness.refresh,
+            on_provider_ready=app.state.dream_worker.enqueue_release_deferred,
+            resume_drain=app.state.dream_worker.resume_drained,
+            # fire-time drain through the live pool: the persisted gauge files into
+            # the lifetime ledger and the in-process gauge resets together, so a
+            # later credit can never resurrect drained points
+            drain=app.state.score_pool.drain,
+        )
+        # A2.5 T1 backoff wiring: the dream pipeline reports every attempt's outcome
+        # (reflect/merge ok or error) back to the scheduler, so a failed dream
+        # re-arms its fired fingerprint and re-fires on the exponential backoff. The
+        # pipeline runs on the dream worker thread; the scheduler drains the report
+        # on its next tick (event loop), so no trigger state is ever mutated inline.
+        app.state.dream_pipeline.on_outcome = app.state.scheduler.report_outcome
+        app.state.scheduler_task = asyncio.create_task(app.state.scheduler.run_forever())
     # Automatic compaction (design §2): the tick samples the cached shape and
     # hands the rewrite to its own thread, so neither boot nor a request ever
     # carries one. No claim scope: the rewrite touches the dataset and one file.
-    maintenance_driver = stores.maintenance_driver
-    if maintenance_driver is not None:
-        app.state.maintenance_loop = MaintenanceLoop(maintenance_driver)
-        app.state.maintenance_task = asyncio.create_task(app.state.maintenance_loop.run_forever())
+    if not neutral:
+        maintenance_driver = stores.maintenance_driver
+        if maintenance_driver is not None:
+            app.state.maintenance_loop = MaintenanceLoop(maintenance_driver)
+            app.state.maintenance_task = asyncio.create_task(app.state.maintenance_loop.run_forever())
     app.state.health = HealthSnapshot(
         started_at=time.perf_counter(),
         preset=config.preset,
@@ -1259,14 +1274,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         degradations=[_issue_payload(i) for i in stores.report.degradations],
         hard_missing=[_issue_payload(i) for i in stores.report.hard_missing],
     )
-    write_endpoint(
-        EndpointRecord(
-            pid=os.getpid(),
-            instance_id=app.state.instance_id,
-            base_url=config.baseurl.rstrip("/"),
-            started_at=time.time(),
+    if not neutral:
+        write_endpoint(
+            EndpointRecord(
+                pid=os.getpid(),
+                instance_id=app.state.instance_id,
+                base_url=config.baseurl.rstrip("/"),
+                started_at=time.time(),
+            )
         )
-    )
     if stores.report.ok:
         logger.info("storage stack ready, all required capabilities present")
     else:
@@ -1330,9 +1346,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         await stores.close()
     finally:
-        clear_endpoint()
+        if not neutral:
+            clear_endpoint()
         logger.info("teardown: complete")
-        _release_daemon_log_handler()
+        if not neutral:
+            _release_daemon_log_handler()
 
 
 def _request_logging_middleware(app: Any, get_state: Callable[[], Any]) -> Any:
@@ -1361,7 +1379,10 @@ def _request_logging_middleware(app: Any, get_state: Callable[[], Any]) -> Any:
 
 
 def create_app(
-    *, token_verifier: TokenVerifier | None = None, secret_store: SecretStore | None = None
+    *,
+    token_verifier: TokenVerifier | None = None,
+    secret_store: SecretStore | None = None,
+    neutral: bool = False,
 ) -> FastAPI:
     """Build the daemon app.
 
@@ -1374,6 +1395,7 @@ def create_app(
     never trigger the OS-keyring build probe.
     """
     app = FastAPI(title="MnemoSeed Local", version=__version__, lifespan=lifespan)
+    app.state.neutral = neutral
     app.state.instance_id = str(uuid.uuid4())
     # Capture intake lives per-app state; F1 (StrippingPipeline) drains the
     # same pipeline instance the /ingest router hands turns to, on the
