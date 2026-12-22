@@ -1,0 +1,1102 @@
+"""Evaluation-only funnel driver: per-probe loss attribution on a neutral surface."""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import dataclasses
+import io
+import json
+import os
+import pathlib
+import socket
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mnemoseed_local.eval.realcorpus_recall import funnel
+from mnemoseed_local.eval.realcorpus_recall.funnel import (
+    FATE_VALUES,
+    FUNNEL_SCHEMA,
+    LOSS_FATES,
+    ExplainView,
+    FunnelCandidate,
+    FunnelConfig,
+    FunnelReport,
+    ProbeFunnel,
+    WindowHit,
+    competitor_of,
+    run_funnel,
+    stop_rule,
+)
+from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
+from mnemoseed_local.eval.realcorpus_recall.normalize import text_sha256
+from mnemoseed_local.eval.recall_coverage import _classify_fate
+
+_FUNNEL_PATH = Path(__file__).resolve().parents[2] / "src/mnemoseed_local/eval/realcorpus_recall/funnel.py"
+_COVERAGE_KEYS = ("pool_size", "vector_hits", "graph_hits", "floor_dropped", "dedup_collapsed")
+_ALLOWED_STDLIB = {
+    "__future__",
+    "collections.abc",
+    "dataclasses",
+    "hashlib",
+    "json",
+    "math",
+    "struct",
+    "typing",
+}
+_ALLOWED_EVAL_MODULES = {
+    "mnemoseed_local.eval.recall_coverage",
+    "mnemoseed_local.eval.realcorpus_recall.manifest",
+    "mnemoseed_local.eval.realcorpus_recall.normalize",
+    "mnemoseed_local.eval.realcorpus_recall.probes",
+}
+
+
+@dataclass(frozen=True)
+class _Member:
+    chunk_id: str
+    normalized_text_sha256: str
+
+
+@dataclass(frozen=True)
+class _Presence:
+    verified: bool
+
+
+@dataclass(frozen=True)
+class _Probe:
+    qid: str
+    cue: str
+    kind: str
+    stratum: str
+    family: tuple[_Member, ...]
+    presence: _Presence
+    competitor: Mapping[str, str] | None
+
+
+@dataclass(frozen=True)
+class _ProbeSet:
+    entries: tuple[_Probe, ...]
+    phase: str
+    frozen_sha256: str
+
+
+def _probe(
+    qid: str = "p1",
+    cue: str = "q1",
+    *,
+    kind: str = "positive",
+    stratum: str = "s1",
+    family: Sequence[tuple[str, str]] = (("c1", "h1"),),
+    verified: bool = True,
+    competitor: Any = None,
+) -> _Probe:
+    return _Probe(
+        qid=qid,
+        cue=cue,
+        kind=kind,
+        stratum=stratum,
+        family=tuple(_Member(chunk_id=cid, normalized_text_sha256=h) for cid, h in family),
+        presence=_Presence(verified=verified),
+        competitor=competitor,
+    )
+
+
+def _probe_set(*probes: _Probe, phase: str = "tune", digest: str = "a" * 64) -> _ProbeSet:
+    return _ProbeSet(entries=tuple(probes), phase=phase, frozen_sha256=digest)
+
+
+def _window(
+    *,
+    label: str = "k",
+    depth: int = 20,
+    returned: int = 1,
+    present: bool = False,
+    member_similarity: float | None = None,
+    edge_score: float | None = 0.5,
+) -> WindowHit:
+    return WindowHit(
+        label=label,
+        depth=depth,
+        returned=returned,
+        present=present,
+        member_similarity=member_similarity,
+        edge_score=edge_score,
+    )
+
+
+def _view(**overrides: Any) -> ExplainView:
+    values: dict[str, Any] = {
+        "profile_id": "default",
+        "query": "q1",
+        "windows": (_window(),),
+    }
+    values.update(overrides)
+    return ExplainView(**values)
+
+
+def _candidate(
+    ident: str = "c1",
+    *,
+    rank: int = 1,
+    kind: str = "chunk",
+    score: float = 0.9,
+) -> FunnelCandidate:
+    return FunnelCandidate(
+        rank=rank,
+        kind=kind,
+        id=ident,
+        score=score,
+        breakdown={
+            "semantic": 0.5,
+            "cue_overlap": 0.1,
+            "decay_weight": 1.0,
+            "graph_centrality": 0.0,
+            "cooccurrence": 0.0,
+            "short_term_activation": 0.0,
+            "total": 0.6,
+        },
+    )
+
+
+def _body(
+    entries: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    tokens_used: int = 10,
+    dropped_count: int = 0,
+    coverage: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if entries is None:
+        entries = ({"id": "c1", "kind": "chunk", "text": "x"},)
+    counts: dict[str, Any] = {key: 0 for key in _COVERAGE_KEYS}
+    if coverage is not None:
+        counts.update(coverage)
+    return {
+        "memory": {
+            "entries": [dict(entry) for entry in entries],
+            "tokens_used": tokens_used,
+            "dropped_count": dropped_count,
+            "coverage": counts,
+        }
+    }
+
+
+def _outsider(ident: str = "c2", text: str = "z", kind: str = "chunk") -> dict[str, Any]:
+    return {"id": ident, "kind": kind, "text": text}
+
+
+class StubSurface:
+    neutral: Any = True
+
+    def __init__(
+        self,
+        *,
+        neutral: Any = True,
+        explain: Any = None,
+        recall: Any = None,
+    ) -> None:
+        self.neutral = neutral
+        self.explain_calls: list[dict[str, Any]] = []
+        self.recall_calls: list[dict[str, Any]] = []
+        self._explain = explain or (lambda **_: _view())
+        self._recall = recall or (lambda **_: _body())
+
+    def explain(self, *, profile_id: str, query: str, family_ids: Sequence[str]) -> ExplainView:
+        ids = tuple(family_ids)
+        self.explain_calls.append({"profile_id": profile_id, "query": query, "family_ids": ids})
+        return self._explain(profile_id=profile_id, query=query, family_ids=ids)
+
+    def recall(self, *, profile_id: str, query: str) -> dict[str, Any]:
+        self.recall_calls.append({"profile_id": profile_id, "query": query})
+        return self._recall(profile_id=profile_id, query=query)
+
+
+class SpySurface:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        self.calls.append(name)
+        if name == "neutral":
+            return True
+        if name == "explain":
+            return self._explain
+        if name == "recall":
+            return self._recall
+        raise AssertionError(f"non-read surface method {name}")
+
+    def _explain(self, *, profile_id: str, query: str, family_ids: Sequence[str]) -> ExplainView:
+        return _view(profile_id=profile_id, query=query)
+
+    def _recall(self, *, profile_id: str, query: str) -> dict[str, Any]:
+        return _body()
+
+
+class _StrictMember:
+    __slots__ = ("chunk_id", "normalized_text_sha256")
+
+    def __init__(self, chunk_id: str, normalized_text_sha256: str) -> None:
+        self.chunk_id = chunk_id
+        self.normalized_text_sha256 = normalized_text_sha256
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"unexpected family attribute {name}")
+
+
+class _StrictPresence:
+    __slots__ = ("verified",)
+
+    def __init__(self, verified: bool) -> None:
+        self.verified = verified
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"unexpected presence attribute {name}")
+
+
+class _StrictProbe:
+    __slots__ = ("qid", "cue", "kind", "stratum", "family", "presence", "competitor")
+
+    def __init__(
+        self,
+        qid: str,
+        cue: str,
+        kind: str,
+        stratum: str,
+        family: tuple[_StrictMember, ...],
+        presence: _StrictPresence,
+        competitor: Mapping[str, str] | None,
+    ) -> None:
+        self.qid = qid
+        self.cue = cue
+        self.kind = kind
+        self.stratum = stratum
+        self.family = family
+        self.presence = presence
+        self.competitor = competitor
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"unexpected probe attribute {name}")
+
+
+class _StrictProbeSet:
+    __slots__ = ("entries", "phase", "frozen_sha256")
+
+    def __init__(self, entries: tuple[_StrictProbe, ...], phase: str, frozen_sha256: str) -> None:
+        self.entries = entries
+        self.phase = phase
+        self.frozen_sha256 = frozen_sha256
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"unexpected probe-set attribute {name}")
+
+
+def _fate_parts(fate: str) -> tuple[ExplainView, dict[str, Any]]:
+    if fate == "SERVED":
+        return _view(), _body()
+    if fate == "POOL_MISS":
+        return _view(windows=(_window(),)), _body((_outsider(),))
+    if fate == "FLOOR_KILLED":
+        view = _view(
+            windows=(_window(present=True, member_similarity=0.3),),
+            floor_dropped=1,
+        )
+        return view, _body((_outsider(),))
+    if fate == "DEDUP_COLLAPSED":
+        view = _view(windows=(_window(present=True, member_similarity=0.9),))
+        return view, _body((_outsider(),), coverage={"dedup_collapsed": 1})
+    if fate == "RANK_CAPPED":
+        view = _view(windows=(_window(present=True, member_similarity=0.9),))
+        return view, _body(tuple(_outsider(f"o{i}", "z") for i in range(8)))
+    if fate == "BUDGET_KILLED":
+        view = _view(windows=(_window(present=True, member_similarity=0.9),))
+        return view, _body((_outsider(),))
+    raise AssertionError(f"unknown fate {fate}")
+
+
+def _run_fates(fates: Sequence[str]) -> FunnelReport:
+    probes = []
+    parts: dict[str, tuple[ExplainView, dict[str, Any]]] = {}
+    for index, fate in enumerate(fates):
+        cue = f"q{index}"
+        probes.append(_probe(f"p{index}", cue, family=(("c1", "h1"),)))
+        parts[cue] = _fate_parts(fate)
+    promises = StubSurface(
+        explain=lambda *, query, **_: parts[query][0],
+        recall=lambda *, query, **_: parts[query][1],
+    )
+    return run_funnel(promises, _probe_set(*probes), config=FunnelConfig())
+
+
+def test_funnel_refuses_non_neutral_surface() -> None:
+    for neutral in (False, None, 1, "true"):
+        surface = StubSurface(neutral=neutral)
+        with pytest.raises(InvalidRun, match="neutral"):
+            run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    missing = object()
+    with pytest.raises(InvalidRun, match="neutral"):
+        run_funnel(missing, _probe_set(_probe()), config=FunnelConfig())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("phase", ["judge", "dev"])
+def test_funnel_refuses_non_tune_partition(phase: str) -> None:
+    with pytest.raises(InvalidRun, match="tune"):
+        run_funnel(StubSurface(), _probe_set(_probe(), phase=phase), config=FunnelConfig())
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_similarity", 0.2),
+        ("top_k", 4),
+        ("budget_tokens", 400),
+        ("vector_top_k", 10),
+        ("window_multiples", (1, 2)),
+    ],
+)
+def test_funnel_refuses_view_config_mismatch(field: str, value: Any) -> None:
+    surface = StubSurface(explain=lambda **_: _view(**{field: value}))
+    with pytest.raises(InvalidRun, match=field):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+@pytest.mark.parametrize("key", _COVERAGE_KEYS)
+def test_funnel_refuses_missing_coverage_counter(key: str) -> None:
+    body = _body()
+    del body["memory"]["coverage"][key]
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun, match=key):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+@pytest.mark.parametrize("key", ("dropped_count", "tokens_used", "entries"))
+def test_funnel_refuses_missing_gate_counter(key: str) -> None:
+    body = _body()
+    del body["memory"][key]
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun, match=key):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"memory": {}},
+        {"memory": {"entries": None}},
+        {"memory": {"entries": ["bad"], "tokens_used": 1, "dropped_count": 0, "coverage": {}}},
+        {
+            "memory": {
+                "entries": [{"id": "c1", "kind": "chunk"}],
+                "tokens_used": 1,
+                "dropped_count": 0,
+                "coverage": {key: 0 for key in _COVERAGE_KEYS},
+            }
+        },
+    ],
+)
+def test_funnel_refuses_malformed_recall_payload(body: dict[str, Any]) -> None:
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+def test_funnel_calls_only_protocol_read_methods() -> None:
+    spy = SpySurface()
+    probes = (_probe("p1", "q1"), _probe("p2", "q2"))
+    run_funnel(spy, _probe_set(*probes), config=FunnelConfig())  # type: ignore[arg-type]
+    assert set(spy.calls) == {"neutral", "explain", "recall"}
+    assert spy.calls.count("explain") == len(probes)
+    assert spy.calls.count("recall") == len(probes)
+
+
+def test_spy_fails_when_driver_step_calls_a_write_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spy = SpySurface()
+    original = funnel._drive_probe
+
+    def wrapper(
+        surface: Any,
+        probe: Any,
+        config: FunnelConfig,
+        confirm: Any,
+    ) -> ProbeFunnel:
+        surface.record_state()
+        return original(surface, probe, config, confirm)
+
+    monkeypatch.setattr(funnel, "_drive_probe", wrapper)
+    with pytest.raises(AssertionError, match="record_state"):
+        run_funnel(spy, _probe_set(_probe()), config=FunnelConfig())  # type: ignore[arg-type]
+    assert spy.calls == ["neutral", "record_state"]
+
+
+def test_explain_receives_family_ids() -> None:
+    surface = StubSurface()
+    probe = _probe(family=(("c1", "h1"), ("c2", "h2")))
+    run_funnel(surface, _probe_set(probe), config=FunnelConfig())
+    assert surface.explain_calls == [{"profile_id": "default", "query": "q1", "family_ids": ("c1", "c2")}]
+
+
+def test_explain_and_recall_receive_configured_profile() -> None:
+    surface = StubSurface()
+    config = FunnelConfig(profile_id="p7")
+    run_funnel(surface, _probe_set(_probe()), config=config)
+    assert surface.explain_calls[0]["profile_id"] == "p7"
+    assert surface.recall_calls[0]["profile_id"] == "p7"
+
+
+def test_stages_recorded_for_every_probe() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            candidates=(_candidate("c1"),),
+            windows=(_window(present=True, member_similarity=0.8),),
+        ),
+        recall=lambda **_: _body(({"id": "c1", "kind": "chunk", "text": "x"},)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    probe = report.probes[0]
+    assert probe.stage.target is not None and probe.stage.target.id == "c1"
+    assert probe.stage.served_rank == 1
+    assert probe.stage.fate == "SERVED"
+    assert probe.stage.above_floor is True
+    assert probe.stage.in_window is True and probe.stage.first_window == "k"
+    assert probe.stage.stored is True
+
+
+def test_fate_floor_killed_when_below_floor() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.3),),
+            floor_dropped=1,
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "FLOOR_KILLED" and stage.above_floor is False
+
+
+def test_above_floor_boundary_accepts_equal_similarity() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.45),),
+            floor_dropped=1,
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.above_floor is True
+    assert stage.fate == "BUDGET_KILLED"
+
+
+def test_fate_pool_miss_when_absent_from_windows() -> None:
+    surface = StubSurface(recall=lambda **_: _body((_outsider(),)))
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "POOL_MISS" and stage.above_floor is None
+    assert stage.in_window is False and stage.first_window is None
+
+
+def test_empty_windows_treated_as_absent() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(windows=()),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "POOL_MISS" and stage.above_floor is None
+
+
+def test_window_present_without_similarity_is_refused() -> None:
+    surface = StubSurface(explain=lambda **_: _view(windows=(_window(present=True, member_similarity=None),)))
+    with pytest.raises(InvalidRun, match="member_similarity"):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+def test_deeper_window_hit_records_first_present_label() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(
+                _window(label="k", depth=20, present=False),
+                _window(label="2k", depth=40, present=True, member_similarity=0.7),
+            )
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.in_window is True and stage.first_window == "2k"
+    assert stage.above_floor is None and stage.fate == "POOL_MISS"
+
+
+@pytest.mark.parametrize(
+    ("served_rank", "present", "above_floor", "floor_dropped", "dedup", "dropped", "entries", "top_k"),
+    [
+        (1, True, True, 0, 0, 0, 1, 8),
+        (None, False, None, 0, 0, 0, 1, 8),
+        (None, True, False, 1, 0, 0, 1, 8),
+        (None, True, False, 0, 0, 0, 1, 8),
+        (None, True, True, 0, 1, 0, 1, 8),
+        (None, True, True, 0, 1, 1, 1, 8),
+        (None, True, True, 0, 0, 0, 8, 8),
+        (None, True, True, 0, 0, 0, 7, 8),
+    ],
+)
+def test_fate_ladder_matches_product_classifier(
+    served_rank: int | None,
+    present: bool,
+    above_floor: bool | None,
+    floor_dropped: int,
+    dedup: int,
+    dropped: int,
+    entries: int,
+    top_k: int,
+) -> None:
+    expected = _classify_fate(
+        served_rank=served_rank,
+        present_at_window=present,
+        above_floor=above_floor,
+        floor_dropped=floor_dropped,
+        dedup_collapsed=dedup,
+        dropped_count=dropped,
+        served_entries=entries,
+        top_k=top_k,
+    )
+    if present:
+        similarity = 0.8 if above_floor is not False else 0.3
+        windows: tuple[WindowHit, ...] = (_window(present=True, member_similarity=similarity),)
+    else:
+        windows = (_window(),)
+    recalled: Sequence[Mapping[str, Any]]
+    if served_rank is None:
+        recalled = tuple(_outsider(f"o{i}", "z") for i in range(entries))
+    else:
+        recalled = ({"id": "c1", "kind": "chunk", "text": "x"},)
+    body = _body(
+        recalled,
+        dropped_count=dropped,
+        coverage={"dedup_collapsed": dedup},
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(windows=windows, top_k=top_k, floor_dropped=floor_dropped),
+        recall=lambda **_: body,
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig(top_k=top_k))
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.reason) == expected
+    assert stage.fate in FATE_VALUES
+
+
+def test_fate_ladder_distinguishes_collapse_rank_and_budget() -> None:
+    for fate in ("DEDUP_COLLAPSED", "RANK_CAPPED", "BUDGET_KILLED"):
+        report = _run_fates([fate])
+        assert report.probes[0].stage.fate == fate
+
+
+def test_competitor_default_rule() -> None:
+    entries = (
+        {"id": "c1", "kind": "chunk", "text": "x"},
+        {"id": "c2", "kind": "chunk", "text": "z"},
+        {"id": "g1", "kind": "graph"},
+    )
+    surface = StubSurface(recall=lambda **_: _body(entries))
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    assert report.probes[0].stage.competitor == "c2"
+
+
+def test_hit_and_competitor_use_both_family_arms() -> None:
+    target_hash = text_sha256("y")
+    family = (("c1", target_hash),)
+    probe = _probe(family=family)
+
+    body_id_arm = _body(
+        (
+            {"id": "c1", "kind": "chunk", "text": "x"},
+            {"id": "c2", "kind": "chunk", "text": "z"},
+        )
+    )
+    report = run_funnel(StubSurface(recall=lambda **_: body_id_arm), _probe_set(probe), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.served_rank == 1 and stage.fate == "SERVED"
+
+    body_sha_arm_late = _body(
+        (
+            {"id": "c2", "kind": "chunk", "text": "z"},
+            {"id": "c9", "kind": "chunk", "text": "y"},
+        )
+    )
+    report = run_funnel(
+        StubSurface(recall=lambda **_: body_sha_arm_late),
+        _probe_set(probe),
+        config=FunnelConfig(),
+    )
+    stage = report.probes[0].stage
+    assert stage.served_rank == 2 and stage.fate == "SERVED"
+    assert stage.competitor == "c2"
+
+    body_sha_arm_first = _body(
+        (
+            {"id": "c9", "kind": "chunk", "text": "y"},
+            {"id": "c2", "kind": "chunk", "text": "z"},
+        )
+    )
+    report = run_funnel(
+        StubSurface(recall=lambda **_: body_sha_arm_first),
+        _probe_set(probe),
+        config=FunnelConfig(),
+    )
+    stage = report.probes[0].stage
+    assert stage.served_rank == 1 and stage.competitor == "c2"
+
+
+def test_non_chunk_entry_is_not_a_served_hit() -> None:
+    quick = StubSurface(recall=lambda **_: _body(({"id": "c1", "kind": "graph"}, _outsider())))
+    report = run_funnel(quick, _probe_set(_probe()), config=FunnelConfig())
+    assert report.probes[0].stage.served_rank is None
+
+
+def test_signed_competitor_reported_alongside() -> None:
+    entries = (
+        {"id": "c1", "kind": "chunk", "text": "x"},
+        {"id": "c2", "kind": "chunk", "text": "z"},
+    )
+    surface = StubSurface(recall=lambda **_: _body(entries))
+    probe = _probe(competitor={"chunk_id": "c9", "reason": "x"})
+    report = run_funnel(surface, _probe_set(probe), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.signed_competitor == "c9" and stage.competitor == "c2"
+
+
+def test_signed_competitor_absent_when_probe_has_none() -> None:
+    surface = StubSurface(recall=lambda **_: _body((_outsider(),)))
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    assert report.probes[0].stage.signed_competitor is None
+
+
+def test_signed_competitor_reads_attribute_form() -> None:
+    @dataclass(frozen=True)
+    class _Competitor:
+        chunk_id: str
+
+    surface = StubSurface(recall=lambda **_: _body((_outsider(),)))
+    probe = _probe(competitor=_Competitor("c8"))
+    report = run_funnel(surface, _probe_set(probe), config=FunnelConfig())
+    assert report.probes[0].stage.signed_competitor == "c8"
+
+
+def test_competitor_of_rules() -> None:
+    entries = (
+        {"id": "g1", "kind": "graph"},
+        {"id": "c9", "kind": "chunk", "text": "y"},
+        {"id": "c2", "kind": "chunk", "text": "z"},
+    )
+    hashes = (text_sha256("y"),)
+    assert competitor_of(entries, ("g1",), hashes) == "c2"
+    assert competitor_of(entries, ("other",), hashes) == "g1"
+    assert competitor_of(entries, ("g1", "c2"), hashes) is None
+    assert competitor_of((), ("c1",), ("h1",)) is None
+
+
+def test_stop_rule_reopens_on_pool_miss() -> None:
+    report = _run_fates(["POOL_MISS", "POOL_MISS", "SERVED"])
+    assert report.stop_rule == "reopen_admission" and report.dominant_loss == "POOL_MISS"
+    assert stop_rule(report) == "reopen_admission"
+
+
+def test_stop_rule_reopens_on_floor_killed() -> None:
+    report = _run_fates(["FLOOR_KILLED", "SERVED", "SERVED"])
+    assert report.stop_rule == "reopen_admission" and report.dominant_loss == "FLOOR_KILLED"
+
+
+def test_stop_rule_continues_when_ranking_losses_dominate() -> None:
+    report = _run_fates(["RANK_CAPPED", "RANK_CAPPED", "SERVED"])
+    assert report.stop_rule == "continue" and report.dominant_loss == "RANK_CAPPED"
+    assert stop_rule(report) == "continue"
+
+
+@pytest.mark.parametrize("fate", ["DEDUP_COLLAPSED", "RANK_CAPPED", "BUDGET_KILLED"])
+def test_stop_rule_continues_for_each_other_single_loss(fate: str) -> None:
+    report = _run_fates([fate])
+    assert report.dominant_loss == fate and report.stop_rule == "continue"
+
+
+def test_dominant_loss_ties_follow_loss_fate_order() -> None:
+    report = _run_fates(["FLOOR_KILLED", "POOL_MISS"])
+    assert report.dominant_loss == "POOL_MISS"
+    assert stop_rule(FunnelReport(dominant_loss="POOL_MISS")) == "reopen_admission"
+    report = _run_fates(["RANK_CAPPED", "DEDUP_COLLAPSED"])
+    assert report.dominant_loss == "DEDUP_COLLAPSED"
+    assert LOSS_FATES == FATE_VALUES[1:]
+
+
+def test_no_losses_leaves_no_dominant_loss() -> None:
+    report = _run_fates(["SERVED", "SERVED"])
+    assert report.dominant_loss is None and report.stop_rule == "continue"
+    assert report.fates == {
+        "SERVED": 2,
+        "POOL_MISS": 0,
+        "FLOOR_KILLED": 0,
+        "DEDUP_COLLAPSED": 0,
+        "RANK_CAPPED": 0,
+        "BUDGET_KILLED": 0,
+    }
+
+
+def test_confirming_recall_mismatch_refused() -> None:
+    probe = _probe("p1", "q1")
+    other = _body((_outsider(),))
+    with pytest.raises(InvalidRun, match="confirming recall mismatch"):
+        run_funnel(
+            StubSurface(),
+            _probe_set(probe),
+            config=FunnelConfig(),
+            confirm=lambda _profile, _cue: other,
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "field"),
+    [
+        (lambda body: body["memory"].__setitem__("tokens_used", 999), "tokens_used"),
+        (
+            lambda body: body["memory"].__setitem__(
+                "entries",
+                [
+                    {"id": "c1", "kind": "chunk", "text": "x"},
+                    {"id": "c2", "kind": "chunk", "text": "z"},
+                ],
+            ),
+            "served_ids",
+        ),
+    ],
+)
+def test_confirming_recall_mismatch_names_probe_and_field(mutate: Any, field: str) -> None:
+    surface = StubSurface()
+    original = _body()
+
+    def confirm(_profile: str, _cue: str) -> dict[str, Any]:
+        body = json.loads(json.dumps(original))
+        mutate(body)
+        return body
+
+    with pytest.raises(InvalidRun, match=rf"confirming recall mismatch: p1 {field}"):
+        run_funnel(surface, _probe_set(_probe("p1", "q1")), config=FunnelConfig(), confirm=confirm)
+
+
+def test_confirm_malformed_body_is_a_mismatch() -> None:
+    with pytest.raises(InvalidRun, match="confirming recall mismatch: p1"):
+        run_funnel(
+            StubSurface(),
+            _probe_set(_probe("p1", "q1")),
+            config=FunnelConfig(),
+            confirm=lambda _profile, _cue: {},
+        )
+
+
+def test_confirm_order_mismatch_is_refused() -> None:
+    surface = StubSurface(
+        recall=lambda **_: _body(
+            (
+                {"id": "c1", "kind": "chunk", "text": "x"},
+                {"id": "c2", "kind": "chunk", "text": "z"},
+            )
+        )
+    )
+    reversed_body = _body(
+        (
+            {"id": "c2", "kind": "chunk", "text": "z"},
+            {"id": "c1", "kind": "chunk", "text": "x"},
+        )
+    )
+    with pytest.raises(InvalidRun, match="confirming recall mismatch: p1 served_ids"):
+        run_funnel(
+            surface,
+            _probe_set(_probe("p1", "q1")),
+            config=FunnelConfig(),
+            confirm=lambda _profile, _cue: reversed_body,
+        )
+
+
+def test_confirming_recall_match_recorded() -> None:
+    surface = StubSurface()
+    report = run_funnel(
+        surface,
+        _probe_set(_probe("p1", "q1"), _probe("p2", "q2")),
+        config=FunnelConfig(),
+        confirm=lambda _profile, _cue: _body(),
+    )
+    assert report.confirmations == 2 and all(p.confirmed for p in report.probes)
+
+
+def test_confirm_not_called_when_absent_and_flags_false() -> None:
+    surface = StubSurface()
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    assert report.confirmations == 0 and report.probes[0].confirmed is False
+
+
+def test_confirm_receives_profile_and_cue_in_order() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def confirm(profile_id: str, cue: str) -> dict[str, Any]:
+        calls.append((profile_id, cue))
+        return _body()
+
+    run_funnel(
+        StubSurface(),
+        _probe_set(_probe("p1", "q1"), _probe("p2", "q2")),
+        config=FunnelConfig(),
+        confirm=confirm,
+    )
+    assert calls == [("default", "q1"), ("default", "q2")]
+
+
+def test_confirm_receives_configured_profile() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def confirm(profile_id: str, cue: str) -> dict[str, Any]:
+        calls.append((profile_id, cue))
+        return _body()
+
+    run_funnel(
+        StubSurface(),
+        _probe_set(_probe("p1", "q1")),
+        config=FunnelConfig(profile_id="p9"),
+        confirm=confirm,
+    )
+    assert calls == [("p9", "q1")]
+
+
+def test_confirm_skips_unprocessed_probes() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def confirm(profile_id: str, cue: str) -> dict[str, Any]:
+        calls.append((profile_id, cue))
+        return _body()
+
+    probes = (
+        _probe("p0", "q0", kind="honest_empty", family=()),
+        _probe("p1", "q1"),
+    )
+    report = run_funnel(StubSurface(), _probe_set(*probes), config=FunnelConfig(), confirm=confirm)
+    assert calls == [("default", "q1")]
+    assert report.confirmations == 1
+
+
+def test_funnel_skips_honest_empty_probes() -> None:
+    probes = (
+        _probe("p0", "q0", kind="honest_empty", family=()),
+        _probe("p1", "q1"),
+    )
+    report = run_funnel(StubSurface(), _probe_set(*probes), config=FunnelConfig())
+    assert [p.qid for p in report.probes] == ["p1"]
+
+
+def test_funnel_skips_honest_empty_probe_with_nonempty_family() -> None:
+    probes = (_probe("p0", "q0", kind="honest_empty", family=(("c1", "h1"),)),)
+    surface = StubSurface()
+    report = run_funnel(surface, _probe_set(*probes), config=FunnelConfig())
+    assert report.probes == ()
+    assert surface.explain_calls == []
+
+
+@pytest.mark.parametrize("kind", ["positive", "miss_seed"])
+def test_funnel_skips_non_honest_probe_with_empty_family(kind: str) -> None:
+    probes = (_probe("p0", "q0", kind=kind, family=()),)
+    surface = StubSurface()
+    report = run_funnel(surface, _probe_set(*probes), config=FunnelConfig())
+    assert report.probes == ()
+    assert surface.explain_calls == []
+
+
+def test_funnel_skips_probes_without_family_or_unknown_kind() -> None:
+    probes = (
+        _probe("p0", "q0", family=()),
+        _probe("p1", "q1", kind="other"),
+        _probe("p2", "q2", kind="miss_seed"),
+    )
+    surface = StubSurface()
+    report = run_funnel(surface, _probe_set(*probes), config=FunnelConfig())
+    assert [p.qid for p in report.probes] == ["p2"]
+    assert len(surface.explain_calls) == 1
+
+
+def test_funnel_preserves_entry_order_and_probe_metadata() -> None:
+    probes = (
+        _probe("p2", "q2", kind="miss_seed", stratum="hard", family=(("c7", "h7"),)),
+        _probe("p1", "q1", kind="positive", stratum="easy", family=(("c1", "h1"), ("c2", "h2"))),
+    )
+    surface = StubSurface()
+    report = run_funnel(surface, _probe_set(*probes), config=FunnelConfig())
+    assert [p.qid for p in report.probes] == ["p2", "p1"]
+    assert [p.kind for p in report.probes] == ["miss_seed", "positive"]
+    assert [p.stratum for p in report.probes] == ["hard", "easy"]
+    assert report.probes[1].family_ids == ("c1", "c2")
+    assert report.probes[1].family_hashes == ("h1", "h2")
+    assert [call["query"] for call in surface.explain_calls] == ["q2", "q1"]
+
+
+def test_target_uses_best_ranked_family_candidate() -> None:
+    candidates = (
+        _candidate("outsider", rank=1),
+        _candidate("c1", rank=3, kind="chunk"),
+        _candidate("c1", rank=2, kind="graph"),
+    )
+    surface = StubSurface(explain=lambda **_: _view(candidates=candidates))
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    target = report.probes[0].stage.target
+    assert target is not None and target.id == "c1" and target.rank == 2 and target.kind == "graph"
+
+
+def test_target_none_when_no_family_candidate() -> None:
+    surface = StubSurface(explain=lambda **_: _view(candidates=(_candidate("other", rank=1),)))
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    assert report.probes[0].stage.target is None
+
+
+def test_funnel_reads_only_pinned_probe_fields() -> None:
+    ps = _StrictProbeSet(
+        entries=(
+            _StrictProbe(
+                qid="p1",
+                cue="q1",
+                kind="positive",
+                stratum="s1",
+                family=(_StrictMember("c1", "h1"),),
+                presence=_StrictPresence(True),
+                competitor={"chunk_id": "c9", "reason": "x"},
+            ),
+        ),
+        phase="tune",
+        frozen_sha256="b" * 64,
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(candidates=(_candidate("c1"),)),
+        recall=lambda **_: _body(
+            (
+                {"id": "c1", "kind": "chunk", "text": "x"},
+                {"id": "c2", "kind": "chunk", "text": "z"},
+            )
+        ),
+    )
+    report = run_funnel(surface, ps, config=FunnelConfig())  # type: ignore[arg-type]
+    assert report.probe_set_digest == ps.frozen_sha256
+    assert report.probe_set_phase == "tune"
+    assert report.probes[0].stage.signed_competitor == "c9"
+    assert report.probes[0].stage.competitor == "c2"
+
+
+def test_funnel_report_is_json_serializable() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            candidates=(_candidate("c1"),),
+            windows=(_window(present=True, member_similarity=0.8),),
+        ),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    serialized = json.dumps(report.to_dict(), allow_nan=False)
+    decoded = json.loads(serialized)
+    assert decoded["schema"] == "mnemoseed.funnel/1"
+    assert decoded["schema"] == FUNNEL_SCHEMA
+    assert sorted(decoded["config"]) == [
+        "budget_tokens",
+        "min_similarity",
+        "profile_id",
+        "top_k",
+        "vector_top_k",
+        "window_multiples",
+    ]
+    assert decoded["config"]["window_multiples"] == [1, 2, 4]
+    assert report.to_dict()["config"] == dataclasses.asdict(FunnelConfig())
+    assert report.to_dict() == dataclasses.asdict(report)
+
+
+def test_funnel_report_defaults_and_field_sets() -> None:
+    report = FunnelReport()
+    assert report.schema == FUNNEL_SCHEMA
+    assert report.stop_rule == "continue"
+    assert report.probe_set_digest == "" and report.probe_set_phase == ""
+    assert report.probes == () and report.fates == {}
+    assert report.dominant_loss is None and report.confirmations == 0
+    assert dataclasses.fields(FunnelConfig) and (
+        [field.name for field in dataclasses.fields(FunnelConfig)]
+        == [
+            "profile_id",
+            "top_k",
+            "budget_tokens",
+            "vector_top_k",
+            "min_similarity",
+            "window_multiples",
+        ]
+    )
+
+
+def test_funnel_runs_are_deterministic() -> None:
+    probes = (_probe("p1", "q1"), _probe("p2", "q2", kind="miss_seed"))
+    first = run_funnel(StubSurface(), _probe_set(*probes), config=FunnelConfig())
+    second = run_funnel(StubSurface(), _probe_set(*probes), config=FunnelConfig())
+    assert first.to_dict() == second.to_dict()
+
+
+def test_funnel_module_has_no_product_imports() -> None:
+    tree = ast.parse(_FUNNEL_PATH.read_text(encoding="utf-8"), filename=str(_FUNNEL_PATH))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module is not None
+            if node.module == "__future__":
+                assert [alias.name for alias in node.names] == ["annotations"]
+                assert node.level == 0
+            imported.add(node.module)
+    assert imported <= _ALLOWED_STDLIB | _ALLOWED_EVAL_MODULES
+    assert not any(
+        module.startswith("mnemoseed_local") and module not in _ALLOWED_EVAL_MODULES for module in imported
+    )
+    assert "__future__" in imported
+
+
+def test_funnel_import_names_are_pinned() -> None:
+    tree = ast.parse(_FUNNEL_PATH.read_text(encoding="utf-8"), filename=str(_FUNNEL_PATH))
+    names: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("mnemoseed_local"):
+            names.setdefault(node.module, set()).update(alias.name for alias in node.names)
+    assert names == {
+        "mnemoseed_local.eval.recall_coverage": {"_classify_fate"},
+        "mnemoseed_local.eval.realcorpus_recall.manifest": {"InvalidRun"},
+        "mnemoseed_local.eval.realcorpus_recall.normalize": {"text_sha256"},
+        "mnemoseed_local.eval.realcorpus_recall.probes": {"ProbeSet", "probe_set_digest"},
+    }
+
+
+def test_funnel_reads_ast_matches_protocol() -> None:
+    spy = SpySurface()
+    probes = (_probe("p1", "q1"), _probe("p2", "q2"))
+    run_funnel(spy, _probe_set(*probes), config=FunnelConfig())  # type: ignore[arg-type]
+    assert spy.calls.count("explain") == len(probes)
+    assert spy.calls.count("recall") == len(probes)
+    assert set(spy.calls) - {"neutral", "explain", "recall"} == set()
+
+
+def test_funnel_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("funnel performed I/O")
+
+    monkeypatch.setattr(builtins, "open", forbidden)
+    monkeypatch.setattr(io, "open", forbidden)
+    monkeypatch.setattr(os, "open", forbidden)
+    monkeypatch.setattr(pathlib.Path, "open", forbidden)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", forbidden)
+    monkeypatch.setattr(pathlib.Path, "read_text", forbidden)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", forbidden)
+    monkeypatch.setattr(pathlib.Path, "write_text", forbidden)
+    monkeypatch.setattr(socket, "socket", forbidden)
+    report = run_funnel(StubSurface(), _probe_set(_probe()), config=FunnelConfig())
+    assert [p.qid for p in report.probes] == ["p1"]
