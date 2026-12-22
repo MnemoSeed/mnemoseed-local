@@ -464,6 +464,73 @@ def test_memory_neutral_property(tmp_path: Path) -> None:
             asyncio.run(stores.close())
 
 
+def _audit_details(home: Path, action: str) -> list[dict[str, Any]]:
+    conn = sqlite3.connect(f"file:{home / 'meta.db'}?mode=ro", uri=True)
+    try:
+        rows = conn.execute("SELECT detail FROM audit_log WHERE action = ? ORDER BY id", (action,)).fetchall()
+    finally:
+        conn.close()
+    return [json.loads(row[0]) for row in rows]
+
+
+def test_neutral_boot_suppresses_startup_role_audit_and_stays_stable(tmp_path: Path) -> None:
+    home = _build_home(tmp_path)
+    cred = credential_path(home)
+    cred_before = cred.read_bytes()
+    with _open_app(home, neutral=True) as (app, _client):
+        assert app.state.role_router.roles() == ("dream",)
+        assert app.state.role_router.resolve("dream").info.name == "stub"
+        assert app.state.dream_readiness.refresh() is True
+        readiness = app.state.dream_readiness.status()
+        assert readiness["driver"] == "stub" and readiness["model"] == "stub"
+    assert _audit_details(home, "llm_role_configured") == []
+    assert len(_audit_details(home, "config_import")) == 1
+    assert cred.read_bytes() == cred_before
+    settle = writable_state_digest(home)
+    with _open_app(home, neutral=True) as (app, _client):
+        assert app.state.role_router.resolve("dream").info.name == "stub"
+    after = writable_state_digest(home)
+    assert after.digest == settle.digest
+    assert _audit_details(home, "llm_role_configured") == []
+    assert len(_audit_details(home, "config_import")) == 1
+    assert cred.read_bytes() == cred_before
+    conn = sqlite3.connect(f"file:{home / 'meta.db'}?mode=ro", uri=True)
+    try:
+        rows = conn.execute("SELECT COUNT(*) FROM config WHERE key = 'capture.idle_flush_sec'").fetchall()
+    finally:
+        conn.close()
+    assert rows and rows[0][0] >= 1
+
+
+def test_default_boot_audits_role_configured_and_matches_neutral_resolution(
+    tmp_path: Path,
+) -> None:
+    fixture = _build_home(tmp_path)
+    homes = {
+        "default": (FIXTURE.fresh_copy(fixture, tmp_path / "default"), None),
+        "explicit_false": (FIXTURE.fresh_copy(fixture, tmp_path / "false"), False),
+        "neutral": (FIXTURE.fresh_copy(fixture, tmp_path / "neutral"), True),
+    }
+    observations: dict[str, tuple[Any, Any, bool, dict[str, Any]]] = {}
+    for name, (home, neutral) in homes.items():
+        with _open_app(home, neutral=neutral) as (app, _client):
+            driver = app.state.role_router.resolve("dream")
+            ready = app.state.dream_readiness.refresh()
+            status = app.state.dream_readiness.status()
+            observations[name] = (
+                driver.info,
+                driver.check(),
+                ready,
+                {key: status[key] for key in ("ready", "driver", "model", "detail")},
+            )
+    assert observations["neutral"] == observations["default"] == observations["explicit_false"]
+    for name in ("default", "explicit_false"):
+        details = _audit_details(homes[name][0], "llm_role_configured")
+        assert details and any(detail.get("role") == "dream" for detail in details)
+    assert _audit_details(homes["neutral"][0], "llm_role_configured") == []
+    assert observations["neutral"][2] is True
+
+
 def test_no_write_graph_proxy_is_transparent(tmp_path: Path) -> None:
     from mnemoseed_local.daemon.memory import _NoWriteGraphStore
 
