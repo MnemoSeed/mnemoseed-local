@@ -849,7 +849,12 @@ def _audit_extract_failure(meta: Any, failure: ExtractFailure) -> None:
 
 
 def _build_capture(
-    stores: Stores, config: Config, configwrite: ConfigWriteService, secret_store: SecretStore
+    stores: Stores,
+    config: Config,
+    configwrite: ConfigWriteService,
+    secret_store: SecretStore,
+    *,
+    neutral: bool = False,
 ) -> tuple[
     WritingPipeline,
     DreamTrigger,
@@ -893,7 +898,7 @@ def _build_capture(
         )
     router = RoleRouter(
         routes=config.llm,
-        audit=stores.meta,
+        audit=None if neutral else stores.meta,
         generation=configwrite.generation_for,
         secrets=secret_store,
     )
@@ -1181,7 +1186,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         deferred_resumes,
         app.state.score_pool,
         app.state.dream_readiness,
-    ) = _build_capture(stores, config, app.state.configwrite, app.state.secret_store)
+    ) = _build_capture(stores, config, app.state.configwrite, app.state.secret_store, neutral=neutral)
     app.state.segmenter = TurnSegmenter(app.state.capture)
     app.state.ingest_queue = IngestQueue(stores.meta)
     app.state.drain = queue_drain_fn(app.state.ingest_queue, app.state.capture)
