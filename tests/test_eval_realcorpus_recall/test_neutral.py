@@ -510,6 +510,210 @@ def test_restore_work_home_refuses_existing_target(tmp_path: Path) -> None:
         _neutral_app().restore_work_home(snapshot_copy, temp_root, index=1)
 
 
+def _storage_fields(root: Path) -> dict[str, str]:
+    return {
+        "vector_uri": (root / "chunks.lance").as_posix(),
+        "vector_instance_uri": (root / "extra.lance").as_posix(),
+        "graph_path": (root / "graph.db").as_posix(),
+        "isolated_path": (root / "isolated.db").as_posix(),
+        "meta_path": (root / "meta.db").as_posix(),
+        "model_dir": (root / "models" / "bge-m3").as_posix(),
+    }
+
+
+def _config_text_from(fields: dict[str, str]) -> str:
+    return (
+        'preset = "embedded"\n'
+        "[storage.vector]\n"
+        f"uri = {json.dumps(fields['vector_uri'])}\n"
+        "dimensions = 64\n"
+        "[storage.vector.instances.extra]\n"
+        f"uri = {json.dumps(fields['vector_instance_uri'])}\n"
+        "[storage.graph]\n"
+        f"path = {json.dumps(fields['graph_path'])}\n"
+        "[storage.graph.instances.isolated]\n"
+        f"path = {json.dumps(fields['isolated_path'])}\n"
+        "[storage.meta]\n"
+        f"path = {json.dumps(fields['meta_path'])}\n"
+        "[storage.embed]\n"
+        'driver = "synthetic"\n'
+        "dimension = 64\n"
+        f"model_dir = {json.dumps(fields['model_dir'])}\n"
+    )
+
+
+def _snapshot_tree(root: Path) -> dict[Path, bytes]:
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def test_restore_work_home_rebases_snapshot_paths_to_work_home(tmp_path: Path) -> None:
+    import tomllib
+
+    snapshot_copy = tmp_path / "snapshot"
+    snapshot_copy.mkdir()
+    config = snapshot_copy / "config.toml"
+    config.write_text(_config_text_from(_storage_fields(snapshot_copy)), encoding="utf-8")
+    (snapshot_copy / "graph.db").write_bytes(b"snapshot-graph")
+    before = _snapshot_tree(snapshot_copy)
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    home = _neutral_app().restore_work_home(snapshot_copy, temp_root, index=1)
+    parsed = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    vector = parsed["storage"]["vector"]
+    graph = parsed["storage"]["graph"]
+    assert Path(vector["uri"]) == home / "chunks.lance"
+    assert Path(vector["instances"]["extra"]["uri"]) == home / "extra.lance"
+    assert Path(graph["path"]) == home / "graph.db"
+    assert Path(graph["instances"]["isolated"]["path"]) == home / "isolated.db"
+    assert Path(parsed["storage"]["meta"]["path"]) == home / "meta.db"
+    assert Path(parsed["storage"]["embed"]["model_dir"]) == home / "models" / "bge-m3"
+    loaded = config_module.load_config(home / "config.toml")
+    assert Path(loaded.layer_instances("vector")["main"].params["uri"]) == home / "chunks.lance"
+    assert Path(loaded.layer_instances("vector")["extra"].params["uri"]) == home / "extra.lance"
+    assert Path(loaded.layer_instances("graph")["main"].params["path"]) == home / "graph.db"
+    assert Path(loaded.layer_instances("graph")["isolated"].params["path"]) == home / "isolated.db"
+    assert _snapshot_tree(snapshot_copy) == before
+
+
+def test_restore_work_home_rejects_unsafe_config_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    snapshot_probe = tmp_path / "snapshot-probe"
+    snapshot_probe.mkdir()
+    bad_overrides = [
+        {"vector_uri": (outside / "chunks.lance").as_posix()},
+        {"vector_instance_uri": (outside / "extra.lance").as_posix()},
+        {"graph_path": (outside / "graph.db").as_posix()},
+        {"isolated_path": (outside / "isolated.db").as_posix()},
+        {"meta_path": (outside / "meta.db").as_posix()},
+        {"model_dir": (outside / "models" / "bge-m3").as_posix()},
+        {"model_dir": (snapshot_probe / "other" / "model").as_posix()},
+        {"graph_path": "../outside.db"},
+        {"vector_uri": "../outside.lance"},
+        {"vector_instance_uri": "../extra.lance"},
+        {"model_dir": "other-model"},
+        {"model_dir": "../models"},
+    ]
+    launches: list[object] = []
+
+    def fail_launch(*args: object, **kwargs: object) -> object:
+        launches.append((args, kwargs))
+        pytest.fail("daemon launched for unsafe config")
+
+    monkeypatch.setattr(isolation, "launch_daemon", fail_launch)
+    for index, override in enumerate(bad_overrides):
+        snapshot_copy = tmp_path / f"snapshot-{index}"
+        snapshot_copy.mkdir()
+        fields = _storage_fields(snapshot_copy)
+        fields.update(override)
+        config = snapshot_copy / "config.toml"
+        config.write_text(_config_text_from(fields), encoding="utf-8")
+        before = config.read_bytes()
+        temp_root = tmp_path / f"temp-{index}"
+        temp_root.mkdir()
+        with pytest.raises(InvalidRun):
+            _neutral_app().replay_home(snapshot_copy, temp_root, index=1, probes=(), baseline_sha256="b" * 64)
+        assert config.read_bytes() == before
+    assert not launches
+
+
+def test_restore_work_home_refuses_links_before_copy(tmp_path: Path) -> None:
+    snapshot_copy = tmp_path / "snapshot"
+    snapshot_copy.mkdir()
+    (snapshot_copy / "config.toml").write_text('preset = "embedded"\n', encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(snapshot_copy / "linked"))
+    else:
+        (snapshot_copy / "linked").symlink_to(outside, target_is_directory=True)
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    with pytest.raises(InvalidRun):
+        _neutral_app().restore_work_home(snapshot_copy, temp_root, index=1)
+    assert not (temp_root / "replay-1").exists()
+
+
+def test_restore_work_home_refuses_hardlinks_before_copy(tmp_path: Path) -> None:
+    snapshot_copy = tmp_path / "snapshot"
+    snapshot_copy.mkdir()
+    (snapshot_copy / "config.toml").write_text('preset = "embedded"\n', encoding="utf-8")
+    outside_file = tmp_path / "outside.bin"
+    outside_file.write_bytes(b"outside")
+    os.link(outside_file, snapshot_copy / "linked.bin")
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    with pytest.raises(InvalidRun):
+        _neutral_app().restore_work_home(snapshot_copy, temp_root, index=1)
+    assert not (temp_root / "replay-1").exists()
+    assert outside_file.read_bytes() == b"outside"
+
+
+def test_restore_work_home_keeps_valid_relative_config_unchanged(tmp_path: Path) -> None:
+    import tomllib
+
+    snapshot_copy = tmp_path / "snapshot"
+    snapshot_copy.mkdir()
+    fields = {
+        "vector_uri": "chunks.lance",
+        "vector_instance_uri": "extra.lance",
+        "graph_path": "graph.db",
+        "isolated_path": "isolated.db",
+        "meta_path": "meta.db",
+        "model_dir": "models/bge-m3",
+    }
+    config = snapshot_copy / "config.toml"
+    config.write_bytes(_config_text_from(fields).encode("utf-8"))
+    before = config.read_bytes()
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    home = _neutral_app().restore_work_home(snapshot_copy, temp_root, index=1)
+    assert (home / "config.toml").read_bytes() == before
+    assert config.read_bytes() == before
+    parsed = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    assert parsed["storage"]["vector"]["uri"] == "chunks.lance"
+    assert parsed["storage"]["graph"]["instances"]["isolated"]["path"] == "isolated.db"
+    assert parsed["storage"]["embed"]["model_dir"] == "models/bge-m3"
+
+
+def test_restore_work_home_accepts_missing_config(tmp_path: Path) -> None:
+    snapshot_copy = tmp_path / "snapshot"
+    snapshot_copy.mkdir()
+    (snapshot_copy / "meta.db").write_bytes(b"meta")
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    home = _neutral_app().restore_work_home(snapshot_copy, temp_root, index=1)
+    assert home.is_dir()
+    assert not (home / "config.toml").exists()
+    assert (home / "meta.db").read_bytes() == b"meta"
+    assert (snapshot_copy / "meta.db").read_bytes() == b"meta"
+
+
+def test_restore_work_home_relocates_live_alias_into_work_home(tmp_path: Path) -> None:
+    import tomllib
+
+    snapshot_copy = tmp_path / "snapshot"
+    snapshot_copy.mkdir()
+    fields = _storage_fields(snapshot_copy)
+    live_root = (Path.home() / ".mnemoseed-local").as_posix()
+    fields["graph_path"] = "~/.mnemoseed-local/graph.db"
+    fields["isolated_path"] = f"{live_root}/isolated.db"
+    (snapshot_copy / "config.toml").write_text(_config_text_from(fields), encoding="utf-8")
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    home = _neutral_app().restore_work_home(snapshot_copy, temp_root, index=1)
+    parsed = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    assert Path(parsed["storage"]["graph"]["path"]) == home / "graph.db"
+    assert Path(parsed["storage"]["graph"]["instances"]["isolated"]["path"]) == home / "isolated.db"
+    text = (home / "config.toml").read_text(encoding="utf-8")
+    assert "~/.mnemoseed-local" not in text
+    assert live_root not in text
+
+
 def test_warm_up_home_returns_healthz_and_digest_a(tmp_path: Path) -> None:
     home = _ready_home(tmp_path)
     warm = _neutral_app().warm_up_home(home, timeout_s=60.0)

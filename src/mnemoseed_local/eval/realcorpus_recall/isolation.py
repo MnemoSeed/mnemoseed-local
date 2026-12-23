@@ -224,7 +224,14 @@ def _relative_parts(path: Path, base: Path) -> tuple[str, ...] | None:
         return None
 
 
-def _resolve_config_value(value: Any, field: str, home: Path, lives: tuple[Path, ...]) -> str | None:
+def _resolve_config_value(
+    value: Any,
+    field: str,
+    home: Path,
+    lives: tuple[Path, ...],
+    *,
+    allow_relative: bool = False,
+) -> str | None:
     if not isinstance(value, str) or not value:
         raise InvalidRun("invalid config path value")
     marker = value.find("://")
@@ -250,7 +257,7 @@ def _resolve_config_value(value: Any, field: str, home: Path, lives: tuple[Path,
         absolute = value.startswith("/") if os.name != "nt" else False
     _checked_parts(rest if drive else value)
     if not absolute:
-        if field != "path":
+        if field != "path" and not allow_relative:
             raise InvalidRun("relative config path")
         _config_target(home / value, field, home)
         return None
@@ -529,7 +536,7 @@ def stop_daemon(handle: DaemonHandle, *, graceful: bool = False) -> None:
         raise InvalidRun(f"daemon did not stop cleanly: exit code {code}")
 
 
-def pin_home_in_config(home: Path, *, live_home: Path | None = None) -> None:
+def pin_home_in_config(home: Path, *, live_home: Path | None = None, allow_relative: bool = False) -> None:
     home_abs = Path(_validate_spelling(home))
     roots = _live_roots(live_home)
     lives = tuple(
@@ -574,7 +581,7 @@ def pin_home_in_config(home: Path, *, live_home: Path | None = None) -> None:
         raise InvalidRun(f"invalid config: {exc}") from exc
     changed = False
     for table, field in _storage_path_entries(raw):
-        resolved = _resolve_config_value(table[field], field, home_abs, lives)
+        resolved = _resolve_config_value(table[field], field, home_abs, lives, allow_relative=allow_relative)
         if resolved is not None:
             table[field] = resolved
             changed = True
@@ -586,7 +593,10 @@ def pin_home_in_config(home: Path, *, live_home: Path | None = None) -> None:
     except tomllib.TOMLDecodeError as exc:
         raise InvalidRun(f"invalid pinned config: {exc}") from exc
     for table, field in _storage_path_entries(new_raw):
-        if _resolve_config_value(table[field], field, home_abs, lives) is not None:
+        if (
+            _resolve_config_value(table[field], field, home_abs, lives, allow_relative=allow_relative)
+            is not None
+        ):
             raise InvalidRun("live home alias remains in config")
     try:
         config.write_text(new_text, encoding="utf-8")

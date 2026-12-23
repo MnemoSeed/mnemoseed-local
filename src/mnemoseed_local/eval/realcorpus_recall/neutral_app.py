@@ -266,6 +266,7 @@ class HomeReplay:
 
 def restore_work_home(snapshot_copy: Path, temp_root: Path, *, index: int) -> Path:
     isolation.validate_temp_root(temp_root, snapshot_copy)
+    isolation.validate_source(snapshot_copy)
     target = Path(temp_root) / f"replay-{index}"
     if target.exists():
         raise InvalidRun(f"replay home exists: {target}")
@@ -273,6 +274,7 @@ def restore_work_home(snapshot_copy: Path, temp_root: Path, *, index: int) -> Pa
         shutil.copytree(snapshot_copy, target, copy_function=shutil.copy2)
     except OSError as exc:
         raise InvalidRun(f"cannot restore replay home: {exc}") from exc
+    isolation.pin_home_in_config(target, live_home=snapshot_copy, allow_relative=True)
     return target
 
 
