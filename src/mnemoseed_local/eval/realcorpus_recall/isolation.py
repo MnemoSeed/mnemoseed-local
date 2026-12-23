@@ -431,7 +431,7 @@ def launch_daemon(
     creationflags = 0
     start_new_session = False
     if new_process_group:
-        if os.name == "nt":
+        if sys.platform == "win32":
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             start_new_session = True
@@ -515,7 +515,7 @@ def stop_daemon(handle: DaemonHandle, *, graceful: bool = False) -> None:
             handle.process.kill()
             handle.process.wait(timeout=10.0)
         return
-    if os.name == "nt":
+    if sys.platform == "win32":
         if not handle.process_group:
             raise InvalidRun("graceful stop requires an owned process group")
         handle.process.send_signal(signal.CTRL_BREAK_EVENT)
