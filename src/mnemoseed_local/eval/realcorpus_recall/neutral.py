@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mnemoseed_local.decay.rebuild import PIN_REBUILD_MARKER_KEY as PIN_MARKER_KEY
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 
 DIGEST_SCHEMA = "MNEMOSEED-WRITABLE-STATE/1"
@@ -265,3 +266,298 @@ def writable_state_digest(home: Path) -> DigestReport:
 
 def _line(tag: str, rel: str, payload: bytes = b"") -> bytes:
     return tag.encode("ascii") + lp(rel) + payload
+
+
+# ------------------------------------------------------------ readiness gate
+
+
+def _driver_basenames() -> tuple[str, str, str]:
+    from mnemoseed_local.storage.drivers import bge_m3_onnx
+
+    return (
+        Path(bge_m3_onnx._ENCODER_MODEL).name,
+        Path(bge_m3_onnx._ENCODER_TOKENIZER).name,
+        Path(bge_m3_onnx._SPARSE_PROJECTION).name,
+    )
+
+
+MODEL_FILE_NAMES: tuple[str, str, str] = _driver_basenames()
+_LOOP_STATE_NAMES = (
+    "decay",
+    "decay_task",
+    "scheduler",
+    "scheduler_task",
+    "idle_flush",
+    "idle_flush_task",
+    "maintenance_loop",
+    "maintenance_task",
+)
+_VECTOR_SCHEMA_SCORE_SPLIT = 2
+_SEED_COMPLETE = "complete"
+READINESS_REMEDIATION = (
+    "copy the tree to a scratch work home, boot the default daemon once on the scratch copy "
+    "and stop it cleanly, re-run the readiness check, then take digest A on the repaired copy"
+)
+_REMEDIATION = READINESS_REMEDIATION
+
+
+@dataclass(frozen=True)
+class ReadyReport:
+    checks: tuple[str, ...]
+    model_driver: str
+
+
+def _refuse(check: str, detail: str) -> InvalidRun:
+    return InvalidRun(f"neutral readiness: {check}: {detail} — {_REMEDIATION}")
+
+
+def _model_file_complete(dest: Path) -> bool:
+    try:
+        info = os.lstat(dest)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        return False
+    partial = dest.with_name(dest.name + ".partial")
+    complete = dest.with_name(dest.name + ".complete")
+    if complete.exists():
+        try:
+            return complete.read_text(encoding="utf-8").strip() == str(dest.stat().st_size)
+        except OSError:
+            return False
+    return not partial.exists()
+
+
+def _model_files_complete(model_dir: Path) -> bool:
+    return all(_model_file_complete(model_dir / name) for name in MODEL_FILE_NAMES)
+
+
+def _layer_params(config: Any, layer: str) -> dict[str, Any]:
+    instances = config.layer_instances(layer)
+    spec = instances.get("main") if isinstance(instances, dict) else None
+    params = getattr(spec, "params", None)
+    if not isinstance(params, dict):
+        raise InvalidRun(f"neutral readiness: config: {layer} layer has no main instance parameters")
+    return params
+
+
+def _vector_uri(config: Any) -> Path:
+    value = _layer_params(config, "vector").get("uri")
+    if value is None:
+        from mnemoseed_local import config as config_module
+
+        return config_module.CONFIG_DIR / "chunks.lance"
+    if not isinstance(value, str | os.PathLike):
+        raise InvalidRun("neutral readiness: config: vector uri is not a path")
+    return Path(os.path.expanduser(str(value)))
+
+
+def _model_dir(config: Any) -> Path:
+    value = _layer_params(config, "embed").get("model_dir")
+    if value is None:
+        from mnemoseed_local import config as config_module
+
+        return config_module.CONFIG_DIR / "models" / "bge-m3"
+    if not isinstance(value, str | os.PathLike):
+        raise InvalidRun("neutral readiness: config: embed model_dir is not a path")
+    return Path(os.path.expanduser(str(value)))
+
+
+def _check_r1(app_state: Any) -> None:
+    if getattr(app_state, "neutral", None) is not True:
+        raise _refuse("R1 mode", "app.state.neutral is not True")
+    memory = getattr(app_state, "memory", None)
+    if getattr(memory, "neutral", None) is not True:
+        raise _refuse("R1 memory", "app.state.memory.neutral is not True")
+    present = [name for name in _LOOP_STATE_NAMES if getattr(app_state, name, None) is not None]
+    if present:
+        raise _refuse("R1 loops", f"loop state present: {', '.join(present)}")
+    worker = getattr(app_state, "dream_worker", None)
+    if getattr(worker, "started", True) is not False:
+        raise _refuse("R1 dream worker", "dream_worker.started is not False")
+    stores = getattr(app_state, "stores", None)
+    score_store = getattr(stores, "score_store", None)
+    if score_store is None:
+        raise _refuse("R1 score store", "stores.score_store is absent")
+    _check_score_tables(score_store)
+    info = getattr(getattr(stores, "embed", None), "info", None)
+    if getattr(info, "name", None) == "bge_m3_onnx":
+        config = getattr(app_state, "config", None)
+        if config is None:
+            raise _refuse("R1 model files", "app.state.config is absent")
+        model_dir = _model_dir(config)
+        if not _model_files_complete(model_dir):
+            raise _refuse("R1 model files", f"bge_m3_onnx model files incomplete in {model_dir}")
+
+
+def _check_score_tables(score_store: Any) -> None:
+    path = getattr(score_store, "path", None)
+    if path is None:
+        raise _refuse("R1 score store", "stores.score_store exposes no path")
+    _check_score_tables_path(Path(path))
+
+
+def _check_r2(app_state: Any) -> None:
+    stores = app_state.stores
+    seed_state = getattr(stores.score_store, "seed_state", None)
+    if seed_state != _SEED_COMPLETE:
+        raise _refuse("R2 seed_state", f"seed_state is {seed_state!r}")
+    config = getattr(app_state, "config", None)
+    if config is None:
+        raise _refuse("R2 marker", "app.state.config is absent")
+    from mnemoseed_local.storage.version_gate import read_marker
+
+    marker = read_marker(_vector_uri(config))
+    if marker is None:
+        raise _refuse("R2 marker", "the storage marker is absent")
+    if marker.vector_schema_version != _VECTOR_SCHEMA_SCORE_SPLIT:
+        raise _refuse("R2 marker", f"vector_schema_version is {marker.vector_schema_version}")
+    dataset_id = stores.score_store.dataset_id()
+    if dataset_id is None:
+        raise _refuse("R2 pairing", "scores.db carries no dataset_id")
+    if dataset_id != marker.dataset_id:
+        raise _refuse("R2 pairing", "scores.db dataset_id differs from the marker's")
+
+
+def _check_r3(app_state: Any) -> None:
+    if app_state.stores.meta.get_config(PIN_MARKER_KEY) is None:
+        raise _refuse("R3 pin rebuild", f"{PIN_MARKER_KEY} is absent")
+
+
+def _check_r4(app_state: Any) -> None:
+    pending = app_state.stores.meta.ingest_pending()
+    if tuple(pending) != ():
+        raise _refuse("R4 ingest", f"{len(tuple(pending))} pending ingest rows")
+
+
+def assert_neutral_ready(app_state: Any) -> ReadyReport:
+    _check_r1(app_state)
+    _check_r2(app_state)
+    _check_r3(app_state)
+    _check_r4(app_state)
+    return ReadyReport(
+        checks=("R1", "R2", "R3", "R4"),
+        model_driver=str(getattr(app_state.stores.embed.info, "name", "")),
+    )
+
+
+# ---------------------------------------------------------------- replay proof
+
+
+@dataclass(frozen=True)
+class ProofReport:
+    schema: str
+    digest_a: str
+    digest_b: str
+    coverage_sha256: str
+    probes: int
+    equal: bool
+    changed: tuple[tuple[str, str, str], ...]
+
+
+PROOF_SCHEMA = "mnemoseed.neutral-proof/1"
+
+
+def run_replay_proof(
+    home: Path,
+    probes: Sequence[tuple[str, str]],
+    *,
+    credential: str | None = None,
+) -> ProofReport:
+    from mnemoseed_local.eval.realcorpus_recall import neutral_app
+
+    resolved = Path(home)
+    with neutral_app.open_neutral_app(resolved, credential=credential):
+        pass
+    digest_a = writable_state_digest(resolved)
+    with neutral_app.open_neutral_app(resolved, credential=credential) as surface:
+        for profile_id, query in probes:
+            surface.explain(profile_id=profile_id, query=query, family_ids=())
+            surface.recall(profile_id=profile_id, query=query)
+    digest_b = writable_state_digest(resolved)
+    return ProofReport(
+        schema=PROOF_SCHEMA,
+        digest_a=digest_a.digest,
+        digest_b=digest_b.digest,
+        coverage_sha256=digest_a.coverage_sha256,
+        probes=len(probes),
+        equal=digest_a.digest == digest_b.digest,
+        changed=digest_a.diff(digest_b),
+    )
+
+
+def _check_score_tables_path(path: Path) -> None:
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        raise _refuse("R1 score store", f"cannot open {path.name}: {exc}") from exc
+    try:
+        names = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('chunk_score', 'score_meta')"
+            ).fetchall()
+        }
+    except sqlite3.Error as exc:
+        raise _refuse("R1 score store", f"cannot read {path.name}: {exc}") from exc
+    finally:
+        conn.close()
+    missing = {"chunk_score", "score_meta"} - names
+    if missing:
+        raise _refuse("R1 score store", f"{path.name} lacks {', '.join(sorted(missing))}")
+
+
+def _score_meta_value(path: Path, key: str, check: str) -> str | None:
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        raise _refuse(check, f"cannot open {path.name}: {exc}") from exc
+    try:
+        row = conn.execute("SELECT value FROM score_meta WHERE key = ?", (key,)).fetchone()
+    except sqlite3.Error as exc:
+        raise _refuse(check, f"cannot read {path.name}: {exc}") from exc
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    value = row[0]
+    return value if isinstance(value, str) else str(value)
+
+
+def _check_pairing_path(path: Path, marker_dataset_id: str) -> None:
+    dataset_id = _score_meta_value(path, "dataset_id", "R2 pairing")
+    if not dataset_id:
+        raise _refuse("R2 pairing", "scores.db carries no dataset_id")
+    if dataset_id != marker_dataset_id:
+        raise _refuse("R2 pairing", "scores.db dataset_id differs from the marker's")
+
+
+def preflight_neutral_readiness(config_path: Path) -> None:
+    """Read-only startup preflight before product startup can write."""
+    from mnemoseed_local.config import ConfigError, load_config
+    from mnemoseed_local.storage.factory import score_db_path
+    from mnemoseed_local.storage.version_gate import StorageVersionError, read_marker
+
+    path = Path(config_path)
+    try:
+        config = load_config(path)
+    except (ConfigError, OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise _refuse("R1 config", f"cannot load {path.name}: {exc}") from exc
+    try:
+        score_path = Path(score_db_path(config))
+    except (InvalidRun, OSError, ValueError) as exc:
+        raise _refuse("R1 score store", str(exc)) from exc
+    _check_score_tables_path(score_path)
+    seed_state = _score_meta_value(score_path, "seed_state", "R2 seed_state")
+    if seed_state != _SEED_COMPLETE:
+        raise _refuse("R2 seed_state", f"seed_state is {seed_state!r}")
+    try:
+        marker = read_marker(_vector_uri(config))
+    except (StorageVersionError, InvalidRun, OSError, ValueError) as exc:
+        raise _refuse("R2 marker", str(exc)) from exc
+    if marker is None:
+        raise _refuse("R2 marker", "the storage marker is absent")
+    if marker.vector_schema_version != _VECTOR_SCHEMA_SCORE_SPLIT:
+        raise _refuse("R2 marker", f"vector_schema_version is {marker.vector_schema_version}")
+    _check_pairing_path(score_path, marker.dataset_id)
