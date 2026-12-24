@@ -1847,6 +1847,67 @@ def test_claim_invalid_witness_date_rejected_before_write(
     assert "spent under O-26" not in err
 
 
+def test_claim_unpadded_witness_date_rejected_before_write(
+    seam: Seam,
+    boot_stub: BootStub,
+    warm_stub: WarmStub,
+    replay_stub: ReplayStub,
+    guard_stub: GuardStub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import mnemoseed_local.eval.realcorpus_recall.probe_run as probe_run
+
+    seam.seed_claim_ready()
+    before = seam.live.read_bytes()
+    rc = probe_run.main(seam.args("claim", witness_date="2026-1-5"))
+    assert rc != 0
+    assert seam.live.read_bytes() == before
+    assert not seam.reports_dir.exists()
+    assert boot_stub.calls == 0
+    assert warm_stub.homes == []
+    assert replay_stub.calls == []
+    assert guard_stub.calls == []
+    err = capsys.readouterr().err
+    assert "error: witness date is not a calendar date: 2026-1-5" in err
+    assert "claim refused" not in err
+    assert "spent under O-26" not in err
+
+
+@pytest.mark.parametrize(
+    ("predecessor_mechanism", "expected"),
+    [
+        (
+            {"constants": {"weight": 1}, "module": "first_stage.py", "module_sha256": "7" * 64},
+            "calibrate predecessor mechanism.constants mismatch",
+        ),
+        (
+            {"constants": {}, "module": "first_stage.py", "module_sha256": "7" * 64},
+            "calibrate predecessor mechanism.module_sha256 mismatch",
+        ),
+    ],
+)
+def test_calibrate_rejects_non_inactive_predecessor_mechanism(
+    predecessor_mechanism: dict[str, Any],
+    expected: str,
+    seam: Seam,
+    monkeypatch: pytest.MonkeyPatch,
+    boot_stub: BootStub,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import mnemoseed_local.eval.realcorpus_recall.probe_run as probe_run
+
+    seam.init_genesis()
+    seam.seed_funnel()
+    predecessor = dict(seam.rows()[-1], mechanism=predecessor_mechanism)
+    monkeypatch.setattr(probe_run, "_ledger_rows_loose", lambda: [predecessor])
+    before = seam.live.read_bytes()
+    rc = probe_run.main(seam.args("calibrate"))
+    assert rc != 0
+    assert seam.live.read_bytes() == before
+    assert not any(row["phase"] == "calibration" for row in seam.rows())
+    assert expected in capsys.readouterr().err
+
+
 def test_guard_pass_receives_product_embedder(
     seam: Seam,
     monkeypatch: pytest.MonkeyPatch,
