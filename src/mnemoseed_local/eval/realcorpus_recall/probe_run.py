@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -76,6 +77,7 @@ _LEDGER_FIELDS = tuple(
     if field.name not in {"seq", "utc", "prev_sha256", "row_sha256"}
 )
 _MISSING = object()
+_WITNESS_DATE_SHAPE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 @dataclass(frozen=True)
@@ -604,6 +606,8 @@ def _failing_guards(report: GuardReport) -> list[str]:
 
 
 def _parse_date_value(value: str) -> str:
+    if _WITNESS_DATE_SHAPE.fullmatch(value) is None:
+        raise InvalidRun(f"witness date is not a calendar date: {value}")
     try:
         datetime.strptime(value, "%Y-%m-%d")
     except ValueError as exc:
