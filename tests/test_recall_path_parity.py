@@ -8,16 +8,19 @@ same rows a different way.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 
+import memory_support
 import pytest
 
 from mnemoseed_local.config import load_config
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-from mnemoseed_local.storage.factory import build_stores
+from mnemoseed_local.storage.factory import Stores, build_stores
 from mnemoseed_local.storage.ports import ChunkFilter, StorageError
 from mnemoseed_local.storage.version_gate import StorageVersionError
 
@@ -54,23 +57,25 @@ def _config(tmp_path: Path, *, path: str) -> Path:
     return cfg
 
 
+@contextlib.contextmanager
 def _boot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, path: str = "split"
-) -> tuple[object, MemoryService]:
+) -> Iterator[tuple[Stores, MemoryService]]:
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     config = load_config(_config(tmp_path, path=path))
     stores = build_stores(config)
-    service = MemoryService(stores, config)
-    return stores, service
+    with memory_support.closing_memory_service(stores, config) as service:
+        yield stores, service
 
 
 def test_the_boot_logs_the_read_path_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(logging.INFO, logger="mnemoseed_local.storage.factory"):
-        stores, _service = _boot(tmp_path, monkeypatch)
-
-    lines = [record.message for record in caplog.records if "recall read path" in record.getMessage()]
+    with (
+        caplog.at_level(logging.INFO, logger="mnemoseed_local.storage.factory"),
+        _boot(tmp_path, monkeypatch) as (stores, _service),
+    ):
+        lines = [record.message for record in caplog.records if "recall read path" in record.getMessage()]
     assert lines == ["recall read path: split"]
     assert stores.vector.inner.recall_path == "split"  # type: ignore[attr-defined]
 
@@ -88,31 +93,31 @@ def test_the_direct_scan_refuses_the_boot_naming_the_setting(
 
 
 def test_the_driver_counts_its_face_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    stores, _service = _boot(tmp_path, monkeypatch)
-    driver = stores.vector.inner  # type: ignore[attr-defined]
+    with _boot(tmp_path, monkeypatch) as (stores, _service):
+        driver = stores.vector.inner  # type: ignore[attr-defined]
 
-    assert driver.face_rebuilds == 1
+        assert driver.face_rebuilds == 1
 
 
 def test_the_exact_scan_serves_the_recall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One corpus, one query set, one read path."""
-    stores, service = _boot(tmp_path, monkeypatch)
-    for text in (
-        "we settled the AtlasDb indexing strategy after that long review",
-        "the AtlasDb ingestion queue drops duplicate turns before draining",
-        "lunch was noodles and a long walk afterwards",
-        "the vector kernel split moves scores into their own store",
-    ):
-        service.remember(profile_id=_PROFILE, text=text)
-    stores.vector.inner.select_recall_path("split")  # type: ignore[attr-defined]
+    with _boot(tmp_path, monkeypatch) as (stores, service):
+        for text in (
+            "we settled the AtlasDb indexing strategy after that long review",
+            "the AtlasDb ingestion queue drops duplicate turns before draining",
+            "lunch was noodles and a long walk afterwards",
+            "the vector kernel split moves scores into their own store",
+        ):
+            service.remember(profile_id=_PROFILE, text=text)
+        stores.vector.inner.select_recall_path("split")  # type: ignore[attr-defined]
 
-    served = [
-        [entry["id"] for entry in service.recall(profile_id=_PROFILE, query=query)["memory"]["entries"]]
-        for query in ("AtlasDb indexing strategy", "vector kernel scores store")
-    ]
+        served = [
+            [entry["id"] for entry in service.recall(profile_id=_PROFILE, query=query)["memory"]["entries"]]
+            for query in ("AtlasDb indexing strategy", "vector kernel scores store")
+        ]
 
-    assert all(served), "the exact scan must serve a query its corpus answers"
-    assert stores.recall_path == "split"
+        assert all(served), "the exact scan must serve a query its corpus answers"
+        assert stores.recall_path == "split"
 
 
 def test_the_status_surface_reports_the_read_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -225,3 +230,35 @@ def test_a_failed_build_backs_off_instead_of_retrying_every_read(
     with pytest.raises(StorageError, match="face"):
         driver.search([1.0] + [0.0] * 7, None, ChunkFilter(profile_id=_PROFILE), 5)
     assert attempts[0] == 2
+
+
+def test_the_exact_scan_closes_its_reinforcement_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = memory_support.reinforce_worker_threads()
+
+    test_the_exact_scan_serves_the_recall(tmp_path, monkeypatch)
+
+    assert memory_support.reinforce_worker_threads() - before == set(), (
+        "a reinforce-worker outlived the boot test"
+    )
+
+
+def test_the_exact_scan_closes_its_reinforcement_worker_when_it_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = memory_support.reinforce_worker_threads()
+    worker_at_failure: list[bool] = []
+
+    def explode(self: object, *args: object, **kwargs: object) -> object:
+        worker_at_failure.append(bool(memory_support.reinforce_worker_threads() - before))
+        raise RuntimeError("simulated failure after boot")
+
+    monkeypatch.setattr(MemoryService, "recall", explode)
+    with pytest.raises(RuntimeError, match="simulated failure after boot"):
+        test_the_exact_scan_serves_the_recall(tmp_path, monkeypatch)
+
+    assert worker_at_failure == [True], "the reinforcement worker must be enabled"
+    assert memory_support.reinforce_worker_threads() - before == set(), (
+        "a reinforce-worker outlived the failed boot test"
+    )
