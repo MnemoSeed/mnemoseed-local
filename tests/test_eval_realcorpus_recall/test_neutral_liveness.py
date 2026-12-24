@@ -26,9 +26,12 @@ from neutral_fixture import (
 )
 
 from mnemoseed_local import config as config_module
+from mnemoseed_local.capture.pool import PoolEventKind
 from mnemoseed_local.credential import credential_path
 from mnemoseed_local.daemon.app import create_app
+from mnemoseed_local.dream import DreamScheduler
 from mnemoseed_local.eval.realcorpus_recall.neutral import DigestReport, writable_state_digest
+from mnemoseed_local.storage.ports import TurnRange
 
 _FIXTURE_TEMPLATE: Path | None = None
 
@@ -62,6 +65,10 @@ def _boot(home: Path, *, clock: float = FIXED_CLOCK) -> Iterator[tuple[object, T
             os.environ.pop("MNEMOSEED_LOCAL_HOME", None)
         else:
             os.environ["MNEMOSEED_LOCAL_HOME"] = previous_home
+
+
+async def _noop_run_forever(_self: object) -> None:
+    return
 
 
 def _query(db: Path, sql: str) -> list[tuple[object, ...]]:
@@ -228,12 +235,38 @@ def test_liveness_default_decay_sweep_writes(tmp_path: Path) -> None:
 
 
 def test_liveness_default_scheduler_tick_writes(tmp_path: Path) -> None:
-    home = _make_fixture(tmp_path, FixtureOptions(dream_auto_trigger=True, pool_due=True))
+    home = _make_fixture(tmp_path, FixtureOptions(dream_auto_trigger=True))
     before = writable_state_digest(home)
-    with _boot(home) as (app, _client):
-        app.state.scheduler.tick()
+    with (
+        mock.patch.object(DreamScheduler, "run_forever", new=_noop_run_forever),
+        _boot(home) as (app, client),
+    ):
+        app.state.stores.meta.pool_credit(PROFILE, 1_000_000.0, TurnRange(0, 2))
+        with mock.patch.object(
+            app.state.dream_worker, "enqueue_event", wraps=app.state.dream_worker.enqueue_event
+        ) as delivered:
+            emitted = client.portal.call(app.state.scheduler.tick)
+        assert delivered.call_count == 1
+        event = delivered.call_args.args[0]
+        assert event.kind == PoolEventKind.FORCED_CONSOLIDATION
+        assert event.profile_id == PROFILE
+        assert (event.turn_range.start, event.turn_range.end) == (0, 3)
+        assert event.balance == 1_000_000.0
     after = writable_state_digest(home)
     assert "meta.db" in _changed(before, after)
+    assert len(emitted) == 1
+    eligible = emitted[0]
+    assert eligible.profile_id == PROFILE
+    assert eligible.reason == "forced_cap"
+    assert eligible.pool_points == 1_000_000.0
+    assert (eligible.turn_range.start, eligible.turn_range.end) == (0, 3)
+    rows = _query(
+        home / "meta.db",
+        "SELECT balance, filed_points_total, last_event_start, last_event_end "
+        f"FROM profile_score_pool WHERE profile_id = '{PROFILE}'",
+    )
+    assert rows and rows[0][0] == 0.0 and rows[0][1] == 1_000_000.0
+    assert rows[0][2] == 0 and rows[0][3] == 3
 
 
 def test_liveness_default_maintenance_tick_writes(tmp_path: Path) -> None:
