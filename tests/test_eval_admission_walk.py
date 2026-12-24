@@ -17,6 +17,7 @@ measured pages rather than assumed.
 from __future__ import annotations
 
 import statistics
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -455,11 +456,138 @@ def test_the_instrument_fails_when_the_driver_pages_by_offset(
         walk_mod.walk_pages(wide_driver, admission, bars=_wide_bars())
 
 
+_QUERY_WORK_MS = 1.0
+_SCHEDULING_STALL_FACTOR = 2.0
+_REAL_ADMITTED_IDS = LanceDbEmbeddedStore._admitted_ids
+
+
+class _WorkClock:
+    """A clock that advances for query work, never for a host scheduling pause."""
+
+    def __init__(self, *, query_ms: float) -> None:
+        self._seconds = 0.0
+        self._query_ms = query_ms
+
+    def perf_counter(self) -> float:
+        return self._seconds
+
+    def charge_query(self) -> None:
+        self._seconds += self._query_ms / 1000.0
+
+
+class _ChargedQuery:
+    """A query whose reads are charged to the work clock, chaining kept intact."""
+
+    def __init__(self, query: Any, clock: _WorkClock) -> None:
+        self._query = query
+        self._clock = clock
+
+    def to_list(self) -> Any:
+        self._clock.charge_query()
+        return self._query.to_list()
+
+    def to_arrow(self) -> Any:
+        self._clock.charge_query()
+        return self._query.to_arrow()
+
+    def to_batches(self) -> Any:
+        self._clock.charge_query()
+        return self._query.to_batches()
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._query, name)
+        if not callable(attr):
+            return attr
+
+        def chained(*args: Any, **kwargs: Any) -> Any:
+            result = attr(*args, **kwargs)
+            if result is self._query:
+                return self
+            return _ChargedQuery(result, self._clock) if hasattr(result, "to_list") else result
+
+        return chained
+
+
+class _ChargedTable:
+    """A table whose searches are charged to the work clock."""
+
+    def __init__(self, table: Any, clock: _WorkClock) -> None:
+        self._table = table
+        self._clock = clock
+
+    def search(self, *args: Any, **kwargs: Any) -> _ChargedQuery:
+        return _ChargedQuery(self._table.search(*args, **kwargs), self._clock)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._table, name)
+
+
+def _use_work_clock(driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Price the walk's query reads rather than wall time, so load cannot move a ratio."""
+    clock = _WorkClock(query_ms=_QUERY_WORK_MS)
+    monkeypatch.setattr(walk_mod, "time", clock)
+    monkeypatch.setattr(driver, "_table", _ChargedTable(driver._table, clock))  # noqa: SLF001
+
+
+def _under_scheduling_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pause the driver's own walk by a multiple of the timed walk, without adding work."""
+    timed = {"last_s": 0.0}
+    real_walk_once = walk_mod._walk_once  # noqa: SLF001
+
+    def recorded_walk_once(*args: Any, **kwargs: Any) -> Any:
+        began = time.perf_counter()
+        result = real_walk_once(*args, **kwargs)
+        timed["last_s"] = time.perf_counter() - began
+        return result
+
+    def stalled(self: Any, admission: Any) -> list[str]:
+        ids = _REAL_ADMITTED_IDS(self, admission)
+        time.sleep(_SCHEDULING_STALL_FACTOR * timed["last_s"])
+        return ids
+
+    monkeypatch.setattr(walk_mod, "_walk_once", recorded_walk_once)
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_admitted_ids", stalled)
+
+
+def _rewalking_admitted_ids() -> Any:
+    """The walk's own pages, then an unrecorded offset re-walk of the same table."""
+
+    def admitted_ids(self: Any, admission: Any) -> list[str]:
+        from lancedb.query import ColumnOrdering
+
+        ids = _REAL_ADMITTED_IDS(self, admission)
+        page_size = int(lancedb_embedded._SCAN_PAGE)
+        where = self._filter_sql(admission.to_filter())
+        offset = 0
+        while True:
+            page = (
+                self._table.search()
+                .where(where)
+                .select(["chunk_id"])
+                .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+                .limit(page_size)
+                .offset(offset)
+                .to_list()
+            )
+            if len(page) < page_size:
+                return ids
+            offset += page_size
+
+    return admitted_ids
+
+
 def test_a_walk_past_either_bar_is_refused(
     driver: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both published bars refuse: a walk that pages by offset is caught on two counts."""
+    """Both published bars refuse, and the cost bound still refuses a divergent walk.
+
+    The clock prices query reads rather than wall time, so a scheduling pause on the
+    driver's own walk cannot move the ratio, while a walk that re-reads its table
+    past the gross-divergence bound still does.
+    """
     monkeypatch.setattr(lancedb_embedded, "_SCAN_PAGE", 2)
+    _use_work_clock(driver, monkeypatch)
+    _under_scheduling_load(monkeypatch)
     admission = StaticAdmission.from_filter(ChunkFilter(profile_id=_PROFILE, consolidated=False))
 
     within = walk_mod.walk_pages(
@@ -468,12 +596,20 @@ def test_a_walk_past_either_bar_is_refused(
 
     assert within.walk_over_single_scan > 0.0
     assert within.walk_over_one_pass > 0.0
+    cost = walk_mod.cost_block(within)
+    assert cost["compared"] is True
+    assert cost["within"] is True
+    assert cost["ratio"] == 1.0, "a stalled but honest walk matches the timed walk's work"
 
     with pytest.raises(RuntimeError, match="raw projection scan"):
         walk_mod.walk_pages(driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=0.05, one_pass=99.0))
 
     with pytest.raises(RuntimeError, match="one pass yielding"):
         walk_mod.walk_pages(driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=99.0, one_pass=0.05))
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_admitted_ids", _rewalking_admitted_ids())
+    with pytest.raises(RuntimeError, match="gross-divergence bound"):
+        walk_mod.walk_pages(driver, admission, repeats=1, bars=walk_mod.WalkBars(raw=99.0, one_pass=99.0))
 
 
 def test_the_calibrated_bars_are_keyed_on_shape_rows_and_page_size() -> None:
