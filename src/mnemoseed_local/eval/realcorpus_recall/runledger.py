@@ -684,11 +684,13 @@ def _published_prefix(live_data: bytes, live_rows: list[dict[str, Any]]) -> tupl
     committed = committed_ledger_dir()
     snapshot_path = committed / SNAPSHOT_FILENAME
     custody_path = committed / CUSTODY_FILENAME
+    _check_committed_path(snapshot_path)
     try:
         snapshot_bytes = snapshot_path.read_bytes()
     except OSError as exc:
         raise InvalidRun(f"committed snapshot is missing or unreadable: {exc}") from exc
     snapshot_rows = _parse_chain(snapshot_bytes, "committed snapshot")
+    _check_committed_path(custody_path)
     try:
         custody_data = custody_path.read_bytes()
     except OSError as exc:
@@ -810,12 +812,14 @@ def write_report(run_id: str, payload: Mapping[str, object]) -> tuple[Path, str]
     if not isinstance(payload, Mapping):
         raise InvalidRun("report payload must be a mapping")
     data = _canonical_json_bytes(dict(payload)) + b"\n"
+    reports = _check_reports_dir()
     ledger = _open_ledger(canonical_ledger_path(repo_root()))
-    reports = ledger.parent / "reports"
-    try:
-        reports.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise InvalidRun(f"cannot create reports directory: {exc}") from exc
+    if reports is None:
+        reports = ledger.parent / "reports"
+        try:
+            reports.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise InvalidRun(f"cannot create reports directory: {exc}") from exc
     path = reports / f"{run_id}.json"
     _atomic_write(path, data)
     return path, _sha256_hex(data)
