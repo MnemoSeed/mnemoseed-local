@@ -3,35 +3,34 @@
 The `test` job runs only on `ubuntu-latest`. Windows full-suite timings
 (~18-22 min on a local machine) do not apply to this job.
 
-Source: GitHub Actions `jobs[].started_at` / `completed_at` for the `test`
-job of the 11 most recent successful `ci` workflow runs (2026-11-17 to
-2026-11-18), read with the REST API.
+## 2026-12-23 measurement (PR #572)
 
-| run id | started (UTC) | completed (UTC) | duration (s) |
-| --- | --- | --- | --- |
-| 44242840720 | 05:14:28 | 05:22:24 | 476 |
-| 44237039119 | 04:23:58 | 04:31:16 | 438 |
-| 44225814838 | 02:47:35 | 02:55:16 | 461 |
-| 44224826117 | 02:39:12 | 02:47:11 | 479 |
-| 44224458838 | 02:36:27 | 02:42:05 | 338 |
-| 44219213737 | 01:53:33 | 02:00:27 | 414 |
-| 44213739816 | 01:10:31 | 01:18:33 | 482 |
-| 44192014803 | 22:38:31 | 22:44:40 | 369 |
-| 44188034241 | 22:14:20 | 22:21:36 | 436 |
-| 44185690648 | 22:00:58 | 22:08:54 | 476 |
-| 44097403996 | 13:54:28 | 14:02:00 | 452 |
+Source: GitHub Actions REST API for run `51377530196` (`ci`, `pull_request`,
+head `61592cb`), read on 2026-12-24. Durations come from the `test` job and
+step `started_at` / `completed_at`; pytest summaries come from the attempt
+logs.
 
-Statistics (seconds): n=11, mean=438.3 (7m18s), min=338 (5m38s),
-max=482 (8m02s), standard deviation=45.3.
+| attempt | job started (UTC) | job completed (UTC) | job duration | Test step | outcome |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 16:08:18 | 16:23:32 | 914 s (15m14s) | cancelled at 14m55s | cancelled by the 15-minute job limit |
+| 2 | 16:25:55 | 16:41:46 | 951 s (15m51s) | cancelled at 15m31s | cancelled by the 15-minute job limit |
+| 3 | 16:46:51 | 17:01:06 | 855 s (14m15s) | 13m57s | success |
 
-- The worst observed run uses 80.3% of the 10-minute limit, leaving only
-  118 s (about 2 min) of headroom.
-- mean + 3 sd = 574 s (9m34s), within 26 s of the 10-minute wall, so a
-  slow-but-ordinary run can approach or breach it.
-- The job includes network-dependent setup (`setup-uv`, `uv sync`) and the
-  suite is still growing, so upward variance is expected.
+- Attempt 1: pytest printed `6846 passed, 76 skipped, 112 warnings in
+  887.17s (0:14:47)`, then the job hit its 15-minute limit before
+  completing.
+- Attempt 2: cancelled during the Test step.
+- Attempt 3: passed; pytest printed `6846 passed, 76 skipped, 112 warnings
+  in 827.60s (0:13:47)`, the Test step took 13m57s and the job 14m15s.
 
-Raising the execution limit to 15 minutes leaves 418 s (about 7 min) of
-headroom over the worst observed run and 326 s over the mean + 3 sd bound.
-This is a job-level execution limit only: no quality gate is relaxed and no
-test is skipped.
+The worst measured job attempt was attempt 2 at 951 s (15m51s), cancelled
+by the 15-minute limit. The last passing job (attempt 3) was 855 s
+(14m15s), using 95.0% of the 15-minute limit and leaving only 45 s of
+headroom; the two earlier attempts on the same commit were cancelled by
+the limit. The job also includes network-dependent setup (`setup-uv`,
+`uv sync`) and the suite is still growing.
+
+Raising the limit to 25 minutes leaves 645 s (10m45s) of headroom over the
+last passing job (14m15s) and 549 s (9m09s) over the worst measured
+attempt (15m51s). This is a job-level execution limit only: no quality
+gate is relaxed and no test is skipped.
