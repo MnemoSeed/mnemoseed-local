@@ -24,5 +24,11 @@ def test_ci_uploads_sanitized_evidence_even_when_verification_fails():
     section = text[text.index("  atlas-browser:") : text.index("  install-script-smoke:")]
     assert "- name: Sanitize and retain Atlas evidence\n        if: always()" in section
     assert "- name: Upload Atlas evidence\n        if: always()" in section
-    assert "actions/upload-artifact@v4" in section
+    assert "actions/upload-artifact@v7" in section
     assert "evidence.txt" in section
+
+
+def test_ci_test_job_timeout_has_margin():
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    section = text[text.index("  test:") : text.index("  neutral-golden-portability:")]
+    assert "timeout-minutes: 25" in section
