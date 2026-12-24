@@ -67,6 +67,7 @@ __all__ = [
     "SCORE_SEED_COMPLETE",
     "ChunkScore",
     "ChunkScores",
+    "InvalidChunkIdError",
     "InvalidSourceScoreError",
     "ScoreSeedIncompleteError",
     "ScoreSource",
@@ -186,12 +187,16 @@ _SEED_COMPLETE = "complete"
 SCORE_SEED_COMPLETE = _SEED_COMPLETE
 
 
-class InvalidSourceScoreError(ValueError):
-    """A source row cannot be a score row: non-finite or outside [0, 1]."""
+class InvalidChunkIdError(ValueError):
+    """A score write needs a chunk id: a NULL id names no chunk."""
 
-    def __init__(self, chunk_id: str, detail: str) -> None:
+
+class InvalidSourceScoreError(ValueError):
+    """A source row cannot become a score row: bad id, non-finite or outside [0, 1]."""
+
+    def __init__(self, chunk_id: str | None, detail: str) -> None:
         self.chunk_id = chunk_id
-        super().__init__(f"chunk {chunk_id!r} has an invalid source score: {detail}")
+        super().__init__(f"source row for chunk {chunk_id!r} is invalid: {detail}")
 
 
 class ScoreSeedIncompleteError(RuntimeError):
@@ -911,10 +916,17 @@ class ScoreStore:
         self._conns.close_all()
 
 
+def _chunk_id(value: object) -> str:
+    """The chunk id a stored row must carry: SQLite would accept a NULL primary key."""
+    if value is None:
+        raise InvalidChunkIdError("chunk_id must not be NULL")
+    return str(value)
+
+
 def _values(update: ScoreUpdate) -> tuple[str, float, float, int, float | None, int]:
     """One update as stored values, with the decay weight quantized."""
     return (
-        update.chunk_id,
+        _chunk_id(update.chunk_id),
         quantize_decay(update.decay_weight),
         float(update.last_reinforced),
         int(update.hit_increment),
@@ -925,7 +937,11 @@ def _values(update: ScoreUpdate) -> tuple[str, float, float, int, float | None, 
 
 def _source_values(row: Mapping[str, Any]) -> tuple[str, float, float, int, float | None, int]:
     """One source row as insert values, refusing anything outside [0, 1]."""
-    chunk_id = str(row["chunk_id"])
+    raw_chunk_id = row.get("chunk_id")
+    try:
+        chunk_id = _chunk_id(raw_chunk_id)
+    except InvalidChunkIdError as exc:
+        raise InvalidSourceScoreError(raw_chunk_id, str(exc)) from exc
     raw_decay = row.get("decay_weight")
     decay = float(raw_decay) if raw_decay is not None else math.nan
     if not math.isfinite(decay):
