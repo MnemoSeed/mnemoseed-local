@@ -15,6 +15,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import memory_support
 import pytest
 
 from mnemoseed_local.capture import (
@@ -167,15 +168,15 @@ def test_full_core_loop(stores: tuple[Stores, Config]) -> None:
     # consolidated) and the graph track (no entity seeds) both return nothing:
     # an honest empty result, never stale verbatim chunks. The evidence stays
     # reachable through the provenance channel.
-    memory = MemoryService(built, config)
-    result = memory.recall(profile_id=PROFILE, query="pnpm", top_k=5)
-    assert result["memory"]["entries"] == [], "consolidated chunks must exit the recall surface"
-    assert result["memory"]["coverage"]["vector_hits"] == 0
-    assert result["memory"]["coverage"]["graph_hits"] == 0
-    assert result["memory"]["coverage"]["profile_chunks"] == len(chunks)
-    audited = memory.audit(profile_id=PROFILE, chunk_id=chunks[0].chunk_id)
-    assert audited["target"] == {"type": "chunk", "id": chunks[0].chunk_id}
-    assert "asserted_by" in audited["provenance"]
+    with memory_support.closing_memory_service(built, config) as memory:
+        result = memory.recall(profile_id=PROFILE, query="pnpm", top_k=5)
+        assert result["memory"]["entries"] == [], "consolidated chunks must exit the recall surface"
+        assert result["memory"]["coverage"]["vector_hits"] == 0
+        assert result["memory"]["coverage"]["graph_hits"] == 0
+        assert result["memory"]["coverage"]["profile_chunks"] == len(chunks)
+        audited = memory.audit(profile_id=PROFILE, chunk_id=chunks[0].chunk_id)
+        assert audited["target"] == {"type": "chunk", "id": chunks[0].chunk_id}
+        assert "asserted_by" in audited["provenance"]
 
     # ---- decay sweep over the same stores must not crash
     sweeper = DecaySweeper(built, config, clock=lambda: time.time() + 86400.0)
@@ -185,3 +186,33 @@ def test_full_core_loop(stores: tuple[Stores, Config]) -> None:
 
     # ---- the trigger is back to idle after the committed dream
     assert trigger.status(PROFILE).state.value == "idle"
+
+
+def test_the_core_loop_closes_its_reinforcement_worker(stores: tuple[Stores, Config]) -> None:
+    before = memory_support.reinforce_worker_threads()
+
+    test_full_core_loop(stores)
+
+    assert memory_support.reinforce_worker_threads() - before == set(), (
+        "a reinforce-worker outlived the core loop test"
+    )
+
+
+def test_the_core_loop_closes_its_reinforcement_worker_when_it_fails(
+    stores: tuple[Stores, Config], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = memory_support.reinforce_worker_threads()
+    worker_at_failure: list[bool] = []
+
+    def explode(self: object, *args: object, **kwargs: object) -> object:
+        worker_at_failure.append(bool(memory_support.reinforce_worker_threads() - before))
+        raise AssertionError("simulated failure inside the loop")
+
+    monkeypatch.setattr(MemoryService, "audit", explode)
+    with pytest.raises(AssertionError, match="simulated failure inside the loop"):
+        test_full_core_loop(stores)
+
+    assert worker_at_failure == [True], "the reinforcement worker must be enabled"
+    assert memory_support.reinforce_worker_threads() - before == set(), (
+        "a reinforce-worker outlived the failed test"
+    )
