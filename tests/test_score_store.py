@@ -26,6 +26,7 @@ from mnemoseed_local.storage.score_store import (
     SCORE_SCHEMA_VERSION,
     ChunkScore,
     ChunkScores,
+    InvalidChunkIdError,
     InvalidSourceScoreError,
     ScoreStore,
     ScoreUpdate,
@@ -146,6 +147,33 @@ def test_a_recall_batch_is_one_transaction(tmp_path: Path) -> None:
     assert sum(1 for statement in statements if statement.startswith("BEGIN IMMEDIATE")) == 1
     assert sum(1 for statement in statements if statement.startswith("COMMIT")) == 1
     assert store.count() == 20
+
+
+def test_apply_rejects_a_null_chunk_id_without_writing(tmp_path: Path) -> None:
+    """A NULL id would store a row no read can reach; the write refuses it."""
+    store = _store(tmp_path)
+
+    with pytest.raises(InvalidChunkIdError, match="chunk_id"):
+        store.apply([ScoreUpdate(chunk_id=None, decay_weight=0.5, last_reinforced=1.0)])
+
+    assert store.count() == 0
+    assert store.change_seq() == 0
+
+
+def test_record_new_rejects_a_null_chunk_id_before_any_row_of_the_batch(tmp_path: Path) -> None:
+    """One NULL id refuses the whole batch: nothing lands and the sequence stays put."""
+    store = _store(tmp_path)
+
+    with pytest.raises(InvalidChunkIdError, match="chunk_id"):
+        store.record_new(
+            [
+                ScoreUpdate(chunk_id="valid", decay_weight=0.5, last_reinforced=1.0),
+                ScoreUpdate(chunk_id=None, decay_weight=0.5, last_reinforced=1.0),
+            ]
+        )
+
+    assert store.count() == 0
+    assert store.change_seq() == 0
 
 
 def test_decay_weight_is_quantized_to_f32_on_every_write(tmp_path: Path) -> None:
@@ -376,6 +404,17 @@ def test_seed_rejects_a_weight_outside_the_unit_range(tmp_path: Path) -> None:
     store = _store(tmp_path)
     with pytest.raises(InvalidSourceScoreError):
         store.seed(_Source([_row("bad", decay=1.5)]))
+
+
+def test_seed_raises_on_a_null_chunk_id(tmp_path: Path) -> None:
+    """A NULL source id is corruption, never the literal id ``None``."""
+    store = _store(tmp_path)
+    rows = [_row("a")]
+    rows[0]["chunk_id"] = None
+    with pytest.raises(InvalidSourceScoreError, match="chunk_id"):
+        store.seed(_Source(rows))
+    assert store.count() == 0
+    assert store.change_seq() == 0
 
 
 def test_seed_raises_on_a_null_baseline(tmp_path: Path) -> None:
