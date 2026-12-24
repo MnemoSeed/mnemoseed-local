@@ -2127,3 +2127,103 @@ def test_empty_guard_results_refuses_claim(env: _Env) -> None:
     )
     with pytest.raises(InvalidRun, match=r"^rule 6:"):
         runledger.claim_allowed(row)
+
+
+def _tree_state(root: Path) -> dict[str, bytes | None]:
+    state: dict[str, bytes | None] = {}
+    for current, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        files.sort()
+        base = Path(current)
+        for name in dirs:
+            state[(base / name).relative_to(root).as_posix() + "/"] = None
+        for name in files:
+            path = base / name
+            state[path.relative_to(root).as_posix()] = path.read_bytes()
+    return state
+
+
+def test_finished_judge_run_refuses_its_own_run_id_before_and_after_publish(env: _Env) -> None:
+    baseline = _seed_published(env)
+    runledger.append_row(env.row("judge", "started", run_id=_C1, digest=_D_J, probe_set_phase="judge"))
+    completion, _sha, _path = _prepare_claim_tail(env, baseline["cal_sha"], run_id=_C1, digest=_D_J)
+    runledger.append_row(completion)
+    candidate = _candidate(env, baseline["cal_sha"], run_id=_C1, digest=_D_J)
+    identity = _flat_identity(env, baseline["cal_sha"])
+
+    def _assert_refused() -> None:
+        before = _tree_state(env.repo.parent)
+        with pytest.raises(InvalidRun, match=r"^rule 3: run already has a finished judge row$"):
+            runledger.claim_allowed(candidate)
+        with pytest.raises(InvalidRun, match=r"^rule 3: run already has a finished judge row$"):
+            runledger.claim_precheck(_D_J, run_id=_C1, identity=identity)
+        assert runledger.open_run(command="claim", phase="judge", probe_set_digest=_D_J)[0] != _C1
+        assert _tree_state(env.repo.parent) == before
+
+    _assert_refused()
+    runledger.publish_prefix("PR #1", "2026-12-19")
+    _assert_refused()
+
+
+@pytest.mark.parametrize("filename", [runledger.SNAPSHOT_FILENAME, runledger.CUSTODY_FILENAME])
+def test_claim_reads_refuse_symlinked_committed_path(env: _Env, tmp_path: Path, filename: str) -> None:
+    baseline = _seed_published(env)
+    committed_path = env.committed / filename
+    moved = tmp_path / f"moved-{filename}"
+    moved.write_bytes(committed_path.read_bytes())
+    committed_path.unlink()
+    try:
+        os.symlink(moved, committed_path)
+    except OSError, NotImplementedError:
+        pytest.skip("symlinks unavailable")
+    candidate = _candidate(env, baseline["cal_sha"], run_id=_C1, digest=_D_J)
+    identity = _flat_identity(env, baseline["cal_sha"])
+    before = _tree_state(tmp_path)
+    with pytest.raises(InvalidRun, match=r"^rule 2: committed path is a link$"):
+        runledger.claim_allowed(candidate)
+    with pytest.raises(InvalidRun, match=r"^rule 2: committed path is a link$"):
+        runledger.claim_precheck(_D_J, run_id=_C1, identity=identity)
+    with pytest.raises(InvalidRun, match=r"^rule 2: committed path is a link$"):
+        runledger.check_published_prefix()
+    assert _tree_state(tmp_path) == before
+
+
+@pytest.mark.parametrize("filename", [runledger.SNAPSHOT_FILENAME, runledger.CUSTODY_FILENAME])
+def test_claim_reads_refuse_hardlinked_committed_path(env: _Env, tmp_path: Path, filename: str) -> None:
+    baseline = _seed_published(env)
+    committed_path = env.committed / filename
+    spacer = tmp_path / f"spacer-{filename}"
+    spacer.write_bytes(committed_path.read_bytes())
+    committed_path.unlink()
+    try:
+        os.link(spacer, committed_path)
+    except OSError, NotImplementedError:
+        pytest.skip("hardlinks unavailable")
+    candidate = _candidate(env, baseline["cal_sha"], run_id=_C1, digest=_D_J)
+    identity = _flat_identity(env, baseline["cal_sha"])
+    before = _tree_state(tmp_path)
+    with pytest.raises(InvalidRun, match=r"^rule 2: committed path is a hardlink$"):
+        runledger.claim_allowed(candidate)
+    with pytest.raises(InvalidRun, match=r"^rule 2: committed path is a hardlink$"):
+        runledger.claim_precheck(_D_J, run_id=_C1, identity=identity)
+    with pytest.raises(InvalidRun, match=r"^rule 2: committed path is a hardlink$"):
+        runledger.check_published_prefix()
+    assert _tree_state(tmp_path) == before
+
+
+def test_write_report_refuses_linked_reports_dir(env: _Env, tmp_path: Path) -> None:
+    _seed_published(env)
+    reports = env.live.parent / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / "marker.txt").write_text("keep", encoding="utf-8")
+    moved = tmp_path / "moved-reports"
+    reports.rename(moved)
+    try:
+        os.symlink(moved, reports, target_is_directory=True)
+    except OSError, NotImplementedError:
+        pytest.skip("symlinks unavailable")
+    before = _tree_state(tmp_path)
+    with pytest.raises(InvalidRun, match="reports directory is not a regular directory"):
+        runledger.write_report(_C1, {"guard": {"verdict": "pass", "results": [{"passed": True}]}})
+    assert _tree_state(tmp_path) == before
+    assert not (moved / f"{_C1}.json").exists()
