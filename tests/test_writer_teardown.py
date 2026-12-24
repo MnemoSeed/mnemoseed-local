@@ -16,10 +16,11 @@ import asyncio
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import memory_support
 import pytest
 from track_support import BARRIER_TIMEOUT_S, HeldHandlePort
 
@@ -375,31 +376,35 @@ def test_the_reinforcement_close_is_bounded_while_a_write_is_parked(stores: Stor
     entered = threading.Event()
     gate = threading.Event()
     stores.scores._conns = HeldHandlePort(stores.scores._conns, entered=entered, gate=gate)
-    service = MemoryService(stores, config)
-    service._enqueue_reinforce(["parked-chunk"], [], [], {"parked-chunk": _chunk("parked-chunk", "parked")})
-    assert entered.wait(_BARRIER_TIMEOUT), "the worker never reached the parked write"
+    with memory_support.closing_memory_service(stores, config) as service:
+        try:
+            service._enqueue_reinforce(
+                ["parked-chunk"], [], [], {"parked-chunk": _chunk("parked-chunk", "parked")}
+            )
+            assert entered.wait(_BARRIER_TIMEOUT), "the worker never reached the parked write"
 
-    started = time.monotonic()
-    close_thread = threading.Thread(
-        target=service.close, kwargs={"flush_timeout": 0.2, "join_timeout": 0.2}, daemon=True
-    )
-    close_thread.start()
-    close_thread.join(timeout=1.0)
-    elapsed = time.monotonic() - started
-    try:
-        assert not close_thread.is_alive(), "close() hung past the bound (unbounded join?)"
-        assert elapsed < 1.0, f"close() was not bounded: {elapsed:.3f}s"
-        assert service._reinforce_thread.is_alive(), "the wedged worker was joined, not abandoned"
-    finally:
-        gate.set()
-    # The abandoned worker holds its own handles until it lets go: the parked
-    # write completes on them, and a sentinel released here lets it exit so it
-    # does not outlive the test.
-    assert service._reinforce_idle.wait(_BARRIER_TIMEOUT), "the parked write never finished"
-    service._reinforce_queue.put(None)
-    service._reinforce_thread.join(_BARRIER_TIMEOUT)
-    assert not service._reinforce_thread.is_alive()
-    assert _count(stores.scores.path, "chunk_score") == 1, "the parked write never landed"
+            started = time.monotonic()
+            close_thread = threading.Thread(
+                target=service.close, kwargs={"flush_timeout": 0.2, "join_timeout": 0.2}, daemon=True
+            )
+            close_thread.start()
+            close_thread.join(timeout=1.0)
+            elapsed = time.monotonic() - started
+            try:
+                assert not close_thread.is_alive(), "close() hung past the bound (unbounded join?)"
+                assert elapsed < 1.0, f"close() was not bounded: {elapsed:.3f}s"
+                assert service._reinforce_thread.is_alive(), "the wedged worker was joined, not abandoned"
+            finally:
+                gate.set()
+            # The abandoned worker holds its own handles until it lets go: the parked
+            # write completes on them, and the sentinel close() restored lets it exit
+            # so it does not outlive the test.
+            assert service._reinforce_idle.wait(_BARRIER_TIMEOUT), "the parked write never finished"
+            service._reinforce_thread.join(_BARRIER_TIMEOUT)
+            assert not service._reinforce_thread.is_alive()
+            assert _count(stores.scores.path, "chunk_score") == 1, "the parked write never landed"
+        finally:
+            gate.set()
 
 
 def test_the_reinforcement_close_is_bounded_on_a_full_queue(stores: Stores, config: Config) -> None:
@@ -414,36 +419,41 @@ def test_the_reinforcement_close_is_bounded_on_a_full_queue(stores: Stores, conf
     entered = threading.Event()
     gate = threading.Event()
     stores.scores._conns = HeldHandlePort(stores.scores._conns, entered=entered, gate=gate)
-    service = MemoryService(stores, config)
-    service._enqueue_reinforce(["parked-chunk"], [], [], {"parked-chunk": _chunk("parked-chunk", "parked")})
-    assert entered.wait(_BARRIER_TIMEOUT), "the worker never reached the parked write"
-    capacity = service._reinforce_queue.maxsize
-    for index in range(capacity):
-        service._reinforce_queue.put_nowait(
-            {"chunk_ids": [f"queued-{index}"], "node_ids": [], "rescued": [], "stamps": {}}
-        )
-    assert service._reinforce_queue.full(), "the queue never reached its bound"
+    with memory_support.closing_memory_service(stores, config) as service:
+        try:
+            service._enqueue_reinforce(
+                ["parked-chunk"], [], [], {"parked-chunk": _chunk("parked-chunk", "parked")}
+            )
+            assert entered.wait(_BARRIER_TIMEOUT), "the worker never reached the parked write"
+            capacity = service._reinforce_queue.maxsize
+            for index in range(capacity):
+                service._reinforce_queue.put_nowait(
+                    {"chunk_ids": [f"queued-{index}"], "node_ids": [], "rescued": [], "stamps": {}}
+                )
+            assert service._reinforce_queue.full(), "the queue never reached its bound"
 
-    started = time.monotonic()
-    close_thread = threading.Thread(
-        target=service.close, kwargs={"flush_timeout": 0.2, "join_timeout": 0.2}, daemon=True
-    )
-    close_thread.start()
-    close_thread.join(timeout=_CLOSE_BOUND_S)
-    elapsed = time.monotonic() - started
-    try:
-        assert not close_thread.is_alive(), "close() blocked putting the worker's sentinel"
-        assert elapsed < _CLOSE_BOUND_S, f"close() was not bounded: {elapsed:.3f}s"
-        assert service._reinforce_dropped >= capacity, "the dropped queue was not counted"
-    finally:
-        gate.set()
-    # The abandoned worker takes the sentinel once it unwedges, exits, and
-    # releases the handles it claimed: the file is deletable only then.
-    service._reinforce_thread.join(_BARRIER_TIMEOUT)
-    assert not service._reinforce_thread.is_alive(), "the worker never took its sentinel"
-    stores.scores.close()
-    stores.scores.path.unlink()
-    assert not stores.scores.path.exists()
+            started = time.monotonic()
+            close_thread = threading.Thread(
+                target=service.close, kwargs={"flush_timeout": 0.2, "join_timeout": 0.2}, daemon=True
+            )
+            close_thread.start()
+            close_thread.join(timeout=_CLOSE_BOUND_S)
+            elapsed = time.monotonic() - started
+            try:
+                assert not close_thread.is_alive(), "close() blocked putting the worker's sentinel"
+                assert elapsed < _CLOSE_BOUND_S, f"close() was not bounded: {elapsed:.3f}s"
+                assert service._reinforce_dropped >= capacity, "the dropped queue was not counted"
+            finally:
+                gate.set()
+            # The abandoned worker takes the sentinel once it unwedges, exits, and
+            # releases the handles it claimed: the file is deletable only then.
+            service._reinforce_thread.join(_BARRIER_TIMEOUT)
+            assert not service._reinforce_thread.is_alive(), "the worker never took its sentinel"
+            stores.scores.close()
+            stores.scores.path.unlink()
+            assert not stores.scores.path.exists()
+        finally:
+            gate.set()
 
 
 # ------------------------------ AC5: the write that is already inside its handle
@@ -564,3 +574,44 @@ def test_a_parked_track_read_survives_the_stores_close(stores: Stores) -> None:
     assert "error" not in outcome, f"the parked read crashed: {outcome.get('error')!r}"
     assert outcome["result"].graph_hits >= 1, "the parked read did not return its rows"
     assert not [t for t in during if t.is_alive()], "a track thread outlived the teardown"
+
+
+def _assert_closes_worker_after_failure(
+    monkeypatch: pytest.MonkeyPatch, method: str, run: Callable[[], None]
+) -> None:
+    before = memory_support.reinforce_worker_threads()
+    worker_at_failure: list[bool] = []
+
+    def explode(self: object, *args: object, **kwargs: object) -> object:
+        worker_at_failure.append(bool(memory_support.reinforce_worker_threads() - before))
+        raise AssertionError("simulated teardown failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MemoryService, method, explode)
+        with pytest.raises(AssertionError, match="simulated teardown failure"):
+            run()
+
+    assert worker_at_failure == [True], "the reinforcement worker must be enabled"
+    assert memory_support.reinforce_worker_threads() - before == set(), (
+        "a reinforce-worker outlived a failed teardown test"
+    )
+
+
+def test_the_bounded_close_closes_its_reinforcement_worker_when_it_fails(
+    stores: Stores, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_closes_worker_after_failure(
+        monkeypatch,
+        "_enqueue_reinforce",
+        lambda: test_the_reinforcement_close_is_bounded_while_a_write_is_parked(stores, config),
+    )
+
+
+def test_the_full_queue_close_closes_its_reinforcement_worker_when_it_fails(
+    stores: Stores, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_closes_worker_after_failure(
+        monkeypatch,
+        "_enqueue_reinforce",
+        lambda: test_the_reinforcement_close_is_bounded_on_a_full_queue(stores, config),
+    )
