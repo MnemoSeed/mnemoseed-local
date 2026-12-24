@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import memory_support
 import pytest
 from score_support import seed_scores
 
@@ -116,7 +117,6 @@ def test_score_rows_and_vector_rows_stay_in_step_across_a_mixed_workload(stack: 
 def test_the_forget_verb_leaves_no_score_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """GDPR erasure erases the score row too: a residual row keeps the id."""
     from mnemoseed_local.config import load_config
-    from mnemoseed_local.daemon.memory import MemoryService
     from mnemoseed_local.storage.factory import build_stores
 
     cfg = tmp_path / "config.toml"
@@ -131,12 +131,33 @@ def test_the_forget_verb_leaves_no_score_row(tmp_path: Path, monkeypatch: pytest
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     config = load_config(cfg)
     stores = build_stores(config)
-    service = MemoryService(stores, config)
-    written = service.remember(profile_id=_PROFILE, text="a fact the user wants erased")
-    assert stores.scores.count() == 1
+    with memory_support.closing_memory_service(stores, config) as service:
+        written = service.remember(profile_id=_PROFILE, text="a fact the user wants erased")
+        assert stores.scores.count() == 1
 
-    service.forget_this(profile_id=_PROFILE, chunk_id=written["chunk_id"])
+        service.forget_this(profile_id=_PROFILE, chunk_id=written["chunk_id"])
 
-    assert stores.scores.count() == 0
-    assert int(stores.vector.inner._table.count_rows()) == 0  # type: ignore[attr-defined]
-    service.close()
+        assert stores.scores.count() == 0
+        assert int(stores.vector.inner._table.count_rows()) == 0  # type: ignore[attr-defined]
+
+
+def test_the_forget_verb_closes_its_reinforcement_worker_when_it_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemoseed_local.daemon.memory import MemoryService
+
+    before = memory_support.reinforce_worker_threads()
+    worker_at_failure: list[bool] = []
+
+    def explode(self: object, *args: object, **kwargs: object) -> object:
+        worker_at_failure.append(bool(memory_support.reinforce_worker_threads() - before))
+        raise AssertionError("simulated forget failure")
+
+    monkeypatch.setattr(MemoryService, "forget_this", explode)
+    with pytest.raises(AssertionError, match="simulated forget failure"):
+        test_the_forget_verb_leaves_no_score_row(tmp_path, monkeypatch)
+
+    assert worker_at_failure == [True], "the reinforcement worker must be enabled"
+    assert memory_support.reinforce_worker_threads() - before == set(), (
+        "a reinforce-worker outlived the failed forget test"
+    )

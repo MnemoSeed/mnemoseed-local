@@ -18,9 +18,11 @@ reproduce 64 s and does not have to.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 
+import memory_support
 import pytest
 from score_support import seed_scores
 
@@ -67,8 +69,8 @@ class _Stack:
     stores: Stores
     config: Config
 
-    def service(self) -> MemoryService:
-        return MemoryService(self.stores, self.config)
+    def service(self) -> AbstractContextManager[MemoryService]:
+        return memory_support.closing_memory_service(self.stores, self.config)
 
 
 @pytest.fixture(scope="module")
@@ -103,28 +105,24 @@ def test_the_store_has_a_fragmented_layout(stack: _Stack) -> None:
 
 
 def test_the_focal_scan_stays_inside_the_ack_budget(stack: _Stack) -> None:
-    service = stack.service()
+    with stack.service() as service:
+        started = time.perf_counter()
+        items, non_focal = service._focal_scan(_PROFILE, "s-prompt", _QUERY, set())
+        elapsed = time.perf_counter() - started
 
-    started = time.perf_counter()
-    items, non_focal = service._focal_scan(_PROFILE, "s-prompt", _QUERY, set())
-    elapsed = time.perf_counter() - started
-
-    assert items, "a prompt the store can answer must select something"
-    assert non_focal >= 0
-    assert elapsed < _MAX_SECONDS, f"_focal_scan took {elapsed:.1f}s on {_ROWS} rows"
-    service.close()
+        assert items, "a prompt the store can answer must select something"
+        assert non_focal >= 0
+        assert elapsed < _MAX_SECONDS, f"_focal_scan took {elapsed:.1f}s on {_ROWS} rows"
 
 
 def test_the_ack_path_stays_inside_the_ack_budget(stack: _Stack) -> None:
     """/ingest awaits exactly this call before it answers 202."""
-    service = stack.service()
+    with stack.service() as service:
+        started = time.perf_counter()
+        service.note_user_prompt(_PROFILE, "s-prompt", _QUERY)
+        elapsed = time.perf_counter() - started
 
-    started = time.perf_counter()
-    service.note_user_prompt(_PROFILE, "s-prompt", _QUERY)
-    elapsed = time.perf_counter() - started
-
-    assert elapsed < _MAX_SECONDS, f"note_user_prompt took {elapsed:.1f}s on {_ROWS} rows"
-    service.close()
+        assert elapsed < _MAX_SECONDS, f"note_user_prompt took {elapsed:.1f}s on {_ROWS} rows"
 
 
 class _RecordingVector:
@@ -158,14 +156,64 @@ def test_the_readers_never_build_a_predicate_out_of_surviving_ids(stack: _Stack)
     this one fails the moment a survivor set is turned back into a filter.
     """
     recording = _RecordingVector(stack.stores.vector)
-    service = stack.service()
-    service._stores = _ProxyStores(stack.stores, recording)  # type: ignore[assignment]
+    with stack.service() as service:
+        service._stores = _ProxyStores(stack.stores, recording)  # type: ignore[assignment]
 
-    service._focal_scan(_PROFILE, "s-prompt", _QUERY, set())
+        service._focal_scan(_PROFILE, "s-prompt", _QUERY, set())
 
-    assert recording.filters, "the focal scan must read the store"
-    for chunk_filter in recording.filters:
-        assert chunk_filter.chunk_ids == (), (
-            f"a survivor set reached the store as a predicate: {len(chunk_filter.chunk_ids)} ids"
-        )
-    service.close()
+        assert recording.filters, "the focal scan must read the store"
+        for chunk_filter in recording.filters:
+            assert chunk_filter.chunk_ids == (), (
+                f"a survivor set reached the store as a predicate: {len(chunk_filter.chunk_ids)} ids"
+            )
+
+
+def _assert_closes_worker_after_failure(
+    monkeypatch: pytest.MonkeyPatch, method: str, run: Callable[[], None]
+) -> None:
+    before = memory_support.reinforce_worker_threads()
+    worker_at_failure: list[bool] = []
+
+    def explode(self: object, *args: object, **kwargs: object) -> object:
+        worker_at_failure.append(bool(memory_support.reinforce_worker_threads() - before))
+        raise AssertionError("simulated scan failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MemoryService, method, explode)
+        with pytest.raises(AssertionError, match="simulated scan failure"):
+            run()
+
+    assert worker_at_failure == [True], "the reinforcement worker must be enabled"
+    assert memory_support.reinforce_worker_threads() - before == set(), (
+        "a reinforce-worker outlived a failed scan test"
+    )
+
+
+def test_the_focal_scan_closes_its_reinforcement_worker_when_it_fails(
+    stack: _Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_closes_worker_after_failure(
+        monkeypatch,
+        "_focal_scan",
+        lambda: test_the_focal_scan_stays_inside_the_ack_budget(stack),
+    )
+
+
+def test_the_ack_path_closes_its_reinforcement_worker_when_it_fails(
+    stack: _Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_closes_worker_after_failure(
+        monkeypatch,
+        "note_user_prompt",
+        lambda: test_the_ack_path_stays_inside_the_ack_budget(stack),
+    )
+
+
+def test_the_survivor_predicate_check_closes_its_reinforcement_worker_when_it_fails(
+    stack: _Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _assert_closes_worker_after_failure(
+        monkeypatch,
+        "_focal_scan",
+        lambda: test_the_readers_never_build_a_predicate_out_of_surviving_ids(stack),
+    )
