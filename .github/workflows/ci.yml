@@ -13,13 +13,14 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # Measured worst case ~8 min on ubuntu-latest; see docs/ci-timeout-measurement.md.
-    timeout-minutes: 15
+    # 2026-12-23 on ubuntu-latest: worst measured attempt 15m51s (cancelled at the
+    # old 15-minute limit), last passing job 14m15s (855s); see docs/ci-timeout-measurement.md.
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.14"
       - name: Install
@@ -43,10 +44,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.14"
       - name: Install
@@ -62,10 +63,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.14"
       - name: Install
@@ -81,10 +82,10 @@ jobs:
     env:
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.verification-runs/playwright-browsers
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.14"
       - name: Install
@@ -114,7 +115,7 @@ jobs:
           fi
       - name: Upload Atlas evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: atlas-evidence
           path: .atlas-proof/evidence.txt
@@ -132,7 +133,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Dry-run install.sh
         if: runner.os != 'Windows'
         shell: bash
@@ -194,17 +195,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.14"
       - name: Verify the built wheel on a clean runner
         run: uv run --no-project python scripts/verify_release_install.py --report release-proof/verify-release-install.json
       - name: Upload install proof
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-install-proof-${{ matrix.os }}
           path: release-proof/
