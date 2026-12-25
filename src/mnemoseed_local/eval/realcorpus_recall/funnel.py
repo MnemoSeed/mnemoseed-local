@@ -9,18 +9,15 @@ from typing import Any, Protocol
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.eval.realcorpus_recall.normalize import text_sha256
 from mnemoseed_local.eval.realcorpus_recall.probes import ProbeSet, probe_set_digest
-from mnemoseed_local.eval.recall_coverage import _classify_fate
+from mnemoseed_local.eval.recall_coverage import FATE_VALUES, LOSS_FATES, _classify_fate
+from mnemoseed_local.retrieve.assemble import AssembleConfig
+from mnemoseed_local.retrieve.hybrid import HybridConfig
 
-FUNNEL_SCHEMA = "mnemoseed.funnel/1"
-FATE_VALUES = (
-    "SERVED",
-    "POOL_MISS",
-    "FLOOR_KILLED",
-    "DEDUP_COLLAPSED",
-    "RANK_CAPPED",
-    "BUDGET_KILLED",
-)
-LOSS_FATES = FATE_VALUES[1:]
+FUNNEL_SCHEMA = "mnemoseed.funnel/2"
+
+_ASSEMBLE_DEFAULTS = AssembleConfig()
+_HYBRID_DEFAULTS = HybridConfig()
+_TARGET_FACT_FIELDS = ("target_decay_weight", "target_consolidated", "target_explicit_pin", "target_tokens")
 
 _COVERAGE_KEYS = ("pool_size", "vector_hits", "graph_hits", "floor_dropped", "dedup_collapsed")
 _VIEW_CONFIG_FIELDS = (
@@ -29,6 +26,9 @@ _VIEW_CONFIG_FIELDS = (
     "min_similarity",
     "top_k",
     "budget_tokens",
+    "min_decay",
+    "rescue_min_decay",
+    "rescue_cue_min",
 )
 
 
@@ -60,23 +60,37 @@ class ExplainView:
     query: str
     candidates: tuple[FunnelCandidate, ...] = ()
     windows: tuple[WindowHit, ...] = ()
+    relaxed_windows: tuple[WindowHit, ...] = ()
     window_multiples: tuple[int, ...] = (1, 2, 4)
     vector_hits: int = 0
     graph_hits: int = 0
     floor_dropped: int = 0
-    top_k: int = 8
-    budget_tokens: int = 800
-    vector_top_k: int = 20
-    min_similarity: float = 0.45
+    top_k: int = _ASSEMBLE_DEFAULTS.top_k
+    budget_tokens: int = _ASSEMBLE_DEFAULTS.budget_tokens
+    vector_top_k: int = _HYBRID_DEFAULTS.vector_top_k
+    min_similarity: float = _HYBRID_DEFAULTS.min_similarity
+    min_decay: float = _HYBRID_DEFAULTS.min_decay
+    rescue_min_decay: float = _HYBRID_DEFAULTS.rescue_min_decay
+    rescue_cue_min: float = _HYBRID_DEFAULTS.rescue_cue_min
+    target_decay_weight: float | None = None
+    target_consolidated: bool | None = None
+    target_explicit_pin: bool | None = None
+    target_tokens: int | None = None
+    consolidated_gated: bool = False
+    decay_gated: bool = False
+    gate_detail: str | None = None
 
 
 @dataclass(frozen=True)
 class FunnelConfig:
     profile_id: str = "default"
-    top_k: int = 8
-    budget_tokens: int = 800
-    vector_top_k: int = 20
-    min_similarity: float = 0.45
+    top_k: int = _ASSEMBLE_DEFAULTS.top_k
+    budget_tokens: int = _ASSEMBLE_DEFAULTS.budget_tokens
+    vector_top_k: int = _HYBRID_DEFAULTS.vector_top_k
+    min_similarity: float = _HYBRID_DEFAULTS.min_similarity
+    min_decay: float = _HYBRID_DEFAULTS.min_decay
+    rescue_min_decay: float = _HYBRID_DEFAULTS.rescue_min_decay
+    rescue_cue_min: float = _HYBRID_DEFAULTS.rescue_cue_min
     window_multiples: tuple[int, ...] = (1, 2, 4)
 
 
@@ -97,6 +111,13 @@ class FunnelStage:
     reason: str
     competitor: str | None
     signed_competitor: str | None
+    relaxed_windows: tuple[WindowHit, ...] = ()
+    relaxed_first_window: str | None = None
+    target_decay_weight: float | None = None
+    target_consolidated: bool | None = None
+    target_explicit_pin: bool | None = None
+    target_tokens: int | None = None
+    gate_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,7 +183,8 @@ def competitor_of(
 
 
 def stop_rule(report: FunnelReport) -> str:
-    return "reopen_admission" if report.dominant_loss in {"POOL_MISS", "FLOOR_KILLED"} else "continue"
+    admission = {"CONSOLIDATED_GATED", "DECAY_GATED", "POOL_MISS", "FLOOR_KILLED"}
+    return "reopen_admission" if report.dominant_loss in admission else "continue"
 
 
 def _dominant_loss(fates: Mapping[str, int]) -> str | None:
@@ -180,6 +202,14 @@ def _validate_view(view: ExplainView, config: FunnelConfig) -> None:
     for name in _VIEW_CONFIG_FIELDS:
         if getattr(view, name) != getattr(config, name):
             raise InvalidRun(f"view config mismatch: {name}")
+
+
+def _require_target_facts(view: ExplainView, probe: Any) -> None:
+    present = [getattr(view, name) is not None for name in _TARGET_FACT_FIELDS]
+    if all(present):
+        return
+    if any(present) or probe.presence.verified:
+        raise InvalidRun(f"unresolved target facts: {probe.qid}")
 
 
 def _require_counter(value: Any, key: str) -> int:
@@ -282,8 +312,11 @@ def _drive_probe(
 
     view = surface.explain(profile_id=config.profile_id, query=probe.cue, family_ids=family_ids)
     _validate_view(view, config)
+    _require_target_facts(view, probe)
 
     windows = tuple(view.windows)
+    relaxed_windows = tuple(view.relaxed_windows)
+    relaxed_first_window = next((window.label for window in relaxed_windows if window.present), None)
     first = windows[0] if windows else None
     present = bool(first.present) if first is not None else False
     if present:
@@ -318,6 +351,9 @@ def _drive_probe(
         dropped_count=dropped_count,
         served_entries=len(entries),
         top_k=view.top_k,
+        consolidated_gated=view.consolidated_gated,
+        decay_gated=view.decay_gated,
+        gate_detail=view.gate_detail,
     )
 
     confirmed = False
@@ -345,6 +381,13 @@ def _drive_probe(
         reason=reason,
         competitor=competitor,
         signed_competitor=signed_competitor,
+        relaxed_windows=relaxed_windows,
+        relaxed_first_window=relaxed_first_window,
+        target_decay_weight=view.target_decay_weight,
+        target_consolidated=view.target_consolidated,
+        target_explicit_pin=view.target_explicit_pin,
+        target_tokens=view.target_tokens,
+        gate_detail=view.gate_detail,
     )
     return ProbeFunnel(
         qid=probe.qid,
