@@ -1,0 +1,20 @@
+{
+  "schema": "mnemoseed.bench-datasets/1",
+  "datasets": [
+    {
+      "id": "longmemeval",
+      "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json",
+      "repo": "xiaowu0162/longmemeval-cleaned",
+      "file": "longmemeval_s_cleaned.json",
+      "revision": null,
+      "bytes": null,
+      "sha256": null,
+      "license": null,
+      "access_date": null,
+      "pinned": false,
+      "split_file": "splits/longmemeval-50-450.json",
+      "split_sha256": "7f0db9aefc8346893e6d12669cb2cad5921d92ea2ae274934ccd91fd59a8e782",
+      "split_source": "G:\\Development\\mzm-mempalace\\benchmarks\\lme_split_50_450.json @ 81c20ee77b40a8b4d27418e5015c521255c4d2ff"
+    }
+  ]
+}
