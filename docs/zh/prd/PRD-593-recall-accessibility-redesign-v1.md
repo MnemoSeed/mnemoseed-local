@@ -1,0 +1,230 @@
+# 召回可达性、交付与词法检索重设计 v1（#593）
+
+版本 v1。本文件是 #593 的设计门规格，只定义语义、机制、测量合同修订、切片与验收标准；不实施代码、不调参、不运行真实数据、不签署探针，也不重写存储引擎。
+
+## 来源摘要
+
+- Owner 决定（2026-12-26）：
+  - 所有记忆都会被 capture 存储；重要性、召回、梦境引擎处理与学习产出会改变记忆权重的衰退速度（这些衰减速率的既有机制见 `config.py` 的 `lambda_per_type`、`Reinforcer` 与 sweeper；本设计不修改衰减速率本身）。
+  - 衰退到最低程度的记忆可以不再进入主动召回，但用户直接说明曾经说过的事情时，必须能够被强制召回。
+  - 合并记忆的原始 chunk 保持可召回。
+  - 交付预算可以调整；具体值由本设计的调研、校准实验与外部实践决定。
+  - 批准先修 #575 的漏斗口径，再出“门槛/交付语义 + 词法并集/query boosts”的设计修订。
+- 相关 issue：#462（召回修复地基）、#575（漏斗门槛损失归因）、#576（合并记忆可达性）、#577（稀疏支路被稠密窗口截断）、#594（重复行入库成因，后续）。
+- 关联规格：[PRD-549 召回质量目标](./PRD-549-recall-quality-target-v1.md)、[PRD-550 执行态召回重设计](./PRD-550-execution-recall-redesign-v1.md)、[PRD-462 召回修复地基 v2](./PRD-462-recall-foundations-v2.md)、[真实语料召回说明](../eval/realcorpus-recall/README.md)。
+- 测量合同修订部分以本文件为版本化设计决定，替代此前在对话纪录中冻结的漏斗分类与窗口诊断口径；PRD-549 的 95% 目标、命中规则、tune/judge 分离与签署流程不变。
+
+## 目标与边界
+
+目标是消除召回面上自设的可达性上限，建立与 owner 语义一致的显式召回与主动召回分层，并引入可验证的词法/查询侧检索信号；使 PRD-549 的 95% 目标在正确的测量口径下可被真实检验。
+
+设计结论必须同时满足：
+
+- 显式召回面无永久不可服务类：已存储且未被用户删除/过期规则排除的 chunk 至少有一条可服务路径（衰减、合并、长度、重复均不得成为永久不可达原因）。
+- 主动召回面保持克制：衰减到最低的记忆默认不主动注入；只有直接线索可以强制召回。
+- 任何新检索信号都是排序增益，不是存在性门槛；不得调用模型（热路径零模型调用）。
+- 所有词法/查询信号规则确定、有界、可复现；阈值只在 tune 分集确定，judge 分集签署后只读。
+- 不改变 PRD-549 的 95% 门槛定义与签署流程；不重写存储内核的既定读序以外部分；不改捕获得中性红线；不改衰减速率本身。
+
+本设计不做：用 MemPalace 或任何其它引擎重做底座、替换 LanceDB/SQLite 存储、替换 bge-m3 嵌入模型、提出新的理论锚或修改现有锚定、签署 tune/judge 集、运行真实数据评测。需要时另立设计门。
+
+## 证据摘要（2026-12-25 只读复核）
+
+对冻结副本 `eval/corpus-baseline-home`（21,894 chunks）与 `eval/2026-11-28T10-54-15Z-recall-coverage.json` 的只读复核（已由独立设计审查复算）：
+
+| 分类 | 数量 | 说明 |
+|---|---|---|
+| 旧口径 SERVED | 7/60（11.7%） | 全部 `decay>=0.969` |
+| `POOL_MISS` 中被准入/衰减门排除 | 31/39（全体 51.7%） | 31 条 `decay<0.4`，其中 2 条同时 `consolidated=True`；全在旧 r0/r1 新近度层 |
+| `POOL_MISS` 中真正落在操作窗口（k=20）外 | 8/39（全体 13.3%） | dense rank 32–9801；7/8 是机械剥词退化 paraphrase 探针 |
+| 旧 `BUDGET_KILLED`（14 条） | 7 条可归因于字节拷贝去重折叠 + 2 条混杂（dedup 与 dropped_count 同时非零）+ 5 条单个目标块超过 800 token 预算 | 5 条目标块 850–3,252 token，含 dense rank 1 的 3,252-token 块；7 条 dedup 可归因样本的 `dedup_collapsed` 为 5–16 |
+| `FLOOR_KILLED` | 0 | 0.45 相似度底线未杀任何 source |
+
+补充（冻结副本复核）：
+
+- 按 PRD-549 文本哈希命中规则，旧输出内容命中为 15/60（25%）；旧口径只认 source id。
+- 冻结副本 chunk token 估计（`estimate_tokens`）：中位 189、P75 931、最大 79,353；>800 token 占 28.0%，>1200 占 20.4%，>2000 占 11.4%。
+- 冻结副本重复行：45.0% 的行落在字节完全相同的重复组（最大一组 71 份），归一化文本唯一率 60.5%（13,236/21,894）；`consolidated` 685、`explicit_pin` 46。
+- 粗略上限模拟（仅诊断）：去掉门与预算、在全部 21,894 行上取 dense top-8，命中 35/60（58%）；当前内核 dense top-80 内融合 sparse、无门 top-8 为 30/60，直接 sparse union 为 27/60。该模拟忽略 cue/decay/排序竞争，不作产品测量或承诺。
+
+本机 home 快照（协调者只读查看 `chunks.lance` 的 `decay_weight` 列，未由独立审查复算，`[unverified by review]`）：22,585 行；`decay<0.4` 占 50.8%，`decay<0.15` 占 47.9%（中位 0.15）；`consolidated` 685；`explicit_pin` 46；45.0% 的行在字节完全相同重复组（最大一组 71 份），归一化文本唯一率 61.7%。行内列值仅作快照；运行时以 score store（或缺失行的默认衰减曲线）为准。
+
+这些证据说明：旧的 10–13% 大部分不是检索语义能力，而是衰减/合并硬门、交付预算、重复行与测量口径混杂；旧的“POOL_MISS 65% = 嵌入语义鸿沟”结论被围栏口径误导。
+
+## 产品语义决定（owner 2026-12-26 冻结）
+
+### D1 衰减与显式/主动召回分层
+
+- 所有记忆都存储；衰减权重决定默认可及性与排序，不删除数据；衰减速率由既有重要性/召回/梦境/学习机制决定，本设计不改速率。
+- **主动召回面**（会话注入类：`POST /session/recent` 的 T1 注入与 `POST /session/recall-pending` 的 T2 注入，以及既有 `capture.auto_recall_focal_floor` 控制的等待槽选择）保持克制的活跃下限；衰减到最低的记忆默认不主动注入。本设计不改动 `auto_recall_focal_floor`（默认 0.5）与 `auto_recall_budget_chars`（默认 2400）的语义。
+- **显式召回面**（`POST /memory/recall` / `MemoryService.recall`，即 PRD-549 的测量面；含 `session_id=None`）：
+  - 衰减不是准入条件，只是既有融合分中的排序项（`weight_decay=0.2`）。存储中的 chunk 均可进入候选，包括最低衰减；显式召回面仍保留既有的 `min_similarity=0.45` 相似度底线与 honest-empty/噪声约束，只去掉衰减门与 `consolidated` 准入过滤。
+  - **准入实现选择（冻结）**：`HybridRetriever` 提供产品侧单一工厂 `explicit_filter(profile_id) -> ChunkFilter(profile_id=…, consolidated=None)`（落在 `retrieve/hybrid.py`），显式召回面通过显式 surface 参数选用它；向量轨用无衰减门槛的 filter，**graph track 与主动召回面保持 `min_decay=config.min_decay`（0.4）不变**。不采用全局 `HybridConfig.min_decay=0.0`（会把 graph track 一并打开并删除救援带语义）。
+  - 既有显式 pin 救援带（`rescue_floor`/`rescue_cue_min`）的语义保留在配置与默认路径中；在显式召回面上因无主 floor 而自然空转（`rescued` 恒为 false），需由测试断言这一空转。显式召回不接受额外第三档门槛。
+  - **显式面低衰减命中必须回弹**：owner 决定“被召回会加强记忆”；显式召回面服务的低衰减 chunk 在 `Reinforcer` 中与正常命中一样刷新基线并按 `bonus` 回弹（不只计 usage）。非显式/主动/T3 路径继续沿用既有 floor 守卫。
+  - “直接说明曾经说过的事情可被强制召回”由直接线索信号保证：S2 证明最低衰减 chunk 可准入并在语义/既有线索足够时被服务；S6 的词面/引号短语/专名/时间锚增益保证纯直接提及也能强制召回。两类验收分别在 S2 与 S6 给出具体 fixture。
+  - 测量口径不变：PRD-549 测的是显式召回面；judge 探针可以覆盖衰减或合并的记忆，显式召回面不得因这些属性恒不可达。
+
+### D2 合并记忆原件保持可召回
+
+- `consolidated` 不是召回准入条件：显式召回的向量轨不再以 `consolidated=False` 过滤。
+- 合并产生的事实/图节点可以继续作为独立候选或增益，但不得隐藏、替代原始 verbatim chunk；合并只增加访问路径，不移除原件。
+- 覆盖 #576 的可达性要求：对 prose 查询，合并后的记忆必须能通过原件或回链组件被召回；其测量切片（合成 sizing fixture）在 S2 中执行。
+- **被本决定替代的既有陈述（同 PR 更新）**：`docs/zh/design/03-storage-and-retrieval.md`（约 186、217 行）、`docs/zh/design/mvp-design.md`（约 56、111 行）、`docs/zh/prd/PRD-A2.5-baseline-fixes.md`（约 24 行）、`docs/zh/design/09-retention-redesign.md`（约 185 行）中把 `consolidated=False` 说成“杜绝 chunk+node 双表示重复命中”的段落；以及 `tests/test_retrieve_hybrid.py` 中 AC1/AC2 的相反断言。接受后果：合并事实节点与其 verbatim 原件可在显式召回面同时被服务，不做跨 kind 去重；`consolidated` 不作为额外排名项或 tie-break（与普通 chunk 同等待遇）。
+
+### D3 交付预算可调且无永久不可服务块
+
+- 交付预算可调；`top_k=8` 是 PRD-549 的冻结产品默认面，本设计不改 `top_k`，只调整 `AssembleConfig.budget_tokens` 与长条目交付策略。
+- **单条已存 chunk 不得因为自身长度超过剩余预算而被永久丢弃**。
+- 长条目采用确定性截断交付：保留原 chunk id、截断标志、原始 token 估计与字符边界安全的原文前缀；截断不改变存储原文与 provenance；命中仍可按原 chunk id 成立（PRD-549 命中规则）。
+- **命中口径不因截断放宽（冻结选择）**：保持 PRD-549 的命中规则不变（entry id ∈ 目标家族 id，或 entry 规范化文本 sha256 ∈ 目标家族文本哈希）。截断会改变返回文本，因此“仅靠文本哈希命中、由内容相同的非目标 id 代表服务”的探针在截断后可能由命中变为未命中（旧探针集最坏情况为 8/60，实际取决于选定的预算/截断策略）；这是保守口径。校准按冻结规则计分，并在诊断中单列 id 命中、内容哈希命中、截断条目命中数；不在命中规则中加入 `content_sha256` 等新字段。
+- 依据 §“预算校准”的调研/实验结论决定默认预算与单条截断上限；实验完成前保持现有默认值 800 token，不静默改写。
+
+### D4 测量合同修订（#575 的版本化决定）
+
+- 漏斗 fate 扩展，在 `SERVED` 之后、`POOL_MISS` 之前增加两个门类：
+  - `CONSOLIDATED_GATED`：目标 chunk 的 `consolidated=True`，被静态准入排除（按产品管线顺序先判）。
+  - `DECAY_GATED`：目标在静态准入后仍被动态衰减门排除（`DynamicRank.admits` 为 false）；显式 pin 通过衰减带但 `_chunk_cue_overlap < rescue_cue_min` 的救援带失败也归入本 fate，并在 `gate_detail`/reason 中区分 `decay_below_floor` 与 `rescue_cue_below_min`。
+  - 分类逻辑必须复用产品的 `StaticAdmission`/`DynamicRank` 语义与活的 retriever/assembler 配置（`memory._retriever` / `memory._assembler.config`），不得在评测侧复制默认 `HybridConfig()` 或另一套漂移判断。目标同时被两类门排除时按管线顺序记 `CONSOLIDATED_GATED`，并同时记录两类原始字段。
+  - **目标事实来源**：在调用 recall 之前读取目标事实（中性面无强化，但保持同一读取顺序，避免本次 recall 造成的任何状态变化影响分类），通过 `stores.vector.get_chunk(id)`（ScoreReader 包装）经 `ScoreReader` overlay 读取 `decay_weight` 与静态字段（`readview.py`），不得用行内快照列或默认配置；已核验存在但无法解析的目标抛 `InvalidRun`。注意：若 home 存在缺失 score 行且 `[decay].lambda_per_type` 被定制，kernel 的 missing-score 默认路径与 ScoreReader 的默认可能不一致；D4 的 target facts 以 ScoreReader 为准，S2/S4 可在 kernel 默认里传入 `lambda_per_type` 消除该差异。
+- 窗口诊断分两套：
+  - **产品窗口**：使用产品显式召回面的同一 filter 工厂（S1 落地时等价于现状的手写 filter；S2 改为调用 `explicit_filter`，neutral_app 同 PR 切换，避免漂移）。
+  - **放宽窗口（gate-relaxed）**：只按 profile 过滤，不加衰减/合并/其他门，重新测量同一深度的窗口成员关系；用于把“在窗口内但被门拦掉”和“真正不在窗口”分开。
+- 探针报告新增目标事实字段（只读、来自快照重算）：`target_decay_weight`、`target_consolidated`、`target_explicit_pin`、`target_tokens`（截断前估计）与 `relaxed_windows`/`relaxed_first_window`。
+- 既有 fate 算术（各桶之和等于被驱动探针总数）保持；`FATE_VALUES` 与报告 schema 版本号升级（`mnemoseed.funnel/2`）。`FATE_VALUES` 顺序固定为 `SERVED, CONSOLIDATED_GATED, DECAY_GATED, POOL_MISS, FLOOR_KILLED, DEDUP_COLLAPSED, RANK_CAPPED, BUDGET_KILLED`；`_dominant_loss` 的平局按此前顺序取先出现者，需在测试中钉住。`ExplainView` 新增的阈值字段（若加入）纳入 `_validate_view` 校验。
+- 漏斗默认参数（`top_k`、预算、`vector_top_k`、`min_similarity` 等）从实际产品配置对象（`AssembleConfig()` / `HybridConfig()` / 活的 retriever 配置）派生，不手写镜像常量。
+- `stop_rule`：主导损失为 `CONSOLIDATED_GATED`/`DECAY_GATED`/`POOL_MISS`/`FLOOR_KILLED` 时返回 `reopen_admission`（门类损失也属于准入问题，不再指向排序机制）。若 S7 的校准入口要求前序 funnel 的 `stop_rule == "continue"`（`probe_run.py`），则先修复主导准入损失并重跑 funnel，直到 `continue` 后再进入 calibrate。
+- 首批合成 fixture 至少包含：decay 门排除的目标、consolidated 排除的目标、两类同时排除的目标、pin 救援带 cue 不足的目标、窗口外目标、被 dedup/预算/rank 截断的目标；每个 fixture 分类唯一且算术守恒。
+- 本修订不改产品排序或召回行为；只改评测口径与报告。S1 必须把 `eval/recall_coverage.py` 中共享的 `_classify_fate` / `FATE_VALUES`（funnel 导入自该文件）及其精确元组测试一并更新（可保留原位并重导出，或迁入 `funnel.py` 后由前者重导出），避免两套桶定义。
+
+## 机制修订
+
+### M1 显式召回准入与回弹（S2）
+
+- `HybridRetriever` 新增产品侧 `explicit_filter(profile_id)` 并让 `MemoryService.recall` / `explain` 的显式 surface 使用它：`ChunkFilter(profile_id=profile_id, consolidated=None)`（无衰减门槛、无 pin 救援带需要）；`HybridConfig.min_decay` 默认仍为 0.4，graph track 仍按它过滤；主动召回面（等待槽/T1/T2）不经过该改动，保持 `auto_recall_focal_floor` 与既有选槽逻辑。显式召回仍保留 `min_similarity=0.45` 相似度底线与 honest-empty/噪声约束；只去掉衰减门与 `consolidated` 过滤。
+- `HybridRetriever._vector_track` 必须在显式 surface 下跳过 `decay < min_decay` 的救援判定（`rescued` 恒 false），`_sort_key` / `EntryFlag.RESCUED` 语义保持；新增测试断言显式面上 `rescued` 永远为 false，默认配置的既有救援测试保持绿。
+- `Reinforcer` / `decay/reinforce.py`：显式召回面服务的 chunk（含低于 0.4 的）与正常命中一样刷新基线并按 `bonus` 回弹；非显式/主动/T3 路径仍遵循既有 floor 守卫。新增测试分别覆盖显式低衰减回弹与 T3/主动路径不回弹。
+- 融合分保持现结构：`semantic + cue_overlap + 0.2*decay + centrality + activation`；decay 继续影响排序，但不做准入门。
+- 与显式 recall 相关的测试必须证明：低衰减/合并 chunk 可进入候选并在强语义/既有 cue 下被服务（具体 fixture：目标 decay≤0.05、被合并、query 与目标文本语义匹配且含重叠实体，在当前配置下进入 served top-8）；显式命中低衰减 chunk 后其 decay 回弹。纯直接提及（引号/专名/时间）的强制召回验收在 S6 完成。
+- 同 PR 更新 D2 列出的被替代文档陈述与测试；`eval/realcorpus_recall/neutral_app.py` 窗口探测改调 `explicit_filter`（与 S1 共享定义）。
+
+### M2 预截断内容去重（S4）
+
+- 折叠键采用 PRD-549 规范化文本哈希（`text_sha256`），在候选生成/截断之前折叠内容相同的拷贝：保留融合排序最好的代表，记录折叠数量与被折叠 id 集合（诊断用）；不采用字节完全相同为键（保留仅空白差异的区别，与命中规则统一）。
+- 规范化实现归属：产品侧新增单一实现 `src/mnemoseed_local/retrieve/textnorm.py`（提供与 PRD-549 同一 `mnemoseed-normalize/1` 规则的规范化与 `text_sha256`），内核只依赖该产品模块，不得导入 `eval/` 包或另写一套；eval 侧现有 `normalize.text_sha256` 保留，并增加 parity 测试断言二者在固定语料样本上逐值相等。
+- 插入点必须在 `_split_search` 动态门（step 4）之后、dense 截断（step 5）之前，否则重复仍会占据 dense 窗口。face 不持有文本，需新增只取文本列的投影读取（不得复用加载全列含向量的 `_rows_by_ids`）。
+- 有界前瞻：按 dense 排序逐行前进并按内容哈希收唯一候选，直到收集到窗口大小的唯一候选或达到 `lookahead_cap = max(dense_window * 4, 256)` 行；达到上限时记录 `dedup_lookahead_exhausted` 计数/标志，不得静默。默认 cap 可经 tune/性能证据调整。
+- 不得新增 `chunks` 表列（`snapshot_rows.py` 要求列集精确相等，`neutral.writable_state_digest` 哈希表列）；`coverage.dedup_collapsed` 保持 assembler 的既有含义。内核级去重计数器**先作为 store-local 诊断**（沿用 `near_duplicate_widenings()` 的进程内计数模式）并加单元测试；接入 wire/漏斗留给 S2/S3 之后的后续切片（D4 的 `DEDUP_COLLAPSED` 读 assembler 的 `dedup_collapsed`，不依赖内核计数器），因此不破坏 S4 与其他切片的并行文件面。
+- 重复行不删除，仍可通过代表 id/内容哈希命中（PRD-549 命中规则已按内容哈希）。
+- 覆盖冻结内核契约（`_split_search` 先按 dense 截断再融合 sparse）：去重必须进入同算法同答案的 band/scan 两条分支；若需修订内核读序，在此设计授权下以版本化契约变更实现（同步修订 `481-storage-kernel-v2.md` §3.3 与 `481-storage-kernel-v3-delta.md` R2 的步骤 5/6 及 `(dataset_id, vector_epoch)` 身份/失效规则 R8），保留 parity 测试。
+- 失败语义：文本投影/去重失败时 fail-open 回退到前一版 dense 结果并记录具名计数器与日志，不得静默改变答案；parity 测试覆盖失败分支。
+- 另立 queue issue #594 追查入库/导入侧 45% 重复行的成因（不并入本设计实现）。
+
+### M3 交付预算与长条目截断（S3）
+
+- 组装器保留总预算与 `top_k=8` 作为上下文规模限制；对单条超过剩余预算的候选不再丢弃，而是返回确定性截断前缀：
+  - 截断长度为满足 `estimate_tokens(prefix + 固定截断标记) <= remaining` 的最长 UTF-8 字符边界前缀（二分查找，确定性）；
+  - 设最小交付下限 `min_entry_tokens`（初值 32 tokens，按实验可调）：剩余预算低于该下限时不接纳该条，继续尝试后续更短候选；若所有剩余候选均不满足则停止并记 `dropped_count`；
+  - 新 wire 字段：条目级 `truncated: bool`、`original_tokens: int`（截断前 `estimate_tokens`）、`delivered_tokens`（实际交付估计）；写入 `_entry_payload`（`daemon/memory.py`）与漏斗 `_validate_wire`/条目解析；不改变 `id`/`kind` 与原文存储。
+  - 冲突组保持原子：按排序顺序为组内每个成员预留 `min_entry_tokens`，剩余预算再按排序顺序分配（确定性、可测试）；若剩余预算不足以满足组内每成员的最小交付下限，则整组丢弃并计入 `dropped_count`。Freshness-Guard 的重选循环使用截断后的 token 成本重新走同一确定性过程。
+- 截断规则只影响交付文本，不修改存储、不影响 provenance；`session/recent`/`recall-pending` 等主动注入面不采用本截断策略（保持既有行为）。
+- 预算默认值按“预算校准”实验结论决定；实验完成前保留 800 token 默认并在设计中记录待定。S3 必须同步更新所有硬编码镜像/测试 pin：`eval/realcorpus_recall/contract.py`、`tests/test_eval_realcorpus_recall/test_contract_scoring.py`、`replay.py`（改为读取实际产品默认而不是固定传 800）、`tests/test_retrieve_assemble.py` 及相关文档/guide。产品默认预算变化后，PRD-549 中“令牌预算为 800”的字面值以 PRD-593 的校准记录与产品配置为准（在 PRD-549 加指向注记或记录 supersede 条目，不改 95% 门槛与命中口径）。
+- 机制生效后 `BUDGET_KILLED` 桶预期显著下降，仅在下限不足或预算耗尽时出现；需在 S3 的漏斗记录与测试中钉住这一预期。
+
+### M4 词法候选并集与融合（S5）
+
+- 修复 #577：sparse/词法候选不得只在 dense 先截断后的窗口内融合。第一实现选择 **面内 sparse（Option A）**：对现有 bge-m3 sparse 向量在 face 上构建 CSR 索引与范数的内存视图，全库计算 sparse 相似度取 top-K，与 dense top-K 在截断前并集后融合；不新增 LanceDB FTS 索引/数据集 `_indices/`（若实测证明不足再另立设计门评估 FTS）。
+- 并集**始终开启**，融合权重（向量/BM25/稀疏）在 `HybridConfig` 中可配置并在 tune 分集确定；不承诺“零配置逐字节一致”，保留“权重为 0 时该项贡献为 0 且不改变其余项的字节结果”；parity 指 band vs projection scan 同算法同答案与既有 exact-scan 保证。
+- 候选宽度初值取 `top_k` 的 ≥3×（现 `vector_top_k=20`，可按 tune 集与性能证据调整），并集后再截断；平台实现必须支持中文/英文/代码混合（CJK 用字符 n-gram 或等价分词；具体分词只在词法项内部定义并测试）。
+- 冻结契约修订：本设计授权修订 `_split_search` 步骤 5/6 的读序（同步 `481-storage-kernel-v2.md` §3.3、`481-storage-kernel-v3-delta.md` R2，及 `(dataset_id, vector_epoch)` 的 identity/失效规则 R8）；band 与 projection scan 两分支必须同算法同答案、score 权重为零时其余项逐字节一致；性能/内存预算在 PR 预注册。
+- 失败语义：sparse 并集/计算失败时 fail-open 回退到前一版 dense+sparse 窗口答案并记录具名计数器与日志；parity 测试覆盖失败分支。
+- 操作必须确定性、无模型调用、可复现。
+
+### M5 Query 侧信号与清洗（S6a/S6b/S6c）
+
+全部是排序增益，不得作为硬过滤；规则确定、有界扫描、无模型调用，阈值在 tune 分集确定，规则摘要与任何词表须记入运行账本；禁止按单条目标编词或写入目标标识。新增分项保持既有分项顺序与语义，新项按固定顺序追加；每个新项权重为 0 时其余项与未启用时逐字节一致（PRD-550 的 `exec_state` 若落地，与本设计的分项顺序由同一个常量表定义）。
+
+- **S6a 词面内容项**：查询内容词（去停用词/标准化后）对候选文本的 BM25 或加权重叠分项；df 来源固定为当前候选池（并集后的候选文档集），不依赖全库 df 索引；与实体/tool/context 的既有 `cue_overlap` 分开计分。
+- **S6b 短语/专名/稀有标识符**：查询中引号/反引号内短语、路径、哈希、标识符、工具名或大小写专名的精确/组成匹配增益；稀有度以当前候选池 df 或确定性模式类判定，普通高频词不得当专名；每项单独 ablate。
+- **S6c 时间锚**：解析查询中的相对/绝对时间表述（yesterday、N days/weeks/months ago、last week/month/year、显式日期），相对查询时间形成时间窗并加排序增益；需把 `now` 线程化进 cue 提取（`CueExtractor.extract` 目前无时钟）与 `HybridRetriever.recall` 的现有 `now` 一致；与 decay 年龄惩罚分离（只改排序、不改准入）。
+- **Query 清洗（S6d，后续可选、默认关闭）**：对超长或含包装提示的查询提取实际提问/末句/尾部（参照 MemPalace 有界策略），先测量真实 recall query 的污染率并过 tune；未证明收益前不启用；若启用，明确是否让清洗后的文本参与 embedding（会改变长查询语义排序），单独验收。
+- **不采用**：AAAK 压缩、热路径 LLM rerank、LongMemEval 专用偏好正则、按题重建索引。
+
+### M6 候选池与上下文（S5/S6 内标定）
+
+- 去重后候选池扩大（`vector_top_k` 现为 20，可按 tune 与性能标定；至少覆盖 top_k=8 的 3–10× 唯一候选）；`top_k=8` 交付语义固定，预算校准另有结论时不改。
+- 邻块 hydration（±1 邻块）仅作为可选后续切片，不在本 v1 必做；若加入不得改变条目 id 与命中规则，需单独验收。
+
+## 预算校准（由本设计委托并由实现阶段决定默认值）
+
+### 外部实践调研（2026-12-26 只读抓取；未经独立设计审查复核 `[unverified]`）
+
+| 系统/来源 | 观察到的做法 | 对我们的含义 |
+|---|---|---|
+| MemPalace（本地 fork `G:\Development\mzm-mempalace`，MIT） | 产品 `search_palace` 默认 `limit=5`，返回完整 drawer 文本，无 token 预算；`_expand_with_neighbors` hydration 每块最多约 10,000 字符（约 2.5k tokens）；LongMemEval harness 先取 top-50 再重排；对话按 ~800 字符 exchange 切块 | 返回完整原文的体验来自“不因为长度丢条目”；但 5 条完整抽屉可能膨胀上下文，不能直接照搬 |
+| Mem0 `mem0/memory/main.py`（GitHub main，2026-12-26 访问） | `search` 与 `get_all` 默认 `top_k=20`；向量检索内部 `internal_limit = max(limit*4, 60)` 过取；BM25/关键词路取同宽候选，与语义结果并集后按融合分截断到 `limit`；默认相似度阈值 0.1；返回完整 memory items，无输出 token 预算 | 过取 4× 起步、下限 60；向量与关键词在截断前并集；默认 top_k 比我们大 |
+| LangChain `langchain_core/vectorstores/base.py`（GitHub master，2026-12-26 访问） | `similarity_search` 默认 `k=4`；MMR 默认 `fetch_k=20`（先取 20 再选 k）；支持 `score_threshold` | 4–8 条是常见默认；先取大于 k 的候选再重排 |
+| LlamaIndex `llama_index/core/constants.py`（GitHub main，2026-12-26 访问） | `DEFAULT_SIMILARITY_TOP_K=2`；`DEFAULT_CHUNK_SIZE=1024` tokens、overlap 20 tokens | 小块/小 top-k 常见；固定块大小约 1k tokens |
+| Anthropic《Effective context engineering for AI agents》（2025-09-29） | 上下文是有限注意力预算，随 token 增长出现 context rot；原则是找到“最小的高信号 token 集合”；对可引用对象用轻量标识符按需取回，而不是全部塞入上下文 | 预算不应盲目放大；但预算约束必须与“记忆能被找到/能取回”分离，不能把整条记忆直接丢弃 |
+
+结论：外部通行做法支持**小 top-k + 过取后重排 + 在预算内交付原文/有 provenance 的截断**；没有权威证据支持“800 token 硬预算丢弃整条记忆”。本设计选择**固定全局 token 预算 + 单条确定性截断 + 保留原 id/provenance**，不采用自适应预算与 selective expansion（留待后续有证据时再议）。外部数字只是参照，不直接作为我们的默认值。
+
+### 校准实验（实现切片 S3 内执行；默认值由结果决定）
+
+- 变量：总预算 `B ∈ {800, 1200, 1600, 2400, 3200}` tokens；单条截断上限 `C ∈ {无额外上限（只受剩余预算限制）, 600, 800, 1200}` tokens（至少跑 `C=无上限` 与 `C=800` 两臂）；`top_k=8` 固定；另设两个对照臂：`B=800` 的现行行为（超预算丢弃）与诊断用 `B=无上限/无截断`（只用于归因，不作产品默认）。
+- 数据集顺序：先用冻结副本/旧探针做诊断标定（只作方向，不作声明）；再用 PRD-549 的 tune 分集决定默认值；judge 分集密封后只跑一次用于最终判定。judge 不用于选值。
+- 指标：PRD-549 冻结命中规则（id 或内容哈希）下的内容命中@8、hit 数/分母、id 命中/哈希命中分列、honest-empty 正确率、`tokens_used` 分布、被截断条目数与截断比例、dropped_count、延迟、噪声比例（诊断）；长条目（>800 token）可服务性单独报告；因截断导致的哈希命中回退（D3）按最坏情况预期单列。
+- 决策规则：在不造成 honest-empty/噪声/延迟回归的臂中，选使 tune 集命中达到目标且**最小**的预算与最简截断规则（同分取更小预算、更大截断上限）；结果与具体值写入配置默认值、PRD 验收记录与 guide 文档。若实验显示 800 已足够，则保持 800 并记录证据。
+- 在实验完成前保持 800 token 默认不变；不得把实验用的临时值静默暴露为产品默认。
+
+### 设计陷阱（实现必须覆盖）
+
+- token 估计是启发式（CJK 1/字 + 其他字符/4），代码/数字/长英文串会偏差；截断与预算判定必须用同一 `estimate_tokens` 并留边界测试。
+- 截断必须在 UTF-8 字符边界上，不得切开多字节字符；保留原 chunk id、`truncated`、`original_tokens` 等字段，存储原文不变。
+- 去重、截断、top-k 的交互要固定顺序：先内容去重 → 排序准入 → 预算内截断交付；同一输入同配置必须逐字节确定。
+- 现有测试对默认 800 token 的 pin、评测契约与 guide 文案必须同步更新，并在 PR 里逐条列出。
+- 已按原 id 交付的目标不得判为 miss；仅靠文本哈希命中、代表 id 不同且被截断的探针按 D3 冻结选择记 miss 并在诊断中单列；不能因截断改变命中口径。
+
+## 切片与验收
+
+所有 S2–S6 切片的验收必须包含：在 21,894 行冻结副本上测显式召回各段（独立于嵌入耗时的机制段与总延迟分开）p50/p95 与 RSS 增量；机制段 p50 相对 main 基线回归不超过 10%，且不得越过预注册的机制段预算（以 `481-storage-kernel-v3-delta` R4 实测 µs/行外推，上限 50 ms）；RSS 增量与全文/稀疏遍历的时间、内存预算须在 PR 中预注册并测量；任何超出预注册预算的回归阻止合并。
+
+| 切片 | 覆盖 issue | 范围 | 主要文件面 | 依赖 | 验收标准 |
+|---|---|---|---|---|---|
+| S1 | #575 | 漏斗合同 v2：门类 fate、放宽窗口、目标事实字段（经 ScoreReader/get_chunk 的实时目标事实）、fate 顺序与平局、stop_rule、配置默认从产品配置派生；更新共享 `_classify_fate`/`FATE_VALUES`（含精确元组测试） | `eval/realcorpus_recall/funnel.py`、`neutral_app.py`、`eval/recall_coverage.py`、`tests/test_eval_realcorpus_recall/test_funnel.py`、`tests/test_eval_recall_coverage.py` | 本设计通过 | 衰减门/合并门/双门/pin 救援带 cue 不足/窗口外/dedup/预算/rank 各 fixture 分类唯一且算术守恒；目标未解析抛 InvalidRun；产品排序零改动；默认派生与 `_validate_view` 通过；全量门绿 |
+| S1b | #575 | 用修正后的口径在冻结副本上产出诊断基线记录（非签署、非产品声明）；记录来源/命令/限制 | `docs/zh/eval/` 或 PRD-462 实测记录 | S1 | 旧探针逐条可分桶；gate-relaxed 窗口可复核；不改产品与在线 home |
+| S3 | 预算校准 | 长条目截断交付（二分前缀、最小交付下限、冲突组原子、Freshness 循环重算、wire 字段）+ 预算校准实验与默认值选择；更新 contract/replay/tests/guide 的 800 镜像 | `retrieve/assemble.py`、`daemon/memory.py`、`eval/realcorpus_recall/{contract.py,replay.py}`、`tests/test_retrieve_assemble.py`、`tests/test_eval_realcorpus_recall/test_contract_scoring.py`、`tests/test_eval_realcorpus_recall/test_replay_product_binding.py`、文档 | 本设计通过（可与 S1 并行） | 长块不再因自身超预算永久不可服务；截断保留 provenance 与新 wire 字段；BUDGET_KILLED 显著下降且仅在下限/预算耗尽时出现的预期钉住；实验记录与默认值有据；honest-empty/延迟不回归；全量门绿 |
+| S2 | #576 | 显式召回准入：`explicit_filter`、consolidated 原件保留、graph/active 面保持 floor、保持 `min_similarity`、救援带空转断言、低衰减显式命中回弹；被替代文档/测试更新；neutral_app 切到 `explicit_filter`；合并记忆可达性合成 fixture | `retrieve/hybrid.py`、`daemon/memory.py`、`decay/reinforce.py`、`storage/ports.py`、`eval/realcorpus_recall/neutral_app.py`、`docs/zh/design/{03-storage-and-retrieval.md,mvp-design.md,09-retention-redesign.md}`、`docs/zh/prd/PRD-A2.5-baseline-fixes.md`、对应测试 | 本设计 + S1 + S3（避免 neutral_app/memory.py 并发冲突） | 最低衰减/合并 chunk 在强语义/既有 cue 的 fixture 下被服务；显式低衰减命中回弹；主动召回面不注入低衰减记忆；#576 sizing 断言；tune 集 honest-empty/噪声不回归；全量门绿 |
+| S4 | #594 关联（不覆盖；#594 另立） | 预截断内容去重（规范化文本哈希键、step 4→5 之间、只取文本投影、有界前瞻 cap 与耗尽记录、store-local 内核诊断计数器、band/scan parity、失败 fail-open、无新列）；产品侧 `retrieve/textnorm.py` 与 eval 规范化 parity 测试 | `storage/drivers/lancedb_embedded.py`、`storage/vector_face.py`、`retrieve/textnorm.py`、`docs/zh/design/481-storage-kernel-*.md`、对应测试 | 本设计通过（可与 S2/S3 文件面不相交并行） | 重复不占候选/交付位；band vs scan parity；归一化 parity 测试通过；exact-scan/性能界不破；失败分支有计数器/回退；全量门绿 |
+| S5 | #577 | 面内 sparse CSR 全库词法候选并集（始终开启、权重可配、先并集后融合截断）、候选池扩大、内核契约修订与 parity；同步 vector_top_k/窗口 pin | `storage/drivers/lancedb_embedded.py`、`storage/vector_face.py`、`retrieve/hybrid.py`、`tests/test_retrieve_hybrid.py`（839–844 的 `vector_top_k==20`/`min_decay==0.4` pin）、`eval/recall_coverage.py`（115、879–881 的 `_WINDOW=20` 守卫与 `AssembleConfig()` 读取）、`docs/zh/design/481-storage-kernel-*.md`、对应测试 | 本设计 + S4 + S2（同文件域串行） | 精确标识符在 dense 窗口外可由词法路召回；权重为 0 时其余项一致；band vs scan parity 与性能界绿；失败 fail-open；窗口 pin 同步 |
+| S6a | #593 | query 词面内容项（候选池 df BM25/加权重叠，独立分项） | `retrieve/cues.py`、`retrieve/hybrid.py`、对应测试 | 本设计 + S5 | tune 集 ablate 增益稳定；judge 前不发布质量声明；honest-empty/噪声不回归；规则摘要入账本 |
+| S6b | #593 | 引号短语、专名、稀有标识符 boost（候选池 df/模式类；逐项 ablate） | `retrieve/cues.py`、`retrieve/hybrid.py`、对应测试 | S6a | 同上；每项单独消融记录；无按条词表 |
+| S6c | #593 | 时间锚 boost（解析相对/绝对时间、now 线程进 cue 提取）+ 直接提及强制召回 fixture | `retrieve/cues.py`、`retrieve/temporal.py`、`retrieve/hybrid.py`、对应测试 | S6b | 最低衰减 chunk 在纯直接提及（引号/专名/时间）下被服务；与 decay 分离；不回归 |
+| S7 | #462/#593 | 修订后基线复测、tune/judge 验证与 PRD-549 95% 判定；先 funnel→按 stop_rule 处理→再 calibrate 的顺序 | eval 记录文档 | S1b–S6c | 单侧 Clopper–Pearson 下界 ≥0.95 或按 owner 重评；记录输入快照/版本/泄漏边界；校准前序 stop_rule 满足 |
+
+依赖顺序：设计合并后 S1 与 S3 可并行（文件面不相交）；S1b 依赖 S1；S2 依赖 S1 与 S3（neutral_app 共享 filter、memory.py wire 字段）；S4 可与 S2/S3 并行（文件面不相交）；S5 依赖 S4 与 S2；S6a → S6b → S6c 在同一 cue/hybrid 文件域串行且依赖 S5；S7 最后。S6d（query 清洗）为可选后续，不在 v1 必做。所有切片沿用 issue → 分支 → PR → 独立 QA → 合并纪律，每个 PR 只含一个切片。
+
+## 停止条件与重评条件
+
+- 若 S1b 显示真实窗口 miss 仍是主导且与门/预算/重复无关，则优先回到候选生成/表示层设计，不把 S2–S6 当作已证明收益。
+- 若 S2–S6c 完成后 tune 集仍低于约定门槛且残差集中在语义鸿沟（而非门/预算/词法信号），则另立设计门评估嵌入模型/上下文表示/块粒度或跨引擎对照；不得用 judge 调参。
+- 若任一机制破坏 verbatim 红线、provenance、确定性、诚实空结果或跨平台门，停止该切片并回滚。
+- 若 owner 更改抽样框/95% 门槛/主动召回语义，返回本设计重议。
+
+## 理论锚
+
+| 编号 | 来源 | 已验证规律 | 设计规则 |
+|---|---|---|---|
+| R4 | Tulving 与 Thomson 1973，编码特异性，见 [理论文献表](../design/REFERENCES.md) | 提取取决于线索与编码语境的匹配 | 显式召回必须保留用户原始 cue 的词面与语境；强直接线索可以触发低衰减记忆的召回；词法/时间/专名信号只放大已有匹配，不改写线索。 |
+| R47 | Tulving 与 Pearlstone 1966，可得与可及，见 [理论文献表](../design/REFERENCES.md) | 内容已存储与在特定线索下可提取是两件不同的事 | 衰减记忆仍在库中，只是默认可及性低；直接线索可以恢复可及性；漏斗诊断把“未存储/未核验”与“存储但未服务”分开，不把可及性失败写成不存在。 |
+
+机制层（门、预算、去重、BM25/词法并集、boost、截断）都是工程决定或经验标定，不是理论推导。**明确不借用**：脑区类比、遗忘曲线常数或生物机制；米勒 7±2 与考恩容量（R13）；ACT-R 基线与衰减排序动力学（R23，衰减速率与既有衰减常量不由本设计修改）；提取诱发遗忘（R28）；情绪与唤醒调制（R44/R45）；知道感与残迹钩子（R48）；厂商基准、自评问卷与代理自判；LongMemEval 基准分数与按题词表。
+
+## 关联文件
+
+- 质量口径与 probe 保管：[PRD-549](./PRD-549-recall-quality-target-v1.md)
+- 执行态机制（本设计不改变其归属，仅让测量不再误报损失）：[PRD-550](./PRD-550-execution-recall-redesign-v1.md)
+- 测量实现与既有漏斗：`src/mnemoseed_local/eval/realcorpus_recall/funnel.py`、`neutral_app.py`、`replay.py`、`contract.py`、`eval/recall_coverage.py`
+- 产品召回与交付：`src/mnemoseed_local/retrieve/hybrid.py`、`retrieve/readview.py`、`retrieve/cues.py`、`retrieve/temporal.py`、`retrieve/textnorm.py`、`storage/drivers/lancedb_embedded.py`、`retrieve/assemble.py`、`daemon/memory.py`、`decay/reinforce.py`
+- 冻结内核与契约相关：`docs/zh/design/481-storage-kernel-v2.md`、`docs/zh/design/481-storage-kernel-v3-delta.md`、`docs/zh/design/03-storage-and-retrieval.md`、`docs/zh/design/mvp-design.md`、`docs/zh/design/09-retention-redesign.md`
+- 冻结语料诊断证据：`eval/2026-11-28T10-54-15Z-recall-coverage.json`、`eval/corpus-baseline-home`（未改动）
