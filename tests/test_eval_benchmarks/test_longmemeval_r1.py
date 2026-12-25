@@ -7,6 +7,7 @@ import pytest
 from bench_support import FakeEmbedder, make_entry
 
 from mnemoseed_local.eval.benchmarks import longmemeval
+from mnemoseed_local.eval.benchmarks.cache import EvalEmbeddingCache
 from mnemoseed_local.eval.benchmarks.errors import DatasetError
 from mnemoseed_local.eval.benchmarks.metrics import score_retrieval
 
@@ -110,6 +111,53 @@ def test_retrieve_r1_scores_ranked_answer_and_abs_as_ordinary() -> None:
     scores = score_retrieval(result.served_ids, parsed.answer_session_ids)
     assert scores["session_recall_any@5"] == 1.0
     assert scores["binary_ndcg@10"] == pytest.approx(1.0 / 1.584962500721156)
+
+
+def test_retrieve_r1_preserves_mixed_case_session_text_and_query(tmp_path: Path) -> None:
+    entry = make_entry(
+        "Mixed_Case_Q",
+        "Where Is Alpha?",
+        [
+            (
+                "s1",
+                [
+                    ("user", "Alpha Is HERE"),
+                    ("assistant", "ignored reply"),
+                    ("user", "Second User Turn"),
+                ],
+            ),
+            ("s2", [("user", "Beta NOISE")]),
+        ],
+        ["s1"],
+    )
+    parsed = longmemeval.parse_entries([entry])[0]
+    corpus = longmemeval.build_session_corpus(parsed)
+    assert corpus[0].text == "Alpha Is HERE\nSecond User Turn"
+    assert corpus[1].text == "Beta NOISE"
+    embedder = FakeEmbedder(
+        {
+            "Where Is Alpha?": [1.0, 0.0],
+            "Alpha Is HERE\nSecond User Turn": [1.0, 0.0],
+            "Beta NOISE": [0.0, 1.0],
+        },
+        strict_vectors=True,
+    )
+    cache = EvalEmbeddingCache(
+        embedder,
+        cache_dir=tmp_path / "cache",
+        embedder_model_version="fake@0123456789abcdef",
+        driver="fake",
+        pooling="mean",
+        dtype="float32",
+        tokenizer_identity="fake-tokenizer",
+        truncation=False,
+        max_length=64,
+    )
+    result = longmemeval.retrieve_r1(parsed, cache)
+    assert result.served_ids == ("s1", "s2")
+    assert "Where Is Alpha?" in embedder.texts_seen()
+    assert "Alpha Is HERE\nSecond User Turn" in embedder.texts_seen()
+    assert "where is alpha?" not in embedder.texts_seen()
 
 
 def test_retrieve_r1_is_fresh_per_question() -> None:

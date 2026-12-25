@@ -14,6 +14,8 @@ from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun, load_str
 from mnemoseed_local.storage.ports import EmbeddingResult
 
 CANDIDATE_DEPTH = 50
+REFERENCE_PROTOCOL = "mempalace-raw-session@81c20ee"
+REFERENCE_EMBEDDER = "chroma-default/all-MiniLM-L6-v2"
 
 
 class DenseEmbedder(Protocol):

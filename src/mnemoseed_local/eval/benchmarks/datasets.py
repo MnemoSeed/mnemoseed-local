@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import stat
 from collections.abc import Mapping, Sequence
@@ -15,6 +14,7 @@ from mnemoseed_local.eval.benchmarks.errors import (
     DatasetRefused,
     DatasetVerificationError,
 )
+from mnemoseed_local.eval.benchmarks.hashing import sha256_file
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun, load_strict_json
 
 MANIFEST_SCHEMA = "mnemoseed.bench-datasets/1"
@@ -43,14 +43,6 @@ DATASET_KEYS = frozenset(
 )
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _is_sha256(value: object) -> TypeGuard[str]:
@@ -330,13 +322,17 @@ def clean_held_out_ids(catalog: SplitCatalog) -> tuple[str, ...]:
 def select_split(split: str, qids: Sequence[str], catalog: SplitCatalog) -> tuple[str, ...]:
     if split == "full":
         return tuple(qids)
-    selected: frozenset[str]
     if split == "dev":
-        selected = frozenset(catalog.dev)
+        required = catalog.dev
     elif split == "held-out":
-        selected = frozenset(catalog.held_out)
+        required = catalog.held_out
     elif split == "clean-held-out":
-        selected = frozenset(clean_held_out_ids(catalog))
+        required = clean_held_out_ids(catalog)
     else:
         raise DatasetError(f"unknown split: {split}")
+    available = frozenset(qids)
+    missing = [qid for qid in required if qid not in available]
+    if missing:
+        raise DatasetError(f"split {split} references ids absent from dataset: {', '.join(missing)}")
+    selected = frozenset(required)
     return tuple(qid for qid in qids if qid in selected)

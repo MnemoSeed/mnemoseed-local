@@ -39,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--model-cache", default=None)
     run.add_argument("--cache-dir", default=None)
     run.add_argument("--resume", action="store_true")
+    run.add_argument("--code-revision", default=None)
 
     verify = sub.add_parser("verify-dataset", help="verify a manifest entry and dataset bytes")
     verify.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -64,6 +65,7 @@ def _run_command(args: argparse.Namespace, embedder_provider: EmbedderProvider |
         temp_root=Path(args.temp_root) if args.temp_root else None,
         model_cache_dir=Path(args.model_cache) if args.model_cache else None,
         cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+        code_revision=args.code_revision,
     )
     result = run_retrieval(request, embedder_provider=embedder_provider)
     print(

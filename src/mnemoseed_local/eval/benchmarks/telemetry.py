@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from datetime import UTC, datetime
 
 _MB = float(1024 * 1024)
+logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def current_rss_mb() -> float:
+def current_rss_mb() -> float | None:
     if sys.platform == "win32":
         value = _rss_windows()
-        return 0.0 if value is None else value
-    if sys.platform.startswith("linux"):
+    elif sys.platform.startswith("linux"):
         value = _rss_linux()
-        return 0.0 if value is None else value
-    return 0.0
+    else:
+        value = None
+    if value is None:
+        logger.warning("process RSS probe unavailable on platform %s", sys.platform)
+    return value
 
 
 def _rss_windows() -> float | None:

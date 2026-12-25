@@ -27,6 +27,7 @@ def test_packaged_manifest_marks_longmemeval_unpinned_and_pins_split() -> None:
     assert b"\r" not in raw_split
     assert datasets.sha256_file(split_path) == pin.split_sha256
     assert pin.split_sha256 == "0035a46a49f6b5fb7e60f021eeb35677808925cb176d9f13d29ad61602ce0781"
+    assert pin.split_source == "mzm-mempalace@81c20ee:benchmarks/lme_split_50_450.json"
     with pytest.raises(DatasetRefused):
         datasets.verify_dataset("longmemeval", split_path)
 
@@ -74,6 +75,15 @@ def test_verify_dataset_rejects_wrong_byte_count(tmp_path: Path) -> None:
     fixture = write_manifest(tmp_path, dataset_bytes=b"original")
     fixture.dataset_path.write_bytes(b"original-plus")
     with pytest.raises(DatasetVerificationError):
+        datasets.verify_dataset("longmemeval", fixture.dataset_path, manifest_path=fixture.manifest_path)
+
+
+def test_verify_dataset_rejects_byte_count_mismatch_while_sha_matches(tmp_path: Path) -> None:
+    fixture = write_manifest(tmp_path, dataset_bytes=b"abcd")
+    doc = json.loads(fixture.manifest_path.read_text(encoding="utf-8"))
+    doc["datasets"][0]["bytes"] = len(fixture.data) + 1
+    fixture.manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DatasetVerificationError, match="bytes"):
         datasets.verify_dataset("longmemeval", fixture.dataset_path, manifest_path=fixture.manifest_path)
 
 
@@ -135,6 +145,13 @@ def test_manifest_rejects_duplicate_ids_duplicate_keys_and_fabricated_hashes(tmp
     with pytest.raises(DatasetError, match="sha256"):
         datasets.load_manifest(unpinned.manifest_path)
 
+    unpinned_bytes = write_manifest(tmp_path / "ub", dataset_bytes=b"[]", pinned=False)
+    doc = json.loads(unpinned_bytes.manifest_path.read_text(encoding="utf-8"))
+    doc["datasets"][0]["bytes"] = len(unpinned_bytes.data)
+    unpinned_bytes.manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DatasetError, match="bytes"):
+        datasets.load_manifest(unpinned_bytes.manifest_path)
+
 
 def test_manifest_rejects_unsafe_split_path_and_bad_sha_shape(tmp_path: Path) -> None:
     fixture = write_manifest(tmp_path, dataset_bytes=b"[]")
@@ -179,6 +196,21 @@ def test_split_selection_covers_all_named_splits_and_excludes_contaminated_held_
     assert datasets.select_split("full", qids, verified.split) == tuple(qids)
     with pytest.raises(DatasetError):
         datasets.select_split("bogus", qids, verified.split)
+
+
+def test_split_selection_rejects_split_ids_absent_from_dataset(tmp_path: Path) -> None:
+    fixture = write_manifest(
+        tmp_path,
+        dataset_bytes=b"[]",
+        split={"dev": ["q-a", "q-b"], "held_out": ["q-h"], "seed": 1, "dev_size": 2},
+    )
+    verified = datasets.verify_dataset(
+        "longmemeval", fixture.dataset_path, manifest_path=fixture.manifest_path
+    )
+    with pytest.raises(DatasetError, match="absent"):
+        datasets.select_split("dev", ["q-a"], verified.split)
+    with pytest.raises(DatasetError, match="absent"):
+        datasets.select_split("held-out", ["q-a", "q-b"], verified.split)
 
 
 def test_split_catalog_rejects_bad_shape(tmp_path: Path) -> None:

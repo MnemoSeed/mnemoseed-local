@@ -7,8 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from mnemoseed_local.eval.benchmarks.models import MODEL_FILE_NAMES
+from mnemoseed_local.eval.realcorpus_recall.neutral import MODEL_FILE_NAMES
 from mnemoseed_local.storage.ports import DriverInfo, EmbeddingResult, SparseVector
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def sha256_bytes(data: bytes) -> str:

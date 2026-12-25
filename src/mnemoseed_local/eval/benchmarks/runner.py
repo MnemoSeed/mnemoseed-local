@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
@@ -27,6 +26,7 @@ from mnemoseed_local.eval.benchmarks.errors import (
     ModelCacheError,
     UnsupportedBenchmarkError,
 )
+from mnemoseed_local.eval.benchmarks.hashing import canonical_json, sha256_text
 from mnemoseed_local.eval.benchmarks.isolation import (
     BenchHome,
     benchmark_home,
@@ -68,16 +68,8 @@ class RunRequest:
     code_revision: str | None = None
 
 
-def _canonical_json(payload: object) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def _sample_digest(qids: Sequence[str]) -> str:
-    return _sha256_text(_canonical_json(list(qids)))
+    return sha256_text(canonical_json(list(qids)))
 
 
 def _default_temp_root() -> Path:
@@ -138,7 +130,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _append_line(handle: Any, document: Mapping[str, Any]) -> None:
-    handle.write(_canonical_json(dict(document)) + "\n")
+    handle.write(canonical_json(dict(document)) + "\n")
     handle.flush()
 
 
@@ -202,6 +194,7 @@ def _config_digest(
     split_sha256: str,
     identity: EmbedderIdentity,
     retrieval_params: Mapping[str, Any],
+    code_revision: str,
 ) -> str:
     payload = {
         "benchmark": request.benchmark,
@@ -212,14 +205,17 @@ def _config_digest(
         "dataset_sha256": dataset_sha256,
         "split": request.split,
         "split_sha256": split_sha256,
+        "code_revision": code_revision,
         "embedder_model_version": identity.embedder_model_version,
         "embedding_identity": _embedding_identity_dict(identity),
         "fusion_weights_digest": None,
         "retrieval_params": dict(retrieval_params),
+        "reference_protocol": longmemeval.REFERENCE_PROTOCOL,
+        "reference_embedder": longmemeval.REFERENCE_EMBEDDER,
         "now_basis": NOW_BASIS_R1,
         "harness_version": schema.HARNESS_VERSION,
     }
-    return _sha256_text(_canonical_json(payload))
+    return sha256_text(canonical_json(payload))
 
 
 def _mean(values: Sequence[float]) -> float | None:
@@ -296,7 +292,7 @@ def _build_result(
     items: list[dict[str, Any]],
     cache_stats: Mapping[str, Any],
     latency_ms: float,
-    rss_mb: float,
+    rss_mb: float | None,
     cost_rows: list[dict[str, Any]],
     status: str,
     code_revision: str,
@@ -322,6 +318,8 @@ def _build_result(
         "fusion_weights_digest": None,
         "retrieval_params": dict(retrieval_params),
         "embedding_identity": _embedding_identity_dict(identity),
+        "reference_protocol": longmemeval.REFERENCE_PROTOCOL,
+        "reference_embedder": longmemeval.REFERENCE_EMBEDDER,
         "now_basis": NOW_BASIS_R1,
         "answerer_model": None,
         "judge_model": None,
@@ -413,6 +411,7 @@ def run_retrieval(
             split_sha256=verified.split_sha256,
             identity=identity,
             retrieval_params=retrieval_params,
+            code_revision=code_revision,
         )
         resumed = (
             _resume_items(out_path, config_digest=config_digest, selected_qids=selected_qids)

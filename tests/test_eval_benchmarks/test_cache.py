@@ -4,9 +4,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from bench_support import FakeEmbedder
 
 from mnemoseed_local.eval.benchmarks.cache import EvalEmbeddingCache
+from mnemoseed_local.eval.benchmarks.errors import CacheError
 
 
 def _cache(tmp_path: Path, embedder: FakeEmbedder, **overrides: Any) -> EvalEmbeddingCache:
@@ -118,6 +120,21 @@ def test_cache_records_hold_no_business_state_or_raw_text(tmp_path: Path) -> Non
     for marker in ("profile", "profile_id", "session", "chunk", "query", "qid"):
         assert marker not in record["key_parts"]
         assert marker not in record["embedding"]
+
+
+@pytest.mark.parametrize("field", ["key", "key_parts"])
+def test_cache_record_key_or_parts_mismatch_raises_cache_error(tmp_path: Path, field: str) -> None:
+    cache = _cache(tmp_path, FakeEmbedder())
+    cache.embed("alpha")
+    record_path = next((tmp_path / "embedding-cache").rglob("*.json"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if field == "key":
+        record["key"] = "0" * 64
+    else:
+        record["key_parts"]["driver"] = "tampered-driver"
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(CacheError, match="mismatch"):
+        _cache(tmp_path, FakeEmbedder()).embed("alpha")
 
 
 def test_cache_stats_reports_counts_and_timing_snapshot(tmp_path: Path) -> None:

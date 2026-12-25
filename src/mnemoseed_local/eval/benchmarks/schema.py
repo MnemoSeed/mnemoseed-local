@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -12,6 +10,7 @@ from typing import Any, NoReturn, TypeGuard
 from mnemoseed_local.eval.benchmarks.cost import COST_PHASES
 from mnemoseed_local.eval.benchmarks.datasets import SPLIT_NAMES
 from mnemoseed_local.eval.benchmarks.errors import ResultSchemaError
+from mnemoseed_local.eval.benchmarks.hashing import canonical_json, sha256_text
 from mnemoseed_local.eval.benchmarks.metrics import DEFAULT_METRICS
 
 RESULT_SCHEMA = "mnemoseed.bench-result/1"
@@ -42,6 +41,8 @@ _TOP_KEYS = frozenset(
         "fusion_weights_digest",
         "retrieval_params",
         "embedding_identity",
+        "reference_protocol",
+        "reference_embedder",
         "now_basis",
         "answerer_model",
         "judge_model",
@@ -130,10 +131,6 @@ def _check_finite(value: object, label: str) -> None:
     _fail(f"{label}: unsupported JSON value")
 
 
-def _canonical_json(payload: object) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-
-
 def determinism_digest(items: Sequence[Mapping[str, Any]]) -> str:
     projection: list[dict[str, Any]] = []
     for index, item in enumerate(items):
@@ -155,8 +152,7 @@ def determinism_digest(items: Sequence[Mapping[str, Any]]) -> str:
                 "metrics": {key: metrics[key] for key in sorted(metrics)},
             }
         )
-    payload = _canonical_json(projection).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return sha256_text(canonical_json(projection))
 
 
 def _require_str(mapping: Mapping[str, Any], key: str, label: str) -> str:
@@ -301,6 +297,8 @@ def validate_result(document: object) -> None:
         "code_revision",
         "harness_version",
         "embedder_model_version",
+        "reference_protocol",
+        "reference_embedder",
         "now_basis",
     ):
         _require_str(document, key, "result")
@@ -335,10 +333,12 @@ def validate_result(document: object) -> None:
         value = cache_stats.get(key)
         if not _is_int(value) or value < 0:
             _fail(f"cache_stats.{key} must be a non-negative integer")
-    for key in ("latency_ms", "rss_mb"):
-        value = document.get(key)
-        if not _is_number(value) or value < 0.0:
-            _fail(f"{key} must be a non-negative number")
+    latency = document.get("latency_ms")
+    if not _is_number(latency) or latency < 0.0:
+        _fail("latency_ms must be a non-negative number")
+    rss = document.get("rss_mb")
+    if rss is not None and (not _is_number(rss) or rss < 0.0):
+        _fail("rss_mb must be null or a non-negative number")
     limit = document.get("limit")
     if limit is not None and (not _is_int(limit) or limit < 1):
         _fail("limit must be null or a positive integer")
@@ -367,6 +367,6 @@ def validate_result(document: object) -> None:
 def serialize_result(document: Mapping[str, Any]) -> str:
     validate_result(document)
     try:
-        return _canonical_json(dict(document))
+        return canonical_json(dict(document))
     except (TypeError, ValueError) as exc:
         raise ResultSchemaError(f"result is not serializable: {exc}") from exc

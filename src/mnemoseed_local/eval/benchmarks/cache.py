@@ -1,9 +1,13 @@
-"""Evaluation-only embedding cache around the product embedder contract."""
+"""Evaluation-only embedding cache around the product embedder contract.
+
+The cache stores one small JSON file per key under a two-character shard
+directory. Hit accounting counts every requested text served without calling
+the embedder, including repeated occurrences of a text inside the same batch;
+misses count the unique uncached texts actually sent to the embedder.
+"""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import time
 from collections.abc import Sequence
@@ -11,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from mnemoseed_local.eval.benchmarks.errors import CacheError
+from mnemoseed_local.eval.benchmarks.hashing import canonical_json, sha256_text
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun, load_strict_json
 from mnemoseed_local.eval.realcorpus_recall.normalize import text_sha256
 from mnemoseed_local.storage.ports import EmbeddingResult, SparseVector
@@ -27,14 +32,6 @@ KEY_FIELDS = (
     "raw_text_sha256",
     "max_length",
 )
-
-
-def _canonical_json(payload: object) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _embedding_payload(result: EmbeddingResult) -> dict[str, Any]:
@@ -128,12 +125,12 @@ class EvalEmbeddingCache:
             "tokenizer_identity": self._tokenizer_identity,
             "truncation": self._truncation,
             "normalized_text_sha256": text_sha256(text),
-            "raw_text_sha256": _sha256_text(text),
+            "raw_text_sha256": sha256_text(text),
             "max_length": self._max_length,
         }
 
     def key_for(self, text: str) -> str:
-        return hashlib.sha256(_canonical_json(self.key_parts(text)).encode("utf-8")).hexdigest()
+        return sha256_text(canonical_json(self.key_parts(text)))
 
     def _record_path(self, key: str) -> Path:
         return self._cache_dir / key[:2] / f"{key}.json"
@@ -162,7 +159,7 @@ class EvalEmbeddingCache:
         try:
             write_text_atomically(
                 self._record_path(key),
-                _canonical_json(record) + "\n",
+                canonical_json(record) + "\n",
             )
         except (OSError, ValueError, TypeError) as exc:
             raise CacheError(f"cannot write cache record: {exc}") from exc
@@ -178,7 +175,7 @@ class EvalEmbeddingCache:
         keys: list[str] = []
         for text in sequence:
             parts = self.key_parts(text)
-            key = hashlib.sha256(_canonical_json(parts).encode("utf-8")).hexdigest()
+            key = sha256_text(canonical_json(parts))
             parts_by_key[key] = parts
             keys.append(key)
 

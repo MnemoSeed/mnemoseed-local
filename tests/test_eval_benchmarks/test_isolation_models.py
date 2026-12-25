@@ -8,6 +8,7 @@ from bench_support import write_model_cache
 
 from mnemoseed_local.eval.benchmarks import isolation, models
 from mnemoseed_local.eval.realcorpus_recall.isolation import RESERVED_PORTS
+from mnemoseed_local.eval.realcorpus_recall.neutral import MODEL_FILE_NAMES
 
 
 def _live_tree(live: Path) -> dict[str, str]:
@@ -38,7 +39,7 @@ def test_benchmark_home_lifecycle_seeds_models_and_cleans_up(tmp_path: Path) -> 
         assert home.path.is_relative_to(temp_root)
         assert home.path != live and not home.path.is_relative_to(live)
         assert home.model_dir == home.path / "models" / "bge-m3"
-        assert sorted(path.name for path in home.model_dir.iterdir()) == sorted(models.MODEL_FILE_NAMES)
+        assert sorted(path.name for path in home.model_dir.iterdir()) == sorted(MODEL_FILE_NAMES)
         assert home.config_path.is_file()
         config_text = home.config_path.read_text(encoding="utf-8")
         assert str(home.path).replace("\\", "/") in config_text
@@ -85,8 +86,8 @@ def test_model_cache_is_required_and_fail_closed(tmp_path: Path) -> None:
     assert not missing.exists()
 
     partial = write_model_cache(tmp_path / "partial-cache")
-    (partial / models.MODEL_FILE_NAMES[1]).unlink()
-    with pytest.raises(models.ModelCacheError, match=models.MODEL_FILE_NAMES[1]):
+    (partial / MODEL_FILE_NAMES[1]).unlink()
+    with pytest.raises(models.ModelCacheError, match=MODEL_FILE_NAMES[1]):
         with isolation.benchmark_home(
             temp_root=tmp_path / "temp", model_cache_dir=partial, live_home=tmp_path / "live"
         ):
@@ -97,7 +98,7 @@ def test_model_seeding_fails_closed_for_empty_file_and_never_downloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache = write_model_cache(tmp_path / "model-cache")
-    (cache / models.MODEL_FILE_NAMES[0]).write_bytes(b"")
+    (cache / MODEL_FILE_NAMES[0]).write_bytes(b"")
     target = tmp_path / "home" / "models" / "bge-m3"
 
     def _no_network(*args: object, **kwargs: object) -> object:
@@ -105,7 +106,7 @@ def test_model_seeding_fails_closed_for_empty_file_and_never_downloads(
 
     monkeypatch.setattr("httpx.get", _no_network)
     monkeypatch.setattr("httpx.stream", _no_network)
-    with pytest.raises(models.ModelCacheError, match=models.MODEL_FILE_NAMES[0]):
+    with pytest.raises(models.ModelCacheError, match=MODEL_FILE_NAMES[0]):
         models.seed_model_files(cache, target)
 
 
@@ -113,7 +114,7 @@ def test_model_tree_hash_changes_with_content_and_is_stable(tmp_path: Path) -> N
     first = write_model_cache(tmp_path / "one")
     second = write_model_cache(tmp_path / "two")
     assert models.model_tree_sha256(first) == models.model_tree_sha256(second)
-    (second / models.MODEL_FILE_NAMES[2]).write_bytes(b"mutated")
+    (second / MODEL_FILE_NAMES[2]).write_bytes(b"mutated")
     assert models.model_tree_sha256(first) != models.model_tree_sha256(second)
     assert models.embedder_model_version(first).startswith("bge_m3_onnx@")
     assert len(models.embedder_model_version(first).split("@", 1)[1]) == 16

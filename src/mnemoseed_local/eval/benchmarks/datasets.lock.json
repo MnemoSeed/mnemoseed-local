@@ -14,7 +14,7 @@
       "pinned": false,
       "split_file": "splits/longmemeval-50-450.json",
       "split_sha256": "0035a46a49f6b5fb7e60f021eeb35677808925cb176d9f13d29ad61602ce0781",
-      "split_source": "G:\\Development\\mzm-mempalace\\benchmarks\\lme_split_50_450.json @ 81c20ee77b40a8b4d27418e5015c521255c4d2ff"
+      "split_source": "mzm-mempalace@81c20ee:benchmarks/lme_split_50_450.json"
     }
   ]
 }

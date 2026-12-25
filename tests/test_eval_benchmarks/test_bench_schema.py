@@ -40,6 +40,8 @@ def test_result_contains_all_contract_fields(tmp_path: Path) -> None:
         "fusion_weights_digest",
         "retrieval_params",
         "embedding_identity",
+        "reference_protocol",
+        "reference_embedder",
         "now_basis",
         "answerer_model",
         "judge_model",
@@ -70,9 +72,17 @@ def test_result_contains_all_contract_fields(tmp_path: Path) -> None:
     assert result["now_basis"]
     assert result["determinism_restores"] is None
     assert result["latency_ms"] >= 0.0
-    assert result["rss_mb"] >= 0.0
+    assert result["rss_mb"] is None or result["rss_mb"] >= 0.0
+    assert result["reference_protocol"] == "mempalace-raw-session@81c20ee"
+    assert result["reference_embedder"] == "chroma-default/all-MiniLM-L6-v2"
     assert result["embedder_model_version"].startswith("fake_embedder@")
     assert len(result["cost_model"]) == 3
+
+
+def test_validate_result_accepts_unknown_rss(tmp_path: Path) -> None:
+    doc = _result(tmp_path)
+    doc["rss_mb"] = None
+    schema.validate_result(doc)
 
 
 def test_result_serialize_roundtrip_and_validation(tmp_path: Path) -> None:
