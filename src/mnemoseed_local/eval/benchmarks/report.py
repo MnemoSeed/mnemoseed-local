@@ -60,6 +60,8 @@ def summarize_results(path: Path) -> dict[str, Any]:
         "config_digest": result["config_digest"],
         "embedder_model_version": result["embedder_model_version"],
         "retrieval_params": result["retrieval_params"],
+        "reference_protocol": result["reference_protocol"],
+        "reference_embedder": result["reference_embedder"],
         "now_basis": result["now_basis"],
         "cache_stats": result["cache_stats"],
         "latency_ms": result["latency_ms"],

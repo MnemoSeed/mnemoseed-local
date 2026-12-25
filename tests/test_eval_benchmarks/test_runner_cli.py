@@ -18,7 +18,7 @@ from bench_support import (
     write_model_cache,
 )
 
-from mnemoseed_local.eval.benchmarks import cli, runner, schema
+from mnemoseed_local.eval.benchmarks import cli, report, runner, schema
 from mnemoseed_local.eval.benchmarks.errors import (
     BenchmarkError,
     DatasetError,
@@ -618,3 +618,62 @@ def test_resume_rejects_code_revision_change_but_same_revision_completes(tmp_pat
     assert resumed["code_revision"] == "rev-a"
     assert resumed["n"] == 2
     assert read_jsonl(out)[-1] == resumed
+
+
+def test_summarize_results_passes_through_reference_fields(tmp_path: Path) -> None:
+    run = run_fake(tmp_path, split="dev")
+    summary = report.summarize_results(run.out)
+    assert summary["reference_protocol"] == run.result["reference_protocol"]
+    assert summary["reference_embedder"] == run.result["reference_embedder"]
+    assert summary["reference_protocol"] == "mempalace-raw-session@81c20ee"
+    assert summary["reference_embedder"] == "chroma-default/all-MiniLM-L6-v2"
+    assert summary["config_digest"] == run.result["config_digest"]
+    assert summary["determinism_digest"] == run.result["determinism_digest"]
+
+
+@pytest.mark.parametrize("bad_code_revision", ["", "   ", "\t\n"])
+def test_run_rejects_blank_code_revision_before_creating_output(
+    tmp_path: Path, bad_code_revision: str
+) -> None:
+    base = tmp_path / "blank-revision"
+    out = base / "out.jsonl"
+    with pytest.raises(BenchmarkError, match="code_revision"):
+        run_fake(base, split="dev", out_path=out, code_revision=bad_code_revision)
+    assert not out.exists()
+
+
+def test_cli_rejects_empty_code_revision_before_creating_output(tmp_path: Path) -> None:
+    base = tmp_path / "cli-blank"
+    model_cache = write_model_cache(base / "model-cache")
+    fixture = write_manifest(base / "workspace", entries=e2e_entries(), split=e2e_split())
+    out = base / "out.jsonl"
+    code = cli.main(
+        [
+            "run",
+            "--benchmark",
+            "longmemeval",
+            "--mode",
+            "retrieval",
+            "--arm",
+            "r1",
+            "--dataset-path",
+            str(fixture.dataset_path),
+            "--manifest",
+            str(fixture.manifest_path),
+            "--split",
+            "dev",
+            "--out",
+            str(out),
+            "--temp-root",
+            str(base / "temp"),
+            "--model-cache",
+            str(model_cache),
+            "--cache-dir",
+            str(base / "cache"),
+            "--code-revision",
+            "",
+        ],
+        embedder_provider=make_provider(FakeEmbedder(e2e_vectors(), strict_vectors=True)),
+    )
+    assert code == 1
+    assert not out.exists()

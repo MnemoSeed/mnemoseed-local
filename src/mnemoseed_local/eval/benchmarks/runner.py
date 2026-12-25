@@ -108,6 +108,8 @@ def _validate_request(request: RunRequest) -> None:
         raise DatasetError(f"unknown split: {request.split}")
     if request.limit is not None and request.limit < 1:
         raise BenchmarkError("limit must be a positive integer")
+    if request.code_revision is not None and not request.code_revision.strip():
+        raise BenchmarkError("code_revision must be non-empty when provided")
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
