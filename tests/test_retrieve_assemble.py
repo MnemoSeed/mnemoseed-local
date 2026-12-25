@@ -33,6 +33,7 @@ from mnemoseed_local.retrieve.assemble import (
     Assembler,
     CoverageReport,
     EntryFlag,
+    _clip_text,
 )
 from mnemoseed_local.retrieve.cues import ExtractedCues, Intent
 from mnemoseed_local.retrieve.hybrid import (
@@ -321,6 +322,103 @@ def test_budget_estimator_counts_cjk_characters_tokens(stack) -> None:
 
 
 # ------------------------------------------------- delivery truncation
+
+
+def _reference_clip(text: str, budget: int) -> tuple[str, int, bool]:
+    original = estimate_tokens(text)
+    if original <= budget:
+        return text, original, False
+    low = 0
+    high = len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if estimate_tokens(text[:middle] + TRUNCATION_MARKER) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    delivered = text[:low] + TRUNCATION_MARKER
+    return delivered, estimate_tokens(delivered), True
+
+
+_CJK_RANGE_BOUNDARIES = (
+    "\u3400",
+    "\u4dbf",
+    "\u4e00",
+    "\u9fff",
+    "\u3040",
+    "\u309f",
+    "\u30a0",
+    "\u30ff",
+    "\uac00",
+    "\ud7af",
+    "\u33ff",
+    "\u4dc0",
+    "\u4dff",
+    "\ua000",
+    "\u303f",
+    "\u3100",
+    "\ud7b0",
+)
+
+
+def test_clip_text_matches_reference_binary_search_over_estimate_tokens() -> None:
+    texts = (
+        "",
+        "a",
+        "abc",
+        "abc梦",
+        "a" * 19,
+        "a" * 20,
+        "a" * 19 + "梦",
+        "梦" * 5,
+        "梦" * 6,
+        "梦" * 20,
+        "a" * 100,
+        "abc梦" * 20,
+        "😀" * 9,
+        "a😀b梦" * 15,
+        "混合 mixed text 123 " * 12,
+        "".join(_CJK_RANGE_BOUNDARIES),
+        "".join(_CJK_RANGE_BOUNDARIES) * 3,
+        "\u33ff" + "a" * 4 + "\u3400\u3400" + "😀",
+    )
+    base_budgets = (1, 2, 3, 4, 5, 7, 10, 16, 32, 64)
+    for text in texts:
+        full = estimate_tokens(text)
+        budgets = set(base_budgets)
+        budgets.update({max(1, full - 1), max(1, full), full + 1})
+        for budget in sorted(budgets):
+            expected = _reference_clip(text, budget)
+            assert _clip_text(text, budget) == expected, (text[:20], budget)
+            assert _clip_text(text, budget, full) == expected, (text[:20], budget)
+            assert expected[1] == estimate_tokens(expected[0])
+
+
+def test_clip_text_boundary_oracles_for_bisect_and_none_branch() -> None:
+    assert _clip_text("abc梦", 1) == ("abc…", 1, True)
+    assert _clip_text("abc梦", 1, estimate_tokens("abc梦")) == ("abc…", 1, True)
+
+    exact_fit = "a" * 20  # len(text) == 4 * budget and estimate_tokens(text) == budget
+    assert len(exact_fit) == 4 * 5
+    assert estimate_tokens(exact_fit) == 5
+    assert _clip_text(exact_fit, 5) == (exact_fit, 5, False)
+    assert _clip_text(exact_fit, 5, estimate_tokens(exact_fit)) == (exact_fit, 5, False)
+    assert _clip_text(exact_fit, 5) == _reference_clip(exact_fit, 5)
+
+    exact_fit_cjk = "梦" * 5
+    assert _clip_text(exact_fit_cjk, 5) == (exact_fit_cjk, 5, False)
+    assert _clip_text(exact_fit_cjk, 5, estimate_tokens(exact_fit_cjk)) == (
+        exact_fit_cjk,
+        5,
+        False,
+    )
+
+    long_text = "a" * 100  # len(text) > 4 * budget
+    assert len(long_text) > 4 * 5
+    expected_long = ("a" * 19 + TRUNCATION_MARKER, 5, True)
+    assert _clip_text(long_text, 5) == expected_long
+    assert _clip_text(long_text, 5, estimate_tokens(long_text)) == expected_long
+    assert _reference_clip(long_text, 5) == expected_long
 
 
 def test_long_entry_is_truncated_and_served_with_provenance_and_wire_fields(stack) -> None:
