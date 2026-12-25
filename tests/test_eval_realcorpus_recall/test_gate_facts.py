@@ -5,7 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from mnemoseed_local.dream.delta import estimate_tokens
+from mnemoseed_local.eval.realcorpus_recall import neutral_app
+from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.eval.realcorpus_recall.neutral_app import explain_view_from
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 from mnemoseed_local.retrieve.hybrid import HybridConfig
@@ -225,6 +229,43 @@ def test_unresolved_target_leaves_target_facts_empty() -> None:
     assert view.consolidated_gated is False
     assert view.decay_gated is False
     assert view.gate_detail is None
+
+
+def test_malformed_target_stamp_raises_unresolved_invalid_run() -> None:
+    vector = SimpleNamespace(get_chunk=lambda _chunk_id: SimpleNamespace(chunk_id="c1"))
+    stores = SimpleNamespace(vector=vector, embed=_Embed())
+    memory = _Memory(
+        hybrid=HybridConfig(),
+        assemble=AssembleConfig(),
+        query_cues=Cues(entities=["alpha"]),
+    )
+    with pytest.raises(InvalidRun, match="unresolved target facts"):
+        explain_view_from(_explain(), memory=memory, stores=stores, family_ids=("c1",))
+
+
+def test_target_text_read_error_raises_unresolved_invalid_run() -> None:
+    bad = _chunk()
+    object.__setattr__(bad, "text", 42)
+    with pytest.raises(InvalidRun, match="unresolved target facts"):
+        _view(bad)
+
+
+def test_internal_estimate_tokens_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode(_text: str) -> int:
+        raise ValueError("token estimate failed")
+
+    monkeypatch.setattr(neutral_app, "estimate_tokens", explode)
+    with pytest.raises(ValueError, match="token estimate failed"):
+        _view(_chunk())
+
+
+def test_internal_config_mapping_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode(_profile_id: str, _hybrid: Any) -> ChunkFilter:
+        raise ValueError("filter config failed")
+
+    monkeypatch.setattr(neutral_app, "_product_filter", explode)
+    with pytest.raises(ValueError, match="filter config failed"):
+        _view(_chunk())
 
 
 def test_relaxed_windows_separate_gate_exclusion_from_window_miss() -> None:

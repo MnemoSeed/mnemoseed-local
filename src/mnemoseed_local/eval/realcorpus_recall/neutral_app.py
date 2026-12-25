@@ -154,12 +154,31 @@ def _resolve_target(stores: Any, family_ids: Sequence[str]) -> ChunkStamp | None
     return None
 
 
-def _decay_gate_detail(rank: DynamicRank, target: ChunkStamp, cues: Any, hybrid: Any) -> str | None:
-    explicit_pin = is_explicit_pin(target.provenance.source)
-    weight = float(target.decay_weight)
+def _target_stamp_facts(target: ChunkStamp, family_ids: Sequence[str]) -> tuple[float, bool, bool, str]:
+    try:
+        weight = float(target.decay_weight)
+        consolidated = bool(target.consolidated)
+        explicit_pin = is_explicit_pin(target.provenance.source)
+        text = target.text
+        if not isinstance(text, str):
+            raise TypeError("target text is not a string")
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise InvalidRun(f"unresolved target facts: {family_ids[0] if family_ids else ''}: {exc}") from exc
+    return weight, consolidated, explicit_pin, text
+
+
+def _decay_gate_detail(
+    rank: DynamicRank,
+    *,
+    weight: float,
+    explicit_pin: bool,
+    cues: Any,
+    target: ChunkStamp,
+    hybrid: Any,
+) -> str | None:
     if not rank.admits(weight, explicit_pin=explicit_pin):
         return "decay_below_floor"
-    if weight < hybrid.min_decay and _chunk_cue_overlap(cues, target) < hybrid.rescue_cue_min:
+    if weight < rank.min_decay and _chunk_cue_overlap(cues, target) < hybrid.rescue_cue_min:
         return "rescue_cue_below_min"
     return None
 
@@ -176,33 +195,36 @@ def _target_gate(
     target = _resolve_target(stores, family_ids)
     if target is None:
         return _TargetGate()
-    try:
-        product_filter = _product_filter(profile_id, hybrid)
-        admission = StaticAdmission.from_filter(product_filter)
-        rank = DynamicRank.from_filter(product_filter)
-        consolidated = (
-            admission.consolidated is not None and bool(target.consolidated) != admission.consolidated
-        )
-        cues = memory._cues.extract(query).cues
-        decay_detail = _decay_gate_detail(rank, target, cues, hybrid)
-        gate_detail: str | None
-        if consolidated and decay_detail is not None:
-            gate_detail = f"consolidated+{decay_detail}"
-        elif consolidated:
-            gate_detail = "consolidated"
-        else:
-            gate_detail = decay_detail
-        return _TargetGate(
-            target_decay_weight=float(target.decay_weight),
-            target_consolidated=bool(target.consolidated),
-            target_explicit_pin=is_explicit_pin(target.provenance.source),
-            target_tokens=estimate_tokens(target.text),
-            consolidated_gated=consolidated,
-            decay_gated=decay_detail is not None,
-            gate_detail=gate_detail,
-        )
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise InvalidRun(f"unresolved target facts: {family_ids[0] if family_ids else ''}: {exc}") from exc
+    weight, target_consolidated, explicit_pin, text = _target_stamp_facts(target, family_ids)
+    product_filter = _product_filter(profile_id, hybrid)
+    admission = StaticAdmission.from_filter(product_filter)
+    rank = DynamicRank.from_filter(product_filter)
+    consolidated = admission.consolidated is not None and target_consolidated != admission.consolidated
+    cues = memory._cues.extract(query).cues
+    decay_detail = _decay_gate_detail(
+        rank,
+        weight=weight,
+        explicit_pin=explicit_pin,
+        cues=cues,
+        target=target,
+        hybrid=hybrid,
+    )
+    gate_detail: str | None
+    if consolidated and decay_detail is not None:
+        gate_detail = f"consolidated+{decay_detail}"
+    elif consolidated:
+        gate_detail = "consolidated"
+    else:
+        gate_detail = decay_detail
+    return _TargetGate(
+        target_decay_weight=weight,
+        target_consolidated=target_consolidated,
+        target_explicit_pin=explicit_pin,
+        target_tokens=estimate_tokens(text),
+        consolidated_gated=consolidated,
+        decay_gated=decay_detail is not None,
+        gate_detail=gate_detail,
+    )
 
 
 def explain_view_from(

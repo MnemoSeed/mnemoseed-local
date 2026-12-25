@@ -6,6 +6,11 @@ Every source-backed probe is pushed through the retrieval funnel on the same
 copy and classified by the stage that loses it:
 
 - ``SERVED``: the source is in the served set (its rank is recorded);
+- ``CONSOLIDATED_GATED``: the target chunk is consolidated and the static
+  admission excludes it (evaluated before the decay gate);
+- ``DECAY_GATED``: the target clears static admission but the dynamic decay
+  gate excludes it, either below the decay floor or through the pin rescue
+  band when the cue overlap stays under ``rescue_cue_min``;
 - ``POOL_MISS``: the source is absent from the hybrid's ANN candidate window
   (membership is measured again at twice and four times that width, so ANN
   depth shows up as its own axis);

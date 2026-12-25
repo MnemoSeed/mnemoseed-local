@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from mnemoseed_local.eval import recall_coverage as recall_coverage_module
 from mnemoseed_local.eval.realcorpus_recall import funnel
 from mnemoseed_local.eval.realcorpus_recall.funnel import (
     FATE_VALUES,
@@ -1331,6 +1332,66 @@ def test_funnel_defaults_derive_from_product_config_objects() -> None:
         "decay_gated",
         "gate_detail",
     }
+
+
+def test_funnel_derived_defaults_are_product_config_attribute_accesses() -> None:
+    expected = {
+        "top_k": "_ASSEMBLE_DEFAULTS.top_k",
+        "budget_tokens": "_ASSEMBLE_DEFAULTS.budget_tokens",
+        "vector_top_k": "_HYBRID_DEFAULTS.vector_top_k",
+        "min_similarity": "_HYBRID_DEFAULTS.min_similarity",
+        "min_decay": "_HYBRID_DEFAULTS.min_decay",
+        "rescue_min_decay": "_HYBRID_DEFAULTS.rescue_min_decay",
+        "rescue_cue_min": "_HYBRID_DEFAULTS.rescue_cue_min",
+    }
+    tree = ast.parse(_FUNNEL_PATH.read_text(encoding="utf-8"), filename=str(_FUNNEL_PATH))
+    module_assigns: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                module_assigns[target.id] = ast.unparse(node.value)
+    assert module_assigns.get("_ASSEMBLE_DEFAULTS") == "AssembleConfig()"
+    assert module_assigns.get("_HYBRID_DEFAULTS") == "HybridConfig()"
+    for class_name in ("ExplainView", "FunnelConfig"):
+        class_defaults: dict[str, str] = {}
+        for node in tree.body:
+            if not (isinstance(node, ast.ClassDef) and node.name == class_name):
+                continue
+            for statement in node.body:
+                if (
+                    isinstance(statement, ast.AnnAssign)
+                    and isinstance(statement.target, ast.Name)
+                    and statement.value is not None
+                ):
+                    class_defaults[statement.target.id] = ast.unparse(statement.value)
+        assert class_defaults, class_name
+        for field_name, expression in expected.items():
+            actual = class_defaults[field_name]
+            assert actual == expression, f"{class_name}.{field_name} default is {actual!r}"
+            parsed = ast.parse(actual, mode="eval").body
+            assert isinstance(parsed, ast.Attribute)
+            assert isinstance(parsed.value, ast.Name)
+            assert parsed.value.id in {"_ASSEMBLE_DEFAULTS", "_HYBRID_DEFAULTS"}
+            assert not isinstance(parsed.value, ast.Constant)
+
+
+def test_funnel_fate_ladder_is_the_shared_definition() -> None:
+    assert funnel.FATE_VALUES is recall_coverage_module.FATE_VALUES
+    assert funnel.LOSS_FATES is recall_coverage_module.LOSS_FATES
+    tree = ast.parse(_FUNNEL_PATH.read_text(encoding="utf-8"), filename=str(_FUNNEL_PATH))
+    assigned: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                assigned.add(target.id)
+    assert not ({"FATE_VALUES", "LOSS_FATES"} & assigned)
 
 
 def test_funnel_module_imports_are_limited_to_config_and_eval() -> None:
