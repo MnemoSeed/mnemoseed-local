@@ -1,13 +1,17 @@
 """PRD-03 FR-3.5 / FR-3.6 / FR-3.8 / FR-3.13: context assembly.
 
 Behavioral contract over the real embedded drivers (LanceDB + sqlite-graph +
-sqlite-meta + synthetic embedder): the budget gate drops over-budget tails and
-reports dropped_count; conflict-flagged graph candidates are admitted as
-atomic pairs with explicit marking; the Freshness Guard demotes graph
-candidates whose cortex conclusions have unconsolidated contradicting chunks
-(newer than the pool watermark) and attaches truncated evidence; zero
-qualifying candidates yield an honest empty result with a coverage report.
-Determinism is contractual: identical inputs produce identical packages.
+sqlite-meta + synthetic embedder): the budget gate admits in rank order, serves
+an over-budget entry as a deterministic clipped prefix when the remaining
+budget clears the delivery floor, skips entries whose clip would fall below the
+floor for later shorter candidates, and reports every rejection through
+dropped_count; conflict-flagged graph candidates are admitted as atomic groups
+with ranked floor reservation and whole-group drop when the floors do not fit;
+the Freshness Guard demotes graph candidates whose cortex conclusions have
+unconsolidated contradicting chunks (newer than the pool watermark) and attaches
+truncated evidence; zero qualifying candidates yield an honest empty result with
+a coverage report. Determinism is contractual: identical inputs produce
+identical packages.
 """
 
 from __future__ import annotations
@@ -273,6 +277,12 @@ def test_default_assembly_depth_is_eight() -> None:
     assert AssembleConfig().min_entry_tokens == 32
 
 
+@pytest.mark.parametrize("value", [0, -1])
+def test_min_entry_tokens_must_be_positive(value: int) -> None:
+    with pytest.raises(ValueError, match="min_entry_tokens"):
+        AssembleConfig(min_entry_tokens=value)
+
+
 def test_budget_gate_reports_dropped_count_never_silent(stack) -> None:
     _write(stack, _chunk("c_fit", "LanceDb loader", entities=("LanceDb",)))
     _write(stack, _chunk("c_other", "LanceDb loader again", entities=("LanceDb",)))
@@ -484,12 +494,137 @@ def test_conflict_group_drops_whole_group_when_minimum_floor_uncovered(stack) ->
     dropped = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=63))
     assert dropped.entries == ()
     assert dropped.dropped_count == 2
+    assert dropped.tokens_used <= dropped.budget_tokens
 
     floored = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=64))
     assert sorted(entry.id for entry in floored.entries) == ["g_p1", "g_p2"]
     assert all(entry.truncated and entry.delivered_tokens == 32 for entry in floored.entries)
     assert floored.tokens_used == 64
+    assert floored.tokens_used <= floored.budget_tokens
     assert floored.dropped_count == 0
+
+
+def test_conflict_group_rank_follows_score_not_id_order(stack) -> None:
+    candidates = [
+        _graph_candidate("g_a", "a" * 400, score=1.0, conflict_flag=True, conflict_group="cg"),
+        _graph_candidate("g_z", "z" * 400, score=2.0, conflict_flag=True, conflict_group="cg"),
+    ]
+    recall = HybridRecall(candidates=candidates, vector_hits=0, graph_hits=2)
+
+    result = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=180))
+
+    entries = {entry.id: entry for entry in result.entries}
+    assert set(entries) == {"g_a", "g_z"}
+    assert entries["g_z"].original_tokens == 100
+    assert entries["g_z"].delivered_tokens == 100
+    assert entries["g_z"].truncated is False
+    assert entries["g_a"].original_tokens == 100
+    assert entries["g_a"].delivered_tokens == 80
+    assert entries["g_a"].truncated is True
+    assert result.tokens_used == 180
+    assert result.tokens_used <= result.budget_tokens
+    assert result.dropped_count == 0
+
+
+def test_conflict_group_three_members_slack_flows_by_rank(stack) -> None:
+    candidates = [
+        _graph_candidate("g_a", "a" * 400, score=1.0, conflict_flag=True, conflict_group="cg"),
+        _graph_candidate("g_m", "m" * 400, score=2.0, conflict_flag=True, conflict_group="cg"),
+        _graph_candidate("g_z", "z" * 80, score=3.0, conflict_flag=True, conflict_group="cg"),
+    ]
+    recall = HybridRecall(candidates=candidates, vector_hits=0, graph_hits=3)
+
+    result = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=180))
+
+    entries = {entry.id: entry for entry in result.entries}
+    assert set(entries) == {"g_a", "g_m", "g_z"}
+    assert (entries["g_z"].original_tokens, entries["g_z"].delivered_tokens) == (20, 20)
+    assert entries["g_z"].truncated is False
+    assert (entries["g_m"].original_tokens, entries["g_m"].delivered_tokens) == (100, 100)
+    assert entries["g_m"].truncated is False
+    assert (entries["g_a"].original_tokens, entries["g_a"].delivered_tokens) == (100, 60)
+    assert entries["g_a"].truncated is True
+    assert result.tokens_used == 180
+    assert result.tokens_used <= result.budget_tokens
+    assert result.dropped_count == 0
+
+
+def test_conflict_short_pair_between_full_sum_and_floor_product_served_whole(stack) -> None:
+    candidates = [
+        _graph_candidate(
+            "g_p1", "alpha bravo charlie delta", score=1.0, conflict_flag=True, conflict_group="cg"
+        ),
+        _graph_candidate(
+            "g_p2",
+            "echo foxtrot golf hotel india",
+            score=1.0,
+            conflict_flag=True,
+            conflict_group="cg",
+        ),
+    ]
+    recall = HybridRecall(candidates=candidates, vector_hits=0, graph_hits=2)
+    budget = 20  # between sum(full costs)=15 and floor*members=64
+
+    result = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=budget))
+
+    entries = {entry.id: entry for entry in result.entries}
+    assert set(entries) == {"g_p1", "g_p2"}
+    assert (entries["g_p1"].original_tokens, entries["g_p1"].delivered_tokens) == (7, 7)
+    assert entries["g_p1"].truncated is False
+    assert (entries["g_p2"].original_tokens, entries["g_p2"].delivered_tokens) == (8, 8)
+    assert entries["g_p2"].truncated is False
+    assert all(EntryFlag.CONFLICT_PAIR in entry.flags for entry in entries.values())
+    assert result.tokens_used == 15
+    assert result.tokens_used <= result.budget_tokens
+    assert result.dropped_count == 0
+
+
+def test_conflict_group_then_candidate_post_clip_accounting(stack) -> None:
+    short_pair = [
+        _graph_candidate(
+            "g_p1", "alpha bravo charlie delta", score=2.0, conflict_flag=True, conflict_group="cg"
+        ),
+        _graph_candidate(
+            "g_p2",
+            "echo foxtrot golf hotel india",
+            score=1.9,
+            conflict_flag=True,
+            conflict_group="cg",
+        ),
+        _graph_candidate("g_next", "n" * 40, score=1.0),
+    ]
+    short_result = _assemble(
+        stack,
+        HybridRecall(candidates=short_pair, vector_hits=0, graph_hits=3),
+        AssembleConfig(top_k=5, budget_tokens=40),
+    )
+    short_entries = {entry.id: entry for entry in short_result.entries}
+    assert set(short_entries) == {"g_p1", "g_p2", "g_next"}
+    assert (short_entries["g_p1"].delivered_tokens, short_entries["g_p2"].delivered_tokens) == (7, 8)
+    assert short_entries["g_next"].delivered_tokens == 10
+    assert short_result.tokens_used == 25
+    assert short_result.tokens_used <= short_result.budget_tokens
+    assert short_result.dropped_count == 0
+
+    long_pair = [
+        _graph_candidate("g_p1", "a" * 400, score=2.0, conflict_flag=True, conflict_group="cg"),
+        _graph_candidate("g_p2", "b" * 400, score=1.9, conflict_flag=True, conflict_group="cg"),
+        _graph_candidate("g_next", "n" * 40, score=1.0),
+    ]
+    clipped_result = _assemble(
+        stack,
+        HybridRecall(candidates=long_pair, vector_hits=0, graph_hits=3),
+        AssembleConfig(top_k=5, budget_tokens=150),
+    )
+    clipped_entries = {entry.id: entry for entry in clipped_result.entries}
+    assert set(clipped_entries) == {"g_p1", "g_p2"}
+    assert clipped_entries["g_p1"].delivered_tokens == 100
+    assert clipped_entries["g_p1"].truncated is False
+    assert clipped_entries["g_p2"].delivered_tokens == 50
+    assert clipped_entries["g_p2"].truncated is True
+    assert clipped_result.tokens_used == 150
+    assert clipped_result.tokens_used <= clipped_result.budget_tokens
+    assert clipped_result.dropped_count == 1
 
 
 def test_freshness_reselection_recomputes_clipped_costs(stack) -> None:

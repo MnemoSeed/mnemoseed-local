@@ -62,7 +62,7 @@ sequenceDiagram
     H->>H: 融合排序 score=α·语义+β·线索+γ·decay+δ·图中心度
     H-->>A: 排序池 + 逐轨计数
     A->>M: pool_state(profile) 取 watermark
-    A->>A: 预算闸(top_k=5, 800 tokens) + 冲突成对
+    A->>A: 预算闸(top_k=8, 800 tokens, 截断交付) + 冲突成对
     A->>V: 探针 snapshot_read(consolidated=false,<br/>turn_start > watermark.end, 实体重叠)
     V-->>A: 未合并新证据 0..n
     Note over A: 命中 → 该 graph 候选 ×0.8 降权、附 ≤2 截断原文、<br/>set_flags(PENDING_CONSOLIDATION); 循环重选至成员稳定
@@ -190,8 +190,8 @@ flowchart LR
 
 ### 3.5 assemble 装配与 Freshness Guard（`retrieve/assemble.py`）
 
-- **预算闸**（`assemble.py:263-334`）：按融合分降序步行排序池，`top_k=5`、`budget_tokens=800` 双闸；超预算尾裁并计入 `dropped_count`——**丢弃永不静默**。
-- **冲突成对**：`conflict_flag ∧ conflict_group` 的图候选按组原子放行（`CONFLICT_PAIR`）；组内只到单边/整组装不下时，允许最高分者单独入（`CONFLICT_OMITTED`，缺失边计入 dropped_count）——对子绝不静默拆散，且 pair 标记只用于全员在场的返回。
+- **预算闸**（`assemble.py`）：按融合分降序步行排序池，`top_k=8`、`budget_tokens=800` 双闸；单条超过剩余预算的候选不再因长度丢弃，而是交付满足 `estimate_tokens(前缀 + 固定截断标记) <= 剩余预算` 的最长 UTF-8 字符边界前缀（确定性二分查找），保留原 id、kind 与 provenance，并携带 `truncated` / `original_tokens` / `delivered_tokens`；剩余预算低于最小交付下限 `min_entry_tokens=32` 时跳过该条并尝试后续更短候选，所有拒绝计入 `dropped_count`——**丢弃永不静默**。
+- **冲突成对**：`conflict_flag ∧ conflict_group` 的图候选按组原子放行（`CONFLICT_PAIR`）；组内按排序顺序为每个成员预留 `min(cost, min_entry_tokens)`，剩余预算再按排序顺序分配（确定性），若剩余预算不足以满足每个成员的最小交付下限则整组丢弃并计入 `dropped_count`；组内只到单边或整组超出剩余 top-k 槽位时，允许最高分者单独入（`CONFLICT_OMITTED`，缺失边计入 dropped_count）——对子绝不静默拆散，且 pair 标记只用于全员在场的返回。
 - **Freshness Guard**（`assemble.py:1-44` 语义、`:336-394` 实现）：在 provisional selection 之后跑探针。watermark = `MetaStore.pool_state` 返回的"**最后一次 dream run 合并的 turn range**"（`PoolState.watermark: TurnRange`），chunk 携带 `turn_start/turn_end` 捕获窗，故"自上次合并以来的新证据"精确判定为 `turn_start > watermark.end`，探针 filter 用 `turn_start = watermark.end + 1`（`:371`）把设计散文谓词（ingested_at > watermark）映射到真实存储类型（turn 号而非时间戳）。命中即：受影响图候选融合分 × `freshness_demotion`（0.8）后重跑选择循环至成员稳定；至多 `evidence_cap=2` 段截断原文（`evidence_max_chars=400`）作为 `recent_evidence` 附回；并 `graph_store.set_flags(..., [PENDING_CONSOLIDATION])` 供 dream 合并。探针同样只读 `consolidated=False`——已合并 chunk 不会重新武装 pending 或作为"新鲜证据"回载（`assemble.py:347-356`）。
 - **同一实体重叠探针的另一消费方**：recall-pending 的 focal 扫描是 mirror（`daemon/memory.py:827` 的 casefold 权威重叠过滤，`auto_recall_focal_floor` 默认 0.4 镜像 hybrid `min_decay`）——两者共用同一实体重叠语义但服务不同机制（一个保合并新鲜度、一个做中段自动回忆），后者完整设计归 06。
 - **诚实空**：零合格候选返回显式空 `AssembledContext`，带 `dropped_count` 与 `coverage` 自报（vector/graph 命中数、池大小、profile chunk 总数、watermark、fresh_evidence_chunks、pending_marked），不塞填充物。

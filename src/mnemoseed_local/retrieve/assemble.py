@@ -53,13 +53,14 @@ network. Ties break by (kind, id) exactly like the hybrid retriever.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from enum import StrEnum
 from typing import Any
 
-from mnemoseed_local.dream.delta import estimate_tokens
+from mnemoseed_local.dream.delta import _CJK_RANGES, estimate_tokens
 from mnemoseed_local.retrieve.hybrid import Candidate, HybridRecall
 from mnemoseed_local.schema.graph import GraphNode
 from mnemoseed_local.schema.stamp import ChunkStamp, is_explicit_pin
@@ -76,23 +77,38 @@ from mnemoseed_local.storage.ports import (
 # ---------------------------------------------------------------- config
 
 TRUNCATION_MARKER = "…"
+_CJK_RE = re.compile("[" + "".join(f"\\U{low:08x}-\\U{high:08x}" for low, high in _CJK_RANGES) + "]")
+_MARKER_CJK = len(_CJK_RE.findall(TRUNCATION_MARKER))
+_MARKER_OTHER = len(TRUNCATION_MARKER) - _MARKER_CJK
 
 
-def _clip_text(text: str, budget: int) -> tuple[str, int, bool]:
+def _clip_text(text: str, budget: int, original_tokens: int | None = None) -> tuple[str, int, bool]:
     """Deliver ``text`` whole when it fits, else the longest character-boundary
     prefix plus ``TRUNCATION_MARKER`` whose estimate stays within ``budget``."""
-    original = estimate_tokens(text)
-    if original <= budget:
-        return text, original, False
-    low, high = 0, len(text)
+    if original_tokens is None:
+        if len(text) <= 4 * budget:
+            full_tokens = estimate_tokens(text)
+            if full_tokens <= budget:
+                return text, full_tokens, False
+    elif original_tokens <= budget:
+        return text, original_tokens, False
+    high = min(len(text), 4 * budget)
+    cjk_positions = [match.start() for match in _CJK_RE.finditer(text[:high])]
+
+    def estimate_at(length: int) -> int:
+        cjk = bisect_left(cjk_positions, length)
+        other = length - cjk
+        return cjk + _MARKER_CJK + (other + _MARKER_OTHER + 3) // 4
+
+    low = 0
     while low < high:
         middle = (low + high + 1) // 2
-        if estimate_tokens(text[:middle] + TRUNCATION_MARKER) <= budget:
+        if estimate_at(middle) <= budget:
             low = middle
         else:
             high = middle - 1
     delivered = text[:low] + TRUNCATION_MARKER
-    return delivered, estimate_tokens(delivered), True
+    return delivered, estimate_at(low), True
 
 
 @dataclass(frozen=True)
@@ -280,6 +296,10 @@ class Assembler:
         }
         deduped_pool, dedup_of = self._dedup_exact(pool, effective)
         dedup_collapsed = len(pool) - len(deduped_pool)
+        entry_texts = {candidate.id: self._entry_text(candidate) for candidate in deduped_pool}
+        original_tokens = {
+            candidate.id: estimate_tokens(entry_texts[candidate.id]) for candidate in deduped_pool
+        }
 
         state = meta_store.pool_state(profile_id)
         watermark = state.watermark
@@ -293,7 +313,7 @@ class Assembler:
             dedup_collapsed=dedup_collapsed,
         )
 
-        admitted, dropped = self._select(deduped_pool, effective, config)
+        admitted, dropped = self._select(deduped_pool, effective, entry_texts, original_tokens, config)
         marked: dict[str, tuple[str, ...]] = {}
         fresh_ids: set[str] = set()
         for _pass in range(len(pool) + 1):
@@ -322,7 +342,9 @@ class Assembler:
             marked.update(marks)
             for candidate_id in marks:
                 effective[candidate_id] = by_id[candidate_id].score * config.freshness_demotion
-            new_admitted, new_dropped = self._select(deduped_pool, effective, config)
+            new_admitted, new_dropped = self._select(
+                deduped_pool, effective, entry_texts, original_tokens, config
+            )
             if {admission.candidate.id for admission in new_admitted} == admitted_ids:
                 admitted, dropped = new_admitted, new_dropped
                 break
@@ -400,6 +422,8 @@ class Assembler:
         self,
         pool: Sequence[Candidate],
         effective: Mapping[str, float],
+        entry_texts: Mapping[str, str],
+        original_tokens: Mapping[str, int],
         config: AssembleConfig,
     ) -> tuple[list[_Admission], int]:
         """Walk the ranked pool, admitting under top-k/budget and pairing
@@ -423,7 +447,6 @@ class Assembler:
                 candidate.id,
             ),
         )
-        original_tokens = {candidate.id: estimate_tokens(self._entry_text(candidate)) for candidate in pool}
         kept: list[_Admission] = []
         used = 0
         consumed: set[str] = set()
@@ -445,7 +468,7 @@ class Assembler:
             full = original_tokens[candidate.id]
             if budget < min(full, config.min_entry_tokens):
                 return None
-            text, delivered, truncated = _clip_text(self._entry_text(candidate), budget)
+            text, delivered, truncated = _clip_text(entry_texts[candidate.id], budget, full)
             return _Admission(
                 candidate,
                 serving_score(candidate),
