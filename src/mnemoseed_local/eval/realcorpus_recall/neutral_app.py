@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from mnemoseed_local import config as config_module
 from mnemoseed_local.credential import read_credential_at, read_credential_or_none
 from mnemoseed_local.daemon.app import create_app
+from mnemoseed_local.dream.delta import estimate_tokens
 from mnemoseed_local.eval.realcorpus_recall import isolation
 from mnemoseed_local.eval.realcorpus_recall.funnel import (
     ExplainView,
@@ -31,7 +32,9 @@ from mnemoseed_local.eval.realcorpus_recall.neutral import (
 )
 from mnemoseed_local.eval.realcorpus_recall.normalize import text_sha256
 from mnemoseed_local.rest_client import credential_headers
-from mnemoseed_local.storage.ports import ChunkFilter
+from mnemoseed_local.retrieve.hybrid import _chunk_cue_overlap
+from mnemoseed_local.schema.stamp import ChunkStamp, is_explicit_pin
+from mnemoseed_local.storage.ports import ChunkFilter, DynamicRank, StaticAdmission
 
 ASGI_TARGET = "mnemoseed_local.eval.realcorpus_recall.neutral_app:create"
 HEALTH_TIMEOUT_S = 120.0
@@ -60,28 +63,33 @@ def _hybrid_config(memory: Any) -> Any:
     return config
 
 
-def _window_hits(
-    *,
-    stores: Any,
-    memory: Any,
-    profile_id: str,
-    query: str,
-    family_ids: Sequence[str],
-    window_multiples: tuple[int, ...],
-) -> tuple[WindowHit, ...]:
-    hybrid = _hybrid_config(memory)
-    families = set(family_ids)
-    embedding = stores.embed.embed(query)
-    profile_filter = ChunkFilter(
+def _product_filter(profile_id: str, hybrid: Any) -> ChunkFilter:
+    """The vector track's admission filter: the current explicit recall shape.
+
+    The product window keeps this manual shape until a product-side explicit
+    filter factory replaces it, so the two share one definition from then on.
+    """
+    return ChunkFilter(
         profile_id=profile_id,
         min_decay=hybrid.min_decay,
         pin_min_decay=hybrid.rescue_min_decay,
         consolidated=False,
     )
+
+
+def _scan_windows(
+    *,
+    stores: Any,
+    embedding: Any,
+    chunk_filter: ChunkFilter,
+    families: set[str],
+    window_multiples: tuple[int, ...],
+    vector_top_k: int,
+) -> tuple[WindowHit, ...]:
     hits: list[WindowHit] = []
     for multiple in window_multiples:
-        depth = multiple * hybrid.vector_top_k
-        results = stores.vector.search(list(embedding.dense), embedding.sparse, profile_filter, depth)
+        depth = multiple * vector_top_k
+        results = stores.vector.search(list(embedding.dense), embedding.sparse, chunk_filter, depth)
         matching = [hit for hit in results if getattr(hit.chunk, "chunk_id", None) in families]
         similarity = max((float(hit.similarity) for hit in matching), default=None)
         hits.append(
@@ -97,6 +105,128 @@ def _window_hits(
     return tuple(hits)
 
 
+def _window_hits(
+    *,
+    stores: Any,
+    hybrid: Any,
+    profile_id: str,
+    query: str,
+    family_ids: Sequence[str],
+    window_multiples: tuple[int, ...],
+) -> tuple[tuple[WindowHit, ...], tuple[WindowHit, ...]]:
+    families = set(family_ids)
+    embedding = stores.embed.embed(query)
+    product = _scan_windows(
+        stores=stores,
+        embedding=embedding,
+        chunk_filter=_product_filter(profile_id, hybrid),
+        families=families,
+        window_multiples=window_multiples,
+        vector_top_k=hybrid.vector_top_k,
+    )
+    relaxed = _scan_windows(
+        stores=stores,
+        embedding=embedding,
+        chunk_filter=ChunkFilter(profile_id=profile_id),
+        families=families,
+        window_multiples=window_multiples,
+        vector_top_k=hybrid.vector_top_k,
+    )
+    return product, relaxed
+
+
+@dataclass(frozen=True)
+class _TargetGate:
+    target_decay_weight: float | None = None
+    target_consolidated: bool | None = None
+    target_explicit_pin: bool | None = None
+    target_tokens: int | None = None
+    consolidated_gated: bool = False
+    decay_gated: bool = False
+    gate_detail: str | None = None
+
+
+def _resolve_target(stores: Any, family_ids: Sequence[str]) -> ChunkStamp | None:
+    for chunk_id in family_ids:
+        chunk = cast(ChunkStamp | None, stores.vector.get_chunk(chunk_id))
+        if chunk is not None:
+            return chunk
+    return None
+
+
+def _target_stamp_facts(target: ChunkStamp, family_ids: Sequence[str]) -> tuple[float, bool, bool, str]:
+    try:
+        weight = float(target.decay_weight)
+        consolidated = bool(target.consolidated)
+        explicit_pin = is_explicit_pin(target.provenance.source)
+        text = target.text
+        if not isinstance(text, str):
+            raise TypeError("target text is not a string")
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise InvalidRun(f"unresolved target facts: {family_ids[0] if family_ids else ''}: {exc}") from exc
+    return weight, consolidated, explicit_pin, text
+
+
+def _decay_gate_detail(
+    rank: DynamicRank,
+    *,
+    weight: float,
+    explicit_pin: bool,
+    cues: Any,
+    target: ChunkStamp,
+    hybrid: Any,
+) -> str | None:
+    if not rank.admits(weight, explicit_pin=explicit_pin):
+        return "decay_below_floor"
+    if weight < rank.min_decay and _chunk_cue_overlap(cues, target) < hybrid.rescue_cue_min:
+        return "rescue_cue_below_min"
+    return None
+
+
+def _target_gate(
+    *,
+    memory: Any,
+    stores: Any,
+    hybrid: Any,
+    profile_id: str,
+    query: str,
+    family_ids: Sequence[str],
+) -> _TargetGate:
+    target = _resolve_target(stores, family_ids)
+    if target is None:
+        return _TargetGate()
+    weight, target_consolidated, explicit_pin, text = _target_stamp_facts(target, family_ids)
+    product_filter = _product_filter(profile_id, hybrid)
+    admission = StaticAdmission.from_filter(product_filter)
+    rank = DynamicRank.from_filter(product_filter)
+    consolidated = admission.consolidated is not None and target_consolidated != admission.consolidated
+    cues = memory._cues.extract(query).cues
+    decay_detail = _decay_gate_detail(
+        rank,
+        weight=weight,
+        explicit_pin=explicit_pin,
+        cues=cues,
+        target=target,
+        hybrid=hybrid,
+    )
+    gate_detail: str | None
+    if consolidated and decay_detail is not None:
+        gate_detail = f"consolidated+{decay_detail}"
+    elif consolidated:
+        gate_detail = "consolidated"
+    else:
+        gate_detail = decay_detail
+    return _TargetGate(
+        target_decay_weight=weight,
+        target_consolidated=target_consolidated,
+        target_explicit_pin=explicit_pin,
+        target_tokens=estimate_tokens(text),
+        consolidated_gated=consolidated,
+        decay_gated=decay_detail is not None,
+        gate_detail=gate_detail,
+    )
+
+
 def explain_view_from(
     explain: Any,
     *,
@@ -107,6 +237,16 @@ def explain_view_from(
 ) -> ExplainView:
     hybrid = _hybrid_config(memory)
     assembler_config = memory._assembler.config
+    profile_id = str(explain.profile_id)
+    query = str(explain.query)
+    gate = _target_gate(
+        memory=memory,
+        stores=stores,
+        hybrid=hybrid,
+        profile_id=profile_id,
+        query=query,
+        family_ids=family_ids,
+    )
     candidates = tuple(
         FunnelCandidate(
             rank=index + 1,
@@ -120,18 +260,20 @@ def explain_view_from(
         )
         for index, candidate in enumerate(explain.candidates)
     )
+    windows, relaxed_windows = _window_hits(
+        stores=stores,
+        hybrid=hybrid,
+        profile_id=profile_id,
+        query=query,
+        family_ids=family_ids,
+        window_multiples=window_multiples,
+    )
     return ExplainView(
-        profile_id=str(explain.profile_id),
-        query=str(explain.query),
+        profile_id=profile_id,
+        query=query,
         candidates=candidates,
-        windows=_window_hits(
-            stores=stores,
-            memory=memory,
-            profile_id=str(explain.profile_id),
-            query=str(explain.query),
-            family_ids=family_ids,
-            window_multiples=window_multiples,
-        ),
+        windows=windows,
+        relaxed_windows=relaxed_windows,
         window_multiples=tuple(window_multiples),
         vector_hits=int(explain.vector_hits),
         graph_hits=int(explain.graph_hits),
@@ -140,6 +282,16 @@ def explain_view_from(
         budget_tokens=int(assembler_config.budget_tokens),
         vector_top_k=int(hybrid.vector_top_k),
         min_similarity=float(hybrid.min_similarity),
+        min_decay=float(hybrid.min_decay),
+        rescue_min_decay=float(hybrid.rescue_min_decay),
+        rescue_cue_min=float(hybrid.rescue_cue_min),
+        target_decay_weight=gate.target_decay_weight,
+        target_consolidated=gate.target_consolidated,
+        target_explicit_pin=gate.target_explicit_pin,
+        target_tokens=gate.target_tokens,
+        consolidated_gated=gate.consolidated_gated,
+        decay_gated=gate.decay_gated,
+        gate_detail=gate.gate_detail,
     )
 
 

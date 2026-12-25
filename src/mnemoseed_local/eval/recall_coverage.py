@@ -6,6 +6,11 @@ Every source-backed probe is pushed through the retrieval funnel on the same
 copy and classified by the stage that loses it:
 
 - ``SERVED``: the source is in the served set (its rank is recorded);
+- ``CONSOLIDATED_GATED``: the target chunk is consolidated and the static
+  admission excludes it (evaluated before the decay gate);
+- ``DECAY_GATED``: the target clears static admission but the dynamic decay
+  gate excludes it, either below the decay floor or through the pin rescue
+  band when the cue overlap stays under ``rescue_cue_min``;
 - ``POOL_MISS``: the source is absent from the hybrid's ANN candidate window
   (membership is measured again at twice and four times that width, so ANN
   depth shows up as its own axis);
@@ -126,26 +131,27 @@ _SETTLE_SCOPE = "daemon reinforcement queue drained after each wire recall"
 _DEPTH_STEPS: tuple[int, ...] = (1, 2, 4)
 _DEPTH_LABELS: tuple[str, ...] = ("k", "2k", "4k")
 
-#: The funnel fates, and the loss fates a verdict ranks.
-_FATES: tuple[str, ...] = (
+#: The funnel fates in ladder order, and the loss fates a verdict ranks.
+FATE_VALUES: tuple[str, ...] = (
     "SERVED",
+    "CONSOLIDATED_GATED",
+    "DECAY_GATED",
     "POOL_MISS",
     "FLOOR_KILLED",
     "DEDUP_COLLAPSED",
     "RANK_CAPPED",
     "BUDGET_KILLED",
 )
-_LOSS_FATES: tuple[str, ...] = (
-    "POOL_MISS",
-    "FLOOR_KILLED",
-    "DEDUP_COLLAPSED",
-    "RANK_CAPPED",
-    "BUDGET_KILLED",
-)
+LOSS_FATES: tuple[str, ...] = FATE_VALUES[1:]
+_FATES = FATE_VALUES
+_LOSS_FATES = LOSS_FATES
 
 #: Evidence token recorded with each fate. The assembler reports collapse and
 #: floor counts but never the ids, so a zero count is the only proof of absence.
 _REASON_SERVED = "served"
+_REASON_CONSOLIDATED = "consolidated-gated"
+_REASON_DECAY = "decay-below-floor"
+_REASON_RESCUE_CUE = "rescue-cue-below-min"
 _REASON_WINDOW = "window"
 _REASON_FLOOR = "similarity-floor"
 _REASON_DEDUP = "exact-duplicate"
@@ -560,14 +566,19 @@ def _classify_fate(
     dropped_count: int,
     served_entries: int,
     top_k: int,
+    consolidated_gated: bool = False,
+    decay_gated: bool = False,
+    gate_detail: str | None = None,
 ) -> tuple[str, str]:
     """The retrieval stage that loses the source, with the evidence field it read.
 
-    The ladder follows the assembler's own order: the hybrid's similarity floor,
-    then the exact-duplicate collapse, then the admission gate whose two terms
-    are ``len(kept) < top_k`` and ``used + cost <= budget_tokens``. Every
-    rejected bucket is claimed only when its term left evidence on the wire; a
-    gate bucket is claimed only when the earlier terms provably did not fire.
+    The ladder follows the product pipeline: the static admission gate, the
+    dynamic decay gate (including the pin rescue cue band), the hybrid's
+    similarity floor, the exact-duplicate collapse, then the admission gate
+    whose two terms are ``len(kept) < top_k`` and ``used + cost <=
+    budget_tokens``. Every rejected bucket is claimed only when its term left
+    evidence on the wire; a gate bucket is claimed only when the earlier terms
+    provably did not fire.
 
     The gate's two terms are separated by the slot count the gate left behind.
     That count only grows, so a count below ``top_k`` proves the cap was open at
@@ -581,6 +592,11 @@ def _classify_fate(
     """
     if served_rank is not None:
         return "SERVED", _REASON_SERVED
+    if consolidated_gated:
+        return "CONSOLIDATED_GATED", _REASON_CONSOLIDATED
+    if decay_gated:
+        rescue = gate_detail is not None and "rescue_cue_below_min" in gate_detail
+        return "DECAY_GATED", _REASON_RESCUE_CUE if rescue else _REASON_DECAY
     if not present_at_window:
         return "POOL_MISS", _REASON_WINDOW
     if above_floor is False and floor_dropped > 0:

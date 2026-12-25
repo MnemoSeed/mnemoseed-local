@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from mnemoseed_local.eval import recall_coverage as recall_coverage_module
 from mnemoseed_local.eval.realcorpus_recall import funnel
 from mnemoseed_local.eval.realcorpus_recall.funnel import (
     FATE_VALUES,
@@ -35,6 +36,8 @@ from mnemoseed_local.eval.realcorpus_recall.funnel import (
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.eval.realcorpus_recall.normalize import text_sha256
 from mnemoseed_local.eval.recall_coverage import _classify_fate
+from mnemoseed_local.retrieve.assemble import AssembleConfig
+from mnemoseed_local.retrieve.hybrid import HybridConfig
 
 _FUNNEL_PATH = Path(__file__).resolve().parents[2] / "src/mnemoseed_local/eval/realcorpus_recall/funnel.py"
 _COVERAGE_KEYS = ("pool_size", "vector_hits", "graph_hits", "floor_dropped", "dedup_collapsed")
@@ -53,6 +56,10 @@ _ALLOWED_EVAL_MODULES = {
     "mnemoseed_local.eval.realcorpus_recall.manifest",
     "mnemoseed_local.eval.realcorpus_recall.normalize",
     "mnemoseed_local.eval.realcorpus_recall.probes",
+}
+_ALLOWED_PRODUCT_CONFIG_MODULES = {
+    "mnemoseed_local.retrieve.assemble",
+    "mnemoseed_local.retrieve.hybrid",
 }
 
 
@@ -134,6 +141,10 @@ def _view(**overrides: Any) -> ExplainView:
         "profile_id": "default",
         "query": "q1",
         "windows": (_window(),),
+        "target_decay_weight": 1.0,
+        "target_consolidated": False,
+        "target_explicit_pin": False,
+        "target_tokens": 1,
     }
     values.update(overrides)
     return ExplainView(**values)
@@ -314,6 +325,22 @@ def _fate_parts(fate: str) -> tuple[ExplainView, dict[str, Any]]:
     if fate == "BUDGET_KILLED":
         view = _view(windows=(_window(present=True, member_similarity=0.9),))
         return view, _body((_outsider(),))
+    if fate == "CONSOLIDATED_GATED":
+        view = _view(
+            windows=(_window(),),
+            consolidated_gated=True,
+            target_consolidated=True,
+            gate_detail="consolidated",
+        )
+        return view, _body((_outsider(),))
+    if fate == "DECAY_GATED":
+        view = _view(
+            windows=(_window(),),
+            decay_gated=True,
+            target_decay_weight=0.05,
+            gate_detail="decay_below_floor",
+        )
+        return view, _body((_outsider(),))
     raise AssertionError(f"unknown fate {fate}")
 
 
@@ -355,6 +382,9 @@ def test_funnel_refuses_non_tune_partition(phase: str) -> None:
         ("budget_tokens", 400),
         ("vector_top_k", 10),
         ("window_multiples", (1, 2)),
+        ("min_decay", 0.1),
+        ("rescue_min_decay", 0.1),
+        ("rescue_cue_min", 0.1),
     ],
 )
 def test_funnel_refuses_view_config_mismatch(field: str, value: Any) -> None:
@@ -598,6 +628,191 @@ def test_fate_ladder_distinguishes_collapse_rank_and_budget() -> None:
         assert report.probes[0].stage.fate == fate
 
 
+def test_fate_ladder_distinguishes_gate_fates() -> None:
+    for fate in ("CONSOLIDATED_GATED", "DECAY_GATED"):
+        report = _run_fates([fate])
+        assert report.probes[0].stage.fate == fate
+
+
+def test_consolidated_gate_fixture_records_target_facts() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(),),
+            consolidated_gated=True,
+            target_consolidated=True,
+            gate_detail="consolidated",
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "CONSOLIDATED_GATED"
+    assert stage.reason == "consolidated-gated"
+    assert stage.gate_detail == "consolidated"
+    assert stage.target_consolidated is True
+    assert stage.target_decay_weight == 1.0
+    assert stage.target_explicit_pin is False
+    assert stage.target_tokens == 1
+
+
+def test_decay_gate_fixture_records_decay_detail() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(),),
+            decay_gated=True,
+            target_decay_weight=0.05,
+            gate_detail="decay_below_floor",
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "DECAY_GATED"
+    assert stage.reason == "decay-below-floor"
+    assert stage.gate_detail == "decay_below_floor"
+    assert stage.target_decay_weight == 0.05
+
+
+def test_both_gates_take_consolidated_fate_and_record_both_facts() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(),),
+            consolidated_gated=True,
+            decay_gated=True,
+            target_consolidated=True,
+            target_decay_weight=0.05,
+            gate_detail="consolidated+decay_below_floor",
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "CONSOLIDATED_GATED"
+    assert stage.gate_detail == "consolidated+decay_below_floor"
+    assert stage.target_consolidated is True
+    assert stage.target_decay_weight == 0.05
+
+
+def test_pin_rescue_cue_insufficient_is_a_distinct_decay_gate_reason() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(),),
+            decay_gated=True,
+            target_explicit_pin=True,
+            target_decay_weight=0.2,
+            gate_detail="rescue_cue_below_min",
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "DECAY_GATED"
+    assert stage.gate_detail == "rescue_cue_below_min"
+    assert stage.reason == "rescue-cue-below-min"
+    assert stage.target_explicit_pin is True
+
+
+def test_window_diagnostics_record_relaxed_windows_and_first_window() -> None:
+    relaxed = (
+        _window(label="k", depth=20, present=False),
+        _window(label="2k", depth=40, present=True, member_similarity=0.8),
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(windows=(_window(),), relaxed_windows=relaxed),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.relaxed_windows == relaxed
+    assert stage.relaxed_first_window == "2k"
+    assert stage.in_window is False and stage.fate == "POOL_MISS"
+
+
+def test_relaxed_first_window_is_none_when_no_relaxed_window_hits() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(windows=(_window(),), relaxed_windows=(_window(),)),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    assert report.probes[0].stage.relaxed_first_window is None
+
+
+@pytest.mark.parametrize(
+    "fate",
+    [
+        "SERVED",
+        "CONSOLIDATED_GATED",
+        "DECAY_GATED",
+        "POOL_MISS",
+        "FLOOR_KILLED",
+        "DEDUP_COLLAPSED",
+        "RANK_CAPPED",
+        "BUDGET_KILLED",
+    ],
+)
+def test_every_fixture_classifies_uniquely_and_arithmetic_conserves(fate: str) -> None:
+    report = _run_fates([fate])
+    assert [probe.stage.fate for probe in report.probes] == [fate]
+    assert sum(report.fates.values()) == len(report.probes) == 1
+    assert report.fates[fate] == 1
+
+
+def test_fixture_fates_are_pairwise_distinct_and_conserve_arithmetic() -> None:
+    fixtures = (
+        "SERVED",
+        "CONSOLIDATED_GATED",
+        "DECAY_GATED",
+        "POOL_MISS",
+        "FLOOR_KILLED",
+        "DEDUP_COLLAPSED",
+        "RANK_CAPPED",
+        "BUDGET_KILLED",
+    )
+    report = _run_fates(list(fixtures))
+    observed = [probe.stage.fate for probe in report.probes]
+    assert observed == list(fixtures)
+    assert len(set(observed)) == len(fixtures)
+    assert sum(report.fates.values()) == len(report.probes) == len(fixtures)
+
+
+def test_unresolved_verified_target_is_refused() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            target_decay_weight=None,
+            target_consolidated=None,
+            target_explicit_pin=None,
+            target_tokens=None,
+        )
+    )
+    with pytest.raises(InvalidRun, match="target"):
+        run_funnel(surface, _probe_set(_probe(verified=True)), config=FunnelConfig())
+
+
+def test_unresolved_unverified_target_is_allowed() -> None:
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            target_decay_weight=None,
+            target_consolidated=None,
+            target_explicit_pin=None,
+            target_tokens=None,
+        ),
+        recall=lambda **_: _body((_outsider(),)),
+    )
+    report = run_funnel(surface, _probe_set(_probe(verified=False)), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "POOL_MISS"
+    assert stage.target_decay_weight is None
+    assert stage.target_consolidated is None
+    assert stage.target_explicit_pin is None
+    assert stage.target_tokens is None
+
+
+def test_partial_target_facts_are_refused() -> None:
+    surface = StubSurface(explain=lambda **_: _view(target_tokens=None))
+    with pytest.raises(InvalidRun, match="target"):
+        run_funnel(surface, _probe_set(_probe(verified=False)), config=FunnelConfig())
+
+
 def test_competitor_default_rule() -> None:
     entries = (
         {"id": "c1", "kind": "chunk", "text": "x"},
@@ -725,13 +940,35 @@ def test_stop_rule_continues_for_each_other_single_loss(fate: str) -> None:
     assert report.dominant_loss == fate and report.stop_rule == "continue"
 
 
+@pytest.mark.parametrize("fate", ["CONSOLIDATED_GATED", "DECAY_GATED", "POOL_MISS", "FLOOR_KILLED"])
+def test_stop_rule_reopens_for_each_admission_loss(fate: str) -> None:
+    report = _run_fates([fate, "SERVED"])
+    assert report.dominant_loss == fate and report.stop_rule == "reopen_admission"
+    assert stop_rule(report) == "reopen_admission"
+
+
 def test_dominant_loss_ties_follow_loss_fate_order() -> None:
     report = _run_fates(["FLOOR_KILLED", "POOL_MISS"])
     assert report.dominant_loss == "POOL_MISS"
     assert stop_rule(FunnelReport(dominant_loss="POOL_MISS")) == "reopen_admission"
     report = _run_fates(["RANK_CAPPED", "DEDUP_COLLAPSED"])
     assert report.dominant_loss == "DEDUP_COLLAPSED"
+    report = _run_fates(["DECAY_GATED", "CONSOLIDATED_GATED"])
+    assert report.dominant_loss == "CONSOLIDATED_GATED"
+    report = _run_fates(["POOL_MISS", "DECAY_GATED"])
+    assert report.dominant_loss == "DECAY_GATED"
+    report = _run_fates(["CONSOLIDATED_GATED", "SERVED"])
+    assert report.dominant_loss == "CONSOLIDATED_GATED"
     assert LOSS_FATES == FATE_VALUES[1:]
+    assert LOSS_FATES == (
+        "CONSOLIDATED_GATED",
+        "DECAY_GATED",
+        "POOL_MISS",
+        "FLOOR_KILLED",
+        "DEDUP_COLLAPSED",
+        "RANK_CAPPED",
+        "BUDGET_KILLED",
+    )
 
 
 def test_no_losses_leaves_no_dominant_loss() -> None:
@@ -739,6 +976,8 @@ def test_no_losses_leaves_no_dominant_loss() -> None:
     assert report.dominant_loss is None and report.stop_rule == "continue"
     assert report.fates == {
         "SERVED": 2,
+        "CONSOLIDATED_GATED": 0,
+        "DECAY_GATED": 0,
         "POOL_MISS": 0,
         "FLOOR_KILLED": 0,
         "DEDUP_COLLAPSED": 0,
@@ -1000,12 +1239,15 @@ def test_funnel_report_is_json_serializable() -> None:
     report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
     serialized = json.dumps(report.to_dict(), allow_nan=False)
     decoded = json.loads(serialized)
-    assert decoded["schema"] == "mnemoseed.funnel/1"
+    assert decoded["schema"] == "mnemoseed.funnel/2"
     assert decoded["schema"] == FUNNEL_SCHEMA
     assert sorted(decoded["config"]) == [
         "budget_tokens",
+        "min_decay",
         "min_similarity",
         "profile_id",
+        "rescue_cue_min",
+        "rescue_min_decay",
         "top_k",
         "vector_top_k",
         "window_multiples",
@@ -1030,6 +1272,9 @@ def test_funnel_report_defaults_and_field_sets() -> None:
             "budget_tokens",
             "vector_top_k",
             "min_similarity",
+            "min_decay",
+            "rescue_min_decay",
+            "rescue_cue_min",
             "window_multiples",
         ]
     )
@@ -1042,7 +1287,114 @@ def test_funnel_runs_are_deterministic() -> None:
     assert first.to_dict() == second.to_dict()
 
 
-def test_funnel_module_has_no_product_imports() -> None:
+def test_funnel_defaults_derive_from_product_config_objects() -> None:
+    assemble = AssembleConfig()
+    hybrid = HybridConfig()
+    config = FunnelConfig()
+    assert config.top_k == assemble.top_k
+    assert config.budget_tokens == assemble.budget_tokens
+    assert config.vector_top_k == hybrid.vector_top_k
+    assert config.min_similarity == hybrid.min_similarity
+    assert config.min_decay == hybrid.min_decay
+    assert config.rescue_min_decay == hybrid.rescue_min_decay
+    assert config.rescue_cue_min == hybrid.rescue_cue_min
+    view = ExplainView(profile_id="default", query="q1")
+    assert view.top_k == assemble.top_k
+    assert view.budget_tokens == assemble.budget_tokens
+    assert view.vector_top_k == hybrid.vector_top_k
+    assert view.min_similarity == hybrid.min_similarity
+    assert view.min_decay == hybrid.min_decay
+    assert view.rescue_min_decay == hybrid.rescue_min_decay
+    assert view.rescue_cue_min == hybrid.rescue_cue_min
+    assert dataclasses.fields(ExplainView)
+    assert {field.name for field in dataclasses.fields(ExplainView)} == {
+        "profile_id",
+        "query",
+        "candidates",
+        "windows",
+        "relaxed_windows",
+        "window_multiples",
+        "vector_hits",
+        "graph_hits",
+        "floor_dropped",
+        "top_k",
+        "budget_tokens",
+        "vector_top_k",
+        "min_similarity",
+        "min_decay",
+        "rescue_min_decay",
+        "rescue_cue_min",
+        "target_decay_weight",
+        "target_consolidated",
+        "target_explicit_pin",
+        "target_tokens",
+        "consolidated_gated",
+        "decay_gated",
+        "gate_detail",
+    }
+
+
+def test_funnel_derived_defaults_are_product_config_attribute_accesses() -> None:
+    expected = {
+        "top_k": "_ASSEMBLE_DEFAULTS.top_k",
+        "budget_tokens": "_ASSEMBLE_DEFAULTS.budget_tokens",
+        "vector_top_k": "_HYBRID_DEFAULTS.vector_top_k",
+        "min_similarity": "_HYBRID_DEFAULTS.min_similarity",
+        "min_decay": "_HYBRID_DEFAULTS.min_decay",
+        "rescue_min_decay": "_HYBRID_DEFAULTS.rescue_min_decay",
+        "rescue_cue_min": "_HYBRID_DEFAULTS.rescue_cue_min",
+    }
+    tree = ast.parse(_FUNNEL_PATH.read_text(encoding="utf-8"), filename=str(_FUNNEL_PATH))
+    module_assigns: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                module_assigns[target.id] = ast.unparse(node.value)
+    assert module_assigns.get("_ASSEMBLE_DEFAULTS") == "AssembleConfig()"
+    assert module_assigns.get("_HYBRID_DEFAULTS") == "HybridConfig()"
+    for class_name in ("ExplainView", "FunnelConfig"):
+        class_defaults: dict[str, str] = {}
+        for node in tree.body:
+            if not (isinstance(node, ast.ClassDef) and node.name == class_name):
+                continue
+            for statement in node.body:
+                if (
+                    isinstance(statement, ast.AnnAssign)
+                    and isinstance(statement.target, ast.Name)
+                    and statement.value is not None
+                ):
+                    class_defaults[statement.target.id] = ast.unparse(statement.value)
+        assert class_defaults, class_name
+        for field_name, expression in expected.items():
+            actual = class_defaults[field_name]
+            assert actual == expression, f"{class_name}.{field_name} default is {actual!r}"
+            parsed = ast.parse(actual, mode="eval").body
+            assert isinstance(parsed, ast.Attribute)
+            assert isinstance(parsed.value, ast.Name)
+            assert parsed.value.id in {"_ASSEMBLE_DEFAULTS", "_HYBRID_DEFAULTS"}
+            assert not isinstance(parsed.value, ast.Constant)
+
+
+def test_funnel_fate_ladder_is_the_shared_definition() -> None:
+    assert funnel.FATE_VALUES is recall_coverage_module.FATE_VALUES
+    assert funnel.LOSS_FATES is recall_coverage_module.LOSS_FATES
+    tree = ast.parse(_FUNNEL_PATH.read_text(encoding="utf-8"), filename=str(_FUNNEL_PATH))
+    assigned: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        else:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                assigned.add(target.id)
+    assert not ({"FATE_VALUES", "LOSS_FATES"} & assigned)
+
+
+def test_funnel_module_imports_are_limited_to_config_and_eval() -> None:
     tree = ast.parse(_FUNNEL_PATH.read_text(encoding="utf-8"), filename=str(_FUNNEL_PATH))
     imported: set[str] = set()
     for node in ast.walk(tree):
@@ -1055,9 +1407,10 @@ def test_funnel_module_has_no_product_imports() -> None:
                 assert [alias.name for alias in node.names] == ["annotations"]
                 assert node.level == 0
             imported.add(node.module)
-    assert imported <= _ALLOWED_STDLIB | _ALLOWED_EVAL_MODULES
+    assert imported <= _ALLOWED_STDLIB | _ALLOWED_EVAL_MODULES | _ALLOWED_PRODUCT_CONFIG_MODULES
+    allowed_product = _ALLOWED_EVAL_MODULES | _ALLOWED_PRODUCT_CONFIG_MODULES
     assert not any(
-        module.startswith("mnemoseed_local") and module not in _ALLOWED_EVAL_MODULES for module in imported
+        module.startswith("mnemoseed_local") and module not in allowed_product for module in imported
     )
     assert "__future__" in imported
 
@@ -1069,10 +1422,12 @@ def test_funnel_import_names_are_pinned() -> None:
         if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("mnemoseed_local"):
             names.setdefault(node.module, set()).update(alias.name for alias in node.names)
     assert names == {
-        "mnemoseed_local.eval.recall_coverage": {"_classify_fate"},
+        "mnemoseed_local.eval.recall_coverage": {"FATE_VALUES", "LOSS_FATES", "_classify_fate"},
         "mnemoseed_local.eval.realcorpus_recall.manifest": {"InvalidRun"},
         "mnemoseed_local.eval.realcorpus_recall.normalize": {"text_sha256"},
         "mnemoseed_local.eval.realcorpus_recall.probes": {"ProbeSet", "probe_set_digest"},
+        "mnemoseed_local.retrieve.assemble": {"AssembleConfig"},
+        "mnemoseed_local.retrieve.hybrid": {"HybridConfig"},
     }
 
 

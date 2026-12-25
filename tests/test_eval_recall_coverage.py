@@ -276,16 +276,77 @@ def test_fate_budget_killed_when_the_gate_had_a_free_slot() -> None:
     assert (fate, reason) == ("BUDGET_KILLED", "token-budget")
 
 
-def test_fate_ladder_is_exactly_the_documented_four_buckets_plus_two() -> None:
+def test_fate_ladder_is_exactly_the_documented_order() -> None:
     assert _FATES == (
         "SERVED",
+        "CONSOLIDATED_GATED",
+        "DECAY_GATED",
         "POOL_MISS",
         "FLOOR_KILLED",
         "DEDUP_COLLAPSED",
         "RANK_CAPPED",
         "BUDGET_KILLED",
     )
-    assert _LOSS_FATES == ("POOL_MISS", "FLOOR_KILLED", "DEDUP_COLLAPSED", "RANK_CAPPED", "BUDGET_KILLED")
+    assert _LOSS_FATES == (
+        "CONSOLIDATED_GATED",
+        "DECAY_GATED",
+        "POOL_MISS",
+        "FLOOR_KILLED",
+        "DEDUP_COLLAPSED",
+        "RANK_CAPPED",
+        "BUDGET_KILLED",
+    )
+
+
+def _gate_call(**gate: object) -> tuple[str, str]:
+    arguments: dict[str, object] = {
+        "served_rank": None,
+        "present_at_window": False,
+        "above_floor": None,
+        "floor_dropped": 0,
+        "dedup_collapsed": 0,
+        "dropped_count": 0,
+        "served_entries": _TOP_K - 1,
+        "top_k": _TOP_K,
+    }
+    arguments.update(gate)
+    return _classify_fate(**arguments)  # type: ignore[arg-type]
+
+
+def test_fate_consolidated_gated_precedes_decay_and_window() -> None:
+    assert _gate_call(consolidated_gated=True, decay_gated=False) == (
+        "CONSOLIDATED_GATED",
+        "consolidated-gated",
+    )
+    assert _gate_call(consolidated_gated=True, decay_gated=True) == (
+        "CONSOLIDATED_GATED",
+        "consolidated-gated",
+    )
+
+
+def test_fate_decay_gated_distinguishes_decay_and_rescue_cue_reasons() -> None:
+    assert _gate_call(decay_gated=True, gate_detail="decay_below_floor") == (
+        "DECAY_GATED",
+        "decay-below-floor",
+    )
+    assert _gate_call(decay_gated=True, gate_detail="rescue_cue_below_min") == (
+        "DECAY_GATED",
+        "rescue-cue-below-min",
+    )
+    assert _gate_call(decay_gated=True) == ("DECAY_GATED", "decay-below-floor")
+
+
+def test_fate_served_beats_gate_flags() -> None:
+    assert _gate_call(served_rank=1, consolidated_gated=True, decay_gated=True) == ("SERVED", "served")
+
+
+def test_family_metrics_gate_tie_follows_ladder_order() -> None:
+    results = [
+        _probe(probe_id="a", fate="DECAY_GATED", served_rank=None, reason="decay-below-floor"),
+        _probe(probe_id="b", fate="CONSOLIDATED_GATED", served_rank=None, reason="consolidated-gated"),
+    ]
+    metrics = _family_metrics("exact", results)
+    assert metrics["verdict"]["dominant_loss"] == "CONSOLIDATED_GATED"
 
 
 def test_cap_full_at_end_reads_the_one_top_k_evidence_the_wire_carries() -> None:
@@ -689,6 +750,8 @@ def test_family_metrics_verdict_ranks_the_full_loss_ladder() -> None:
     metrics = _family_metrics("exact", results)
     assert metrics["fates"] == {
         "SERVED": 1,
+        "CONSOLIDATED_GATED": 0,
+        "DECAY_GATED": 0,
         "POOL_MISS": 0,
         "FLOOR_KILLED": 0,
         "DEDUP_COLLAPSED": 2,
