@@ -23,8 +23,10 @@ def test_packaged_manifest_marks_longmemeval_unpinned_and_pins_split() -> None:
     assert pin.bytes is None
     split_path = datasets.DEFAULT_MANIFEST_PATH.parent / pin.split_file
     assert split_path.is_file()
+    raw_split = split_path.read_bytes()
+    assert b"\r" not in raw_split
     assert datasets.sha256_file(split_path) == pin.split_sha256
-    assert pin.split_sha256 == "7f0db9aefc8346893e6d12669cb2cad5921d92ea2ae274934ccd91fd59a8e782"
+    assert pin.split_sha256 == "0035a46a49f6b5fb7e60f021eeb35677808925cb176d9f13d29ad61602ce0781"
     with pytest.raises(DatasetRefused):
         datasets.verify_dataset("longmemeval", split_path)
 
@@ -35,6 +37,8 @@ def test_packaged_split_matches_reference_contract() -> None:
     catalog, split_path, digest = datasets.load_split_catalog(pin, manifest.path.parent)
     assert split_path == datasets.DEFAULT_MANIFEST_PATH.parent / "splits" / "longmemeval-50-450.json"
     assert digest == pin.split_sha256
+    assert b"\r" not in split_path.read_bytes()
+    assert sha256_bytes(split_path.read_bytes()) == digest
     assert catalog.seed == 42
     assert len(catalog.dev) == 50
     assert len(catalog.held_out) == 450

@@ -1,2 +1,3 @@
 tests/test_eval_realcorpus_recall/golden/chunks-lance-template/** binary
 tests/test_eval_realcorpus_recall/golden/*.json text eol=lf
+src/mnemoseed_local/eval/benchmarks/**/*.json text eol=lf
