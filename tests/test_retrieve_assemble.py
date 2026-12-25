@@ -22,6 +22,7 @@ from track_support import TrackRetrievers
 from mnemoseed_local.daemon.memory import MemoryService
 from mnemoseed_local.dream.delta import estimate_tokens
 from mnemoseed_local.retrieve.assemble import (
+    TRUNCATION_MARKER,
     AssembleConfig,
     AssembledContext,
     AssembledEntry,
@@ -266,9 +267,10 @@ def test_budget_gate_drops_sixth_candidate(stack) -> None:
 
 def test_default_assembly_depth_is_eight() -> None:
     """The shipped assembly depth (prd-448 R-2): eight served entries at the
-    unchanged 800-token budget."""
+    unchanged 800-token budget and the 32-token minimum delivery floor."""
     assert AssembleConfig().top_k == 8
     assert AssembleConfig().budget_tokens == 800
+    assert AssembleConfig().min_entry_tokens == 32
 
 
 def test_budget_gate_reports_dropped_count_never_silent(stack) -> None:
@@ -285,8 +287,8 @@ def test_budget_gate_reports_dropped_count_never_silent(stack) -> None:
 
 def test_budget_estimator_counts_cjk_characters_tokens(stack) -> None:
     # 100 CJK chars estimate to 100 tokens under the reused estimator; a naive
-    # len//4 inline surrogate would round them to 25 and admit both halves.
-    # Distinct CJK texts keep this a budget-drop probe, not a dedup probe.
+    # len//4 inline surrogate would round them to 25 and serve the second entry
+    # unclipped. Distinct CJK texts keep this a budget probe, not a dedup probe.
     _write(stack, _chunk("c_a", "梦" * 100, entities=("LanceDb",)))
     _write(stack, _chunk("c_b", "想" * 100, entities=("LanceDb",)))
     result = _assemble(
@@ -294,11 +296,226 @@ def test_budget_estimator_counts_cjk_characters_tokens(stack) -> None:
         _recall(stack, "lancedb loader", _query_cues(("LanceDb",))),
         AssembleConfig(top_k=2, budget_tokens=150),
     )
-    assert [entry.id for entry in result.entries] == ["c_a"]
-    assert result.entries[0].tokens == 100
-    assert result.tokens_used == 100
-    assert result.dropped_count == 1
+    assert [entry.id for entry in result.entries] == ["c_a", "c_b"]
+    first, second = result.entries
+    assert first.truncated is False
+    assert first.delivered_tokens == 100
+    assert second.truncated is True
+    assert second.original_tokens == 100
+    assert second.delivered_tokens == 50
+    assert second.tokens == 50
+    assert second.text.endswith(TRUNCATION_MARKER)
+    assert result.tokens_used == 150
+    assert result.dropped_count == 0
     assert result.coverage.pool_size == 2
+
+
+# ------------------------------------------------- delivery truncation
+
+
+def test_long_entry_is_truncated_and_served_with_provenance_and_wire_fields(stack) -> None:
+    text = "long memory " * 100  # 300 tokens
+    _write(stack, _chunk("c_long", text, entities=("LanceDb",), session_id="sess-7", ingested_at=42.0))
+    recall = _recall(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    config = AssembleConfig(top_k=3, budget_tokens=120)
+
+    result = _assemble(stack, recall, config)
+
+    assert [entry.id for entry in result.entries] == ["c_long"]
+    entry = result.entries[0]
+    assert entry.kind == "chunk"
+    assert entry.truncated is True
+    assert entry.original_tokens == estimate_tokens(text)
+    assert entry.delivered_tokens == entry.tokens
+    assert entry.delivered_tokens <= 120
+    assert entry.text.endswith(TRUNCATION_MARKER)
+    prefix = entry.text[: -len(TRUNCATION_MARKER)]
+    assert text.startswith(prefix)
+    assert estimate_tokens(entry.text) == entry.delivered_tokens
+    assert estimate_tokens(text[: len(prefix) + 1] + TRUNCATION_MARKER) > 120  # longest prefix
+    assert result.tokens_used == entry.delivered_tokens
+    assert result.dropped_count == 0
+    assert entry.session_id == "sess-7"
+    assert entry.ingested_at == 42.0
+    stored = stack.vector.get_chunk("c_long")
+    assert stored is not None and stored.text == text
+
+    wire_entry = MemoryService._entry_payload(entry)
+    assert wire_entry["truncated"] is True
+    assert wire_entry["original_tokens"] == estimate_tokens(text)
+    assert wire_entry["delivered_tokens"] == entry.delivered_tokens
+    assert wire_entry["id"] == "c_long"
+    assert wire_entry["kind"] == "chunk"
+    assert wire_entry["session_id"] == "sess-7"
+    wire = object.__new__(MemoryService)._memory_payload(result)
+    assert wire["entries"][0]["truncated"] is True
+    assert wire["entries"][0]["original_tokens"] == estimate_tokens(text)
+
+    assert _assemble(stack, recall, config) == result
+
+
+def test_truncated_prefix_stays_on_multibyte_character_boundary(stack) -> None:
+    text = "梦😀" * 60  # mixed 3-byte and 4-byte UTF-8 characters
+    _write(stack, _chunk("c_mb", text, entities=("LanceDb",)))
+    result = _assemble(
+        stack,
+        _recall(stack, "lancedb loader", _query_cues(("LanceDb",))),
+        AssembleConfig(top_k=2, budget_tokens=40),
+    )
+    assert [entry.id for entry in result.entries] == ["c_mb"]
+    entry = result.entries[0]
+    assert entry.truncated is True
+    assert entry.original_tokens == estimate_tokens(text)
+    assert entry.delivered_tokens <= 40
+    assert entry.text.endswith(TRUNCATION_MARKER)
+    prefix = entry.text[: -len(TRUNCATION_MARKER)]
+    assert text.startswith(prefix)
+    assert len(prefix.encode("utf-8")) > len(prefix)
+    assert prefix.encode("utf-8").decode("utf-8") == prefix
+    assert "\ufffd" not in entry.text
+    assert entry.delivered_tokens == estimate_tokens(entry.text)
+
+
+def test_min_entry_tokens_skips_below_floor_clip_and_serves_later_shorter_entry(stack) -> None:
+    short_first = _pool_candidate("c_short_first", "s" * 100, score=3.0)  # 25 tokens
+    long = _pool_candidate("c_long", "l" * 400, score=2.0)  # 100 tokens
+    short_later = _pool_candidate("c_short_later", "t" * 40, score=1.0)  # 10 tokens
+    recall = HybridRecall(candidates=[short_first, long, short_later], vector_hits=3, graph_hits=0)
+
+    result = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=35))
+
+    assert [entry.id for entry in result.entries] == ["c_short_first", "c_short_later"]
+    assert result.entries[0].truncated is False
+    assert result.entries[0].original_tokens == 25
+    assert result.entries[0].delivered_tokens == 25
+    assert result.entries[1].truncated is False
+    assert result.entries[1].original_tokens == 10
+    assert result.entries[1].delivered_tokens == 10
+    assert result.tokens_used == 35
+    assert result.dropped_count == 1
+
+
+def test_entry_truncation_below_floor_is_dropped_and_counted(stack) -> None:
+    long = _pool_candidate("c_long", "q" * 400, score=1.0)
+    recall = HybridRecall(candidates=[long], vector_hits=1, graph_hits=0)
+
+    dropped = _assemble(stack, recall, AssembleConfig(top_k=2, budget_tokens=20))
+    assert dropped.entries == ()
+    assert dropped.dropped_count == 1
+
+    served = _assemble(
+        stack,
+        recall,
+        AssembleConfig(top_k=2, budget_tokens=20, min_entry_tokens=16),
+    )
+    assert [entry.id for entry in served.entries] == ["c_long"]
+    assert served.entries[0].truncated is True
+    assert served.entries[0].original_tokens == 100
+    assert served.entries[0].delivered_tokens <= 20
+    assert served.dropped_count == 0
+
+
+def test_untruncated_entry_reports_truncated_false_and_equal_token_fields(stack) -> None:
+    candidate = _pool_candidate("c_short", "short text", score=1.0)
+    result = _assemble(
+        stack,
+        HybridRecall(candidates=[candidate], vector_hits=1, graph_hits=0),
+        AssembleConfig(top_k=2, budget_tokens=100),
+    )
+    entry = result.entries[0]
+    assert entry.truncated is False
+    assert entry.original_tokens == entry.delivered_tokens == entry.tokens == estimate_tokens("short text")
+    wire_entry = MemoryService._entry_payload(entry)
+    assert wire_entry["truncated"] is False
+    assert wire_entry["original_tokens"] == wire_entry["delivered_tokens"] == estimate_tokens("short text")
+
+
+def test_dedup_precedes_sorting_and_truncation(stack) -> None:
+    long_text = "z" * 400
+    candidates = [
+        _pool_candidate("low", long_text, score=0.5),
+        _pool_candidate("high", long_text, score=2.0),
+    ]
+    recall = HybridRecall(candidates=candidates, vector_hits=2, graph_hits=0)
+
+    result = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=60))
+
+    assert [entry.id for entry in result.entries] == ["high"]
+    entry = result.entries[0]
+    assert EntryFlag.DEDUP_REPRESENTATIVE in entry.flags
+    assert entry.dedup_of == ("low",)
+    assert entry.truncated is True
+    assert entry.original_tokens == 100
+    assert entry.delivered_tokens <= 60
+    assert result.coverage.dedup_collapsed == 1
+    assert result.dropped_count == 0
+
+
+def test_conflict_group_reserves_minimum_then_allocates_remainder_in_ranked_order(stack) -> None:
+    candidates = [
+        _graph_candidate("g_p1", "a" * 400, score=1.0, conflict_flag=True, conflict_group="cg"),
+        _graph_candidate("g_p2", "b" * 400, score=1.0, conflict_flag=True, conflict_group="cg"),
+    ]
+    recall = HybridRecall(candidates=candidates, vector_hits=0, graph_hits=2)
+
+    result = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=180))
+
+    entries = {entry.id: entry for entry in result.entries}
+    assert set(entries) == {"g_p1", "g_p2"}
+    for entry in entries.values():
+        assert EntryFlag.CONFLICT_PAIR in entry.flags
+        assert entry.conflict_group == "cg"
+        assert entry.original_tokens == 100
+    assert entries["g_p1"].truncated is False
+    assert entries["g_p1"].delivered_tokens == 100
+    assert entries["g_p2"].truncated is True
+    assert entries["g_p2"].delivered_tokens == 80
+    assert result.tokens_used == 180
+    assert result.dropped_count == 0
+
+
+def test_conflict_group_drops_whole_group_when_minimum_floor_uncovered(stack) -> None:
+    candidates = [
+        _graph_candidate("g_p1", "a" * 400, score=1.0, conflict_flag=True, conflict_group="cg"),
+        _graph_candidate("g_p2", "b" * 400, score=1.0, conflict_flag=True, conflict_group="cg"),
+    ]
+    recall = HybridRecall(candidates=candidates, vector_hits=0, graph_hits=2)
+
+    dropped = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=63))
+    assert dropped.entries == ()
+    assert dropped.dropped_count == 2
+
+    floored = _assemble(stack, recall, AssembleConfig(top_k=5, budget_tokens=64))
+    assert sorted(entry.id for entry in floored.entries) == ["g_p1", "g_p2"]
+    assert all(entry.truncated and entry.delivered_tokens == 32 for entry in floored.entries)
+    assert floored.tokens_used == 64
+    assert floored.dropped_count == 0
+
+
+def test_freshness_reselection_recomputes_clipped_costs(stack) -> None:
+    stack.meta.advance_watermark(_PROFILE, TurnRange(start=0, end=5))
+    stack.graph.upsert_node(_node("g_main", statement="m" * 400, entities=("LanceDb",), decay=0.9))
+    stack.graph.upsert_node(_node("g_alt", statement="n" * 400, entities=("Editor",)))
+    for i in range(8):
+        stack.graph.upsert_node(_node(f"g_n{i}", NodeType.EPISODE, (), statement=f"neighbor fact {i}"))
+        _edge(stack, "g_alt", f"g_n{i}")
+    _edge(stack, "g_main", "g_alt")
+    _fresh_chunk(stack)
+
+    result = _assemble(
+        stack,
+        _recall(stack, "lancedb loader", _query_cues(("LanceDb",))),
+        AssembleConfig(top_k=1, budget_tokens=70),
+    )
+
+    assert [entry.id for entry in result.entries] == ["g_alt"]
+    entry = result.entries[0]
+    assert entry.truncated is True
+    assert entry.original_tokens == 100
+    assert entry.delivered_tokens <= 70
+    assert result.tokens_used == entry.delivered_tokens
+    assert result.coverage.pending_marked == 1
+    assert stack.graph.get_node("g_main").pending_consolidation is True
 
 
 # ------------------------------------------------------------ exact-content dedup
@@ -393,11 +610,10 @@ def test_conflict_pair_not_fitting_marks_omitted_sibling(stack) -> None:
             conflict_group="cg-x",
         )
     )
-    one_side = estimate_tokens("alpha bravo charlie delta")
     result = _assemble(
         stack,
         _recall(stack, "editor memory", _query_cues(("LanceDb",))),
-        AssembleConfig(top_k=5, budget_tokens=one_side),
+        AssembleConfig(top_k=1, budget_tokens=800),
     )
     assert [entry.id for entry in result.entries] == ["g_a"]
     entry = result.entries[0]
@@ -647,6 +863,38 @@ def _pool_candidate(
         breakdown=breakdown,
         rescued=rescued,
         expired_window=expired_window,
+    )
+
+
+def _graph_candidate(
+    node_id: str,
+    statement: str,
+    *,
+    score: float,
+    conflict_flag: bool = False,
+    conflict_group: str | None = None,
+) -> Candidate:
+    breakdown = ScoreBreakdown(
+        semantic=0.0,
+        cue_overlap=0.0,
+        decay_weight=0.0,
+        graph_centrality=0.0,
+        cooccurrence=0.0,
+        total=score,
+    )
+    return Candidate(
+        kind="graph",
+        id=node_id,
+        source="graph",
+        item=_node(
+            node_id,
+            statement=statement,
+            entities=("LanceDb",),
+            conflict_flag=conflict_flag,
+            conflict_group=conflict_group,
+        ),
+        score=score,
+        breakdown=breakdown,
     )
 
 

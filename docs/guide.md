@@ -471,6 +471,9 @@ running it is a self-check that can pair an unpaired home.
 
 - Recall can bridge some differences in wording using semantic signals, and
   byte-identical chunks are collapsed before they spend the recall budget.
+- A recall entry longer than the remaining budget is returned as a clipped
+  prefix marked `truncated` with its original and delivered token counts,
+  instead of being dropped; stored text and provenance are unchanged.
 - Recall's reinforcement writes move to a bounded background queue to reduce
   the work done before returning a result.
 - Maintainer instruments measure where source-backed probes drop out of the

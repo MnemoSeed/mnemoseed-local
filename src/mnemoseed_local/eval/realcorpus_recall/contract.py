@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.eval.realcorpus_recall.metrics import QuerySpec, RunMetrics, median, score_run
 from mnemoseed_local.eval.realcorpus_recall.replay import ProductRecallReplay, RecallObservation
+from mnemoseed_local.retrieve.assemble import AssembleConfig
 
 RATIFIED_IDS = frozenset({"B1", "B3"})
 UNRATIFIED_IDS = frozenset({"B2", "B4", "DISP", "N", "P95"})
@@ -28,7 +29,7 @@ class Thresholds:
     dispersion_bound: float = 0.10
     n_runs: int = 3
     p95_ratio_max: float = 1.5
-    budget_tokens: int = 800
+    budget_tokens: int = field(default_factory=lambda: AssembleConfig().budget_tokens)
 
     @property
     def ratified_ids(self) -> frozenset[str]:
