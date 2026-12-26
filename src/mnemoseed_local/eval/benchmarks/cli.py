@@ -8,7 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from mnemoseed_local.eval.benchmarks import product_arm, report
+from mnemoseed_local.eval.benchmarks import locomo_product, locomo_runner, product_arm, report
 from mnemoseed_local.eval.benchmarks.datasets import (
     DEFAULT_DATASET_ID,
     DEFAULT_MANIFEST_PATH,
@@ -32,6 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--mode", default="retrieval")
     run.add_argument("--arm", default="r1")
     run.add_argument("--matched-k", type=int, default=10)
+    run.add_argument("--granularity", default=None)
+    run.add_argument("--top-k", type=int, default=None)
     run.add_argument("--split", default="dev")
     run.add_argument("--dataset-path", required=True)
     run.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -73,8 +75,15 @@ def _run_command(
         cache_dir=Path(args.cache_dir) if args.cache_dir else None,
         code_revision=args.code_revision,
         matched_k=args.matched_k,
+        granularity=args.granularity,
+        top_k=args.top_k,
     )
-    if request.arm in product_arm.R2_ARMS:
+    if request.benchmark == "locomo":
+        if request.arm in product_arm.R2_ARMS:
+            result = locomo_product.run_locomo_product(request, embed_override=embed_override)
+        else:
+            result = locomo_runner.run_locomo_retrieval(request, embedder_provider=embedder_provider)
+    elif request.arm in product_arm.R2_ARMS:
         result = product_arm.run_product(request, embed_override=embed_override)
     else:
         result = run_retrieval(request, embedder_provider=embedder_provider)

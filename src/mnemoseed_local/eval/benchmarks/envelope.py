@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from mnemoseed_local.eval.benchmarks import longmemeval, schema, telemetry
@@ -19,7 +19,7 @@ def mean(values: Sequence[float]) -> float | None:
     return sum(values) / len(values)
 
 
-def cell(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def cell(items: Sequence[Mapping[str, Any]], metric_keys: Sequence[str] = DEFAULT_METRICS) -> dict[str, Any]:
     count = len(items)
     returned = [int(item["returned_count"]) for item in items]
     token_values = [item.get("tokens_used") for item in items]
@@ -31,7 +31,7 @@ def cell(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "tokens_used": sum(measured_tokens) if measured_tokens else None,
         "returned_count_mean": (sum(returned) / count if count else 0.0),
     }
-    for metric_name in DEFAULT_METRICS:
+    for metric_name in metric_keys:
         if count == 0:
             cell_doc[metric_name] = None
         else:
@@ -39,15 +39,23 @@ def cell(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return cell_doc
 
 
-def aggregates(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def aggregates(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    metric_keys: Sequence[str] = DEFAULT_METRICS,
+    per_category_of: Callable[[Mapping[str, Any]], str] | None = None,
+) -> dict[str, Any]:
     by_type: dict[str, list[Mapping[str, Any]]] = {}
+    by_category: dict[str, list[Mapping[str, Any]]] = {}
     for item in items:
-        by_type.setdefault(str(item["question_type"]), []).append(item)
-    per_type = {question_type: cell(group) for question_type, group in sorted(by_type.items())}
+        if "question_type" in item:
+            by_type.setdefault(str(item["question_type"]), []).append(item)
+        if per_category_of is not None:
+            by_category.setdefault(per_category_of(item), []).append(item)
     return {
-        "overall": cell(items),
-        "per_type": per_type,
-        "per_category": {},
+        "overall": cell(items, metric_keys),
+        "per_type": {key: cell(group, metric_keys) for key, group in sorted(by_type.items())},
+        "per_category": {key: cell(group, metric_keys) for key, group in sorted(by_category.items())},
     }
 
 
@@ -78,6 +86,10 @@ def build_result(
     code_revision: str,
     fusion_weights_digest: str | None = None,
     determinism_restores: list[dict[str, Any]] | None = None,
+    reference_protocol: str | None = None,
+    reference_embedder: str | None = None,
+    metric_keys: Sequence[str] = DEFAULT_METRICS,
+    per_category_of: Callable[[Mapping[str, Any]], str] | None = None,
 ) -> dict[str, Any]:
     return {
         "schema": schema.RESULT_SCHEMA,
@@ -100,8 +112,8 @@ def build_result(
         "fusion_weights_digest": fusion_weights_digest,
         "retrieval_params": dict(retrieval_params),
         "embedding_identity": embedding_identity_dict(identity),
-        "reference_protocol": longmemeval.REFERENCE_PROTOCOL,
-        "reference_embedder": longmemeval.REFERENCE_EMBEDDER,
+        "reference_protocol": reference_protocol or longmemeval.REFERENCE_PROTOCOL,
+        "reference_embedder": reference_embedder or longmemeval.REFERENCE_EMBEDDER,
         "now_basis": now_basis,
         "answerer_model": None,
         "judge_model": None,
@@ -113,7 +125,7 @@ def build_result(
         "sample_digest": sample_digest,
         "non_claimable": request.limit is not None or status == "partial",
         "n": len(items),
-        "aggregates": aggregates(items),
+        "aggregates": aggregates(items, metric_keys=metric_keys, per_category_of=per_category_of),
         "items": items,
         "determinism_digest": schema.determinism_digest(items),
         "determinism_restores": determinism_restores,

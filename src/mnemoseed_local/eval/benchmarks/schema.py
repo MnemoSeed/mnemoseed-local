@@ -11,7 +11,8 @@ from mnemoseed_local.eval.benchmarks.cost import COST_PHASES
 from mnemoseed_local.eval.benchmarks.datasets import SPLIT_NAMES
 from mnemoseed_local.eval.benchmarks.errors import ResultSchemaError
 from mnemoseed_local.eval.benchmarks.hashing import canonical_json, sha256_text
-from mnemoseed_local.eval.benchmarks.metrics import DEFAULT_METRICS
+from mnemoseed_local.eval.benchmarks.locomo import CATEGORY_IDS, GRANULARITIES
+from mnemoseed_local.eval.benchmarks.metrics import DEFAULT_METRICS, evidence_metric_name
 
 RESULT_SCHEMA = "mnemoseed.bench-result/1"
 HARNESS_VERSION = "1"
@@ -61,11 +62,9 @@ _TOP_KEYS = frozenset(
         "cost_model",
     }
 )
-_ITEM_KEYS = frozenset(
+_COMMON_ITEM_KEYS = frozenset(
     {
         "qid",
-        "question_type",
-        "answer_session_ids",
         "served_ids",
         "hit_rank",
         "metrics",
@@ -78,6 +77,8 @@ _ITEM_KEYS = frozenset(
         "returned_count",
     }
 )
+_ITEM_KEYS = _COMMON_ITEM_KEYS | {"question_type", "answer_session_ids"}
+_LOCOMO_ITEM_KEYS = _COMMON_ITEM_KEYS | {"sample_id", "category", "granularity", "evidence_ids"}
 _IDENTITY_KEYS = frozenset(
     {
         "embedder_model_version",
@@ -91,14 +92,13 @@ _IDENTITY_KEYS = frozenset(
     }
 )
 _AGGREGATE_KEYS = frozenset({"overall", "per_type", "per_category"})
-_CELL_KEYS = frozenset(
+_CELL_BASE_KEYS = frozenset(
     {
         "n",
         "empty_response_rate",
         "floor_dropped",
         "tokens_used",
         "returned_count_mean",
-        *DEFAULT_METRICS,
     }
 )
 _COST_ROW_KEYS = frozenset({"phase", "status", "elapsed_ms", "detail"})
@@ -181,19 +181,40 @@ def _check_str_list(value: object, label: str) -> None:
         _fail(f"{label} must be a string list")
 
 
-def _check_metric_map(metrics: object, label: str) -> None:
+def _metric_keys_for(document: Mapping[str, Any]) -> tuple[str, ...]:
+    if document.get("benchmark") == "locomo":
+        params = document.get("retrieval_params")
+        top_k = params.get("top_k") if isinstance(params, dict) else None
+        if not _is_int(top_k) or top_k < 1:
+            _fail("locomo retrieval_params.top_k must be a positive integer")
+        expected = evidence_metric_name(top_k)
+        metric = params.get("metric") if isinstance(params, dict) else None
+        if not isinstance(metric, dict) or metric.get("name") != expected:
+            _fail("locomo retrieval_params.metric.name must equal the evidence metric for top_k")
+        return (expected,)
+    return DEFAULT_METRICS
+
+
+def _item_keys_for(benchmark: object) -> frozenset[str]:
+    if benchmark == "locomo":
+        return _LOCOMO_ITEM_KEYS
+    return _ITEM_KEYS
+
+
+def _check_metric_map(metrics: object, label: str, metric_keys: Sequence[str] = DEFAULT_METRICS) -> None:
     if not isinstance(metrics, dict):
         _fail(f"{label} must be an object")
-    if set(metrics) != set(DEFAULT_METRICS):
+    if set(metrics) != set(metric_keys):
         _fail(f"{label} keys mismatch")
-    for metric_name in DEFAULT_METRICS:
+    for metric_name in metric_keys:
         value = metrics[metric_name]
         if not _is_number(value) or not 0.0 <= float(value) <= 1.0:
             _fail(f"{label}.{metric_name} must be a number in [0, 1]")
 
 
-def _validate_cell(cell: object, label: str) -> None:
-    if not isinstance(cell, dict) or set(cell) != _CELL_KEYS:
+def _validate_cell(cell: object, label: str, metric_keys: Sequence[str] = DEFAULT_METRICS) -> None:
+    expected_keys = _CELL_BASE_KEYS | set(metric_keys)
+    if not isinstance(cell, dict) or set(cell) != expected_keys:
         _fail(f"{label} keys mismatch")
     count = cell.get("n")
     if not _is_int(count) or count < 0:
@@ -210,7 +231,7 @@ def _validate_cell(cell: object, label: str) -> None:
     returned_mean = cell.get("returned_count_mean")
     if not _is_number(returned_mean) or returned_mean < 0.0:
         _fail(f"{label}.returned_count_mean must be a non-negative number")
-    for metric_name in DEFAULT_METRICS:
+    for metric_name in metric_keys:
         value = cell.get(metric_name)
         if count == 0:
             if value is not None:
@@ -220,11 +241,15 @@ def _validate_cell(cell: object, label: str) -> None:
             _fail(f"{label}.{metric_name} must be a number in [0, 1]")
 
 
-def _validate_aggregates(aggregates: object, item_count: int) -> None:
+def _validate_aggregates(
+    aggregates: object,
+    item_count: int,
+    metric_keys: Sequence[str] = DEFAULT_METRICS,
+) -> None:
     if not isinstance(aggregates, dict) or set(aggregates) != _AGGREGATE_KEYS:
         _fail("aggregates keys mismatch")
     overall = aggregates.get("overall")
-    _validate_cell(overall, "aggregates.overall")
+    _validate_cell(overall, "aggregates.overall", metric_keys)
     assert isinstance(overall, dict)
     if overall["n"] != item_count:
         _fail("aggregates.overall.n must equal item count")
@@ -235,24 +260,43 @@ def _validate_aggregates(aggregates: object, item_count: int) -> None:
         for key, cell in cells.items():
             if not isinstance(key, str) or not key:
                 _fail(f"aggregates.{axis} keys must be non-empty strings")
-            _validate_cell(cell, f"aggregates.{axis}.{key}")
+            _validate_cell(cell, f"aggregates.{axis}.{key}", metric_keys)
         if cells and sum(cell["n"] for cell in cells.values()) != item_count:
             _fail(f"aggregates.{axis} cell counts must sum to item count")
 
 
-def _validate_item(item: object, index: int) -> None:
+def _validate_locomo_item(item: Mapping[str, Any], label: str) -> None:
+    _require_str(item, "sample_id", label)
+    category = item.get("category")
+    if not _is_int(category) or category not in CATEGORY_IDS:
+        _fail(f"{label}.category must be a LoCoMo category id")
+    if item.get("granularity") not in GRANULARITIES:
+        _fail(f"{label}.granularity must be a LoCoMo granularity")
+    _check_str_list(item.get("evidence_ids"), f"{label}.evidence_ids")
+
+
+def _validate_item(
+    item: object,
+    index: int,
+    *,
+    metric_keys: Sequence[str] = DEFAULT_METRICS,
+    benchmark: object = "longmemeval",
+) -> None:
     label = f"items[{index}]"
-    if not isinstance(item, dict) or set(item) != _ITEM_KEYS:
+    if not isinstance(item, dict) or set(item) != _item_keys_for(benchmark):
         _fail(f"{label} keys mismatch")
     _require_str(item, "qid", label)
-    _require_str(item, "question_type", label)
-    _check_str_list(item.get("answer_session_ids"), f"{label}.answer_session_ids")
+    if benchmark == "locomo":
+        _validate_locomo_item(item, label)
+    else:
+        _require_str(item, "question_type", label)
+        _check_str_list(item.get("answer_session_ids"), f"{label}.answer_session_ids")
     _check_str_list(item.get("served_ids"), f"{label}.served_ids")
     hit_rank = item.get("hit_rank")
     if hit_rank is not None:
         if not _is_int(hit_rank) or hit_rank < 1 or hit_rank > len(item["served_ids"]):
             _fail(f"{label}.hit_rank must be null or an in-range rank")
-    _check_metric_map(item.get("metrics"), f"{label}.metrics")
+    _check_metric_map(item.get("metrics"), f"{label}.metrics", metric_keys)
     corpus_size = item.get("corpus_size")
     if not _is_int(corpus_size) or corpus_size < len(item["served_ids"]):
         _fail(f"{label}.corpus_size must cover served ids")
@@ -370,6 +414,8 @@ def validate_result(document: object) -> None:
         _fail("fusion_weights_digest must be null or a sha256")
     if not isinstance(document.get("retrieval_params"), dict):
         _fail("retrieval_params must be an object")
+    metric_keys = _metric_keys_for(document)
+    benchmark = document.get("benchmark")
     _validate_identity(document.get("embedding_identity"))
     identity = document["embedding_identity"]
     assert isinstance(identity, dict)
@@ -401,14 +447,14 @@ def validate_result(document: object) -> None:
     if not isinstance(items, list):
         _fail("items must be a list")
     for index, item in enumerate(items):
-        _validate_item(item, index)
+        _validate_item(item, index, metric_keys=metric_keys, benchmark=benchmark)
     qids = [item["qid"] for item in items]
     if len(qids) != len(set(qids)):
         _fail("items contain duplicate qid values")
     count = document.get("n")
     if not _is_int(count) or count < 0 or count != len(items):
         _fail("n must equal item count")
-    _validate_aggregates(document.get("aggregates"), len(items))
+    _validate_aggregates(document.get("aggregates"), len(items), metric_keys)
     if document.get("determinism_digest") != determinism_digest(items):
         _fail("determinism digest mismatch")
     restores = document.get("determinism_restores")

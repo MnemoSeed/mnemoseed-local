@@ -8,6 +8,7 @@ from collections.abc import Sequence
 DEFAULT_KS = (5, 10)
 NDCG_K = 10
 DEFAULT_METRICS = ("session_recall_any@5", "session_recall_any@10", "binary_ndcg@10")
+EVIDENCE_METRIC_PREFIX = "evidence_fraction@"
 
 
 def _dcg(relevances: Sequence[float]) -> float:
@@ -47,3 +48,17 @@ def score_retrieval(
     scores = {f"session_recall_any@{k}": session_recall_any(served_ids, answer_session_ids, k) for k in ks}
     scores[f"binary_ndcg@{ndcg_k}"] = binary_ndcg(served_ids, answer_session_ids, ndcg_k)
     return scores
+
+
+def evidence_metric_name(top_k: int) -> str:
+    return f"{EVIDENCE_METRIC_PREFIX}{top_k}"
+
+
+def evidence_fraction(served_ids: Sequence[str], evidence_ids: Sequence[str]) -> float:
+    """Fraction of unique evidence ids retrieved; empty evidence counts 1.0."""
+    evidence = frozenset(evidence_ids)
+    if not evidence:
+        return 1.0
+    served = frozenset(served_ids)
+    found = sum(1 for evidence_id in evidence if evidence_id in served)
+    return found / len(evidence)

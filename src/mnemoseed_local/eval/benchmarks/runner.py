@@ -1,4 +1,4 @@
-"""LongMemEval Mode R R1 runner with resume support and result envelopes."""
+"""Mode R R1 protocol arm engine with resume support and result envelopes."""
 
 from __future__ import annotations
 
@@ -6,16 +6,17 @@ import os
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from mnemoseed_local.eval.benchmarks import cost, envelope, journal, longmemeval, schema, telemetry
 from mnemoseed_local.eval.benchmarks.cache import EvalEmbeddingCache
 from mnemoseed_local.eval.benchmarks.datasets import (
     DEFAULT_MANIFEST_PATH,
     SPLIT_NAMES,
+    VerifiedDataset,
     select_split,
     verify_dataset,
 )
@@ -35,6 +36,7 @@ from mnemoseed_local.eval.benchmarks.isolation import (
 )
 from mnemoseed_local.eval.benchmarks.metrics import (
     DEFAULT_KS,
+    DEFAULT_METRICS,
     NDCG_K,
     score_retrieval,
 )
@@ -65,6 +67,55 @@ class RunRequest:
     live_home: Path | None = None
     code_revision: str | None = None
     matched_k: int = 10
+    granularity: str | None = None
+    top_k: int | None = None
+
+
+@dataclass(frozen=True)
+class R1Question:
+    qid: str
+    question: str
+    unit: Any
+    native: Any
+    item_static: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class R1Retrieval:
+    served_ids: tuple[str, ...]
+    scores: tuple[float, ...]
+    corpus_size: int
+    dropped_sessions: int
+    hit_rank: int | None
+
+
+class RetrievalAdapter(Protocol):
+    benchmark: str
+    reference_protocol: str
+    reference_embedder: str
+    verify_double_pass: bool
+    now_basis: str
+
+    def validate(self, request: RunRequest) -> None: ...
+
+    def select(self, verified: VerifiedDataset, request: RunRequest) -> tuple[R1Question, ...]: ...
+
+    def retrieve(self, question: R1Question, embedder: Any, request: RunRequest) -> R1Retrieval: ...
+
+    def metrics_for(
+        self, question: R1Question, retrieval: R1Retrieval, request: RunRequest
+    ) -> tuple[int | None, dict[str, float]]: ...
+
+    def metric_keys(self, request: RunRequest) -> tuple[str, ...]: ...
+
+    def retrieval_params(
+        self,
+        identity: EmbedderIdentity,
+        request: RunRequest,
+        questions: Sequence[R1Question],
+    ) -> dict[str, Any]: ...
+
+    def per_category_of(self) -> Callable[[Mapping[str, Any]], str] | None: ...
 
 
 def default_temp_root() -> Path:
@@ -92,22 +143,16 @@ def resolve_model_cache(request: RunRequest) -> Path:
     )
 
 
-def _validate_request(request: RunRequest) -> None:
-    if request.benchmark != "longmemeval":
-        raise UnsupportedBenchmarkError(f"unsupported benchmark: {request.benchmark}")
+def _validate_common_request(request: RunRequest) -> None:
     if request.mode != "retrieval":
         raise UnsupportedBenchmarkError(f"unsupported mode: {request.mode}")
-    if request.arm != "r1":
-        raise UnsupportedBenchmarkError(f"unsupported arm: {request.arm}")
-    if request.split not in SPLIT_NAMES:
-        raise DatasetError(f"unknown split: {request.split}")
     if request.limit is not None and request.limit < 1:
         raise BenchmarkError("limit must be a positive integer")
     if request.code_revision is not None and not request.code_revision.strip():
         raise BenchmarkError("code_revision must be non-empty when provided")
 
 
-def _retrieval_params(identity: EmbedderIdentity) -> dict[str, Any]:
+def _longmemeval_retrieval_params(identity: EmbedderIdentity) -> dict[str, Any]:
     return {
         "granularity": "session",
         "top_k": list(DEFAULT_KS),
@@ -121,9 +166,85 @@ def _retrieval_params(identity: EmbedderIdentity) -> dict[str, Any]:
     }
 
 
+class _LongMemEvalR1Adapter:
+    benchmark = "longmemeval"
+    reference_protocol = longmemeval.REFERENCE_PROTOCOL
+    reference_embedder = longmemeval.REFERENCE_EMBEDDER
+    verify_double_pass = False
+    now_basis = NOW_BASIS_R1
+
+    def validate(self, request: RunRequest) -> None:
+        if request.benchmark != self.benchmark:
+            raise UnsupportedBenchmarkError(f"unsupported benchmark: {request.benchmark}")
+        if request.arm != "r1":
+            raise UnsupportedBenchmarkError(f"unsupported arm: {request.arm}")
+        if request.split not in SPLIT_NAMES:
+            raise DatasetError(f"unknown split: {request.split}")
+        if request.granularity is not None:
+            raise UnsupportedBenchmarkError("granularity override applies to LoCoMo arms only")
+        if request.top_k is not None:
+            raise UnsupportedBenchmarkError("top_k override applies to LoCoMo arms only")
+
+    def select(self, verified: VerifiedDataset, request: RunRequest) -> tuple[R1Question, ...]:
+        entries = longmemeval.load_entries(verified.path)
+        selected_qids = select_split(request.split, [entry.qid for entry in entries], verified.split)
+        selected = frozenset(selected_qids)
+        return tuple(
+            R1Question(
+                qid=entry.qid,
+                question=entry.question,
+                unit=entry,
+                native=entry,
+                item_static={
+                    "question_type": entry.question_type,
+                    "answer_session_ids": list(entry.answer_session_ids),
+                },
+            )
+            for entry in entries
+            if entry.qid in selected
+        )
+
+    def retrieve(self, question: R1Question, embedder: Any, request: RunRequest) -> R1Retrieval:
+        retrieval = longmemeval.retrieve_r1(question.unit, embedder, candidate_depth=CANDIDATE_DEPTH)
+        return R1Retrieval(
+            served_ids=retrieval.served_ids,
+            scores=retrieval.scores,
+            corpus_size=retrieval.corpus_size,
+            dropped_sessions=retrieval.dropped_sessions,
+            hit_rank=retrieval.hit_rank,
+        )
+
+    def metrics_for(
+        self, question: R1Question, retrieval: R1Retrieval, request: RunRequest
+    ) -> tuple[int | None, dict[str, float]]:
+        answers = question.item_static["answer_session_ids"]
+        scores = score_retrieval(
+            retrieval.served_ids,
+            list(answers),
+            ks=DEFAULT_KS,
+            ndcg_k=NDCG_K,
+        )
+        return retrieval.hit_rank, scores
+
+    def metric_keys(self, request: RunRequest) -> tuple[str, ...]:
+        return DEFAULT_METRICS
+
+    def retrieval_params(
+        self,
+        identity: EmbedderIdentity,
+        request: RunRequest,
+        questions: Sequence[R1Question],
+    ) -> dict[str, Any]:
+        return _longmemeval_retrieval_params(identity)
+
+    def per_category_of(self) -> Callable[[Mapping[str, Any]], str] | None:
+        return None
+
+
 def _config_digest(
     *,
     request: RunRequest,
+    adapter: RetrievalAdapter,
     dataset_id: str,
     dataset_revision: str,
     dataset_sha256: str,
@@ -146,32 +267,26 @@ def _config_digest(
         "embedding_identity": envelope.embedding_identity_dict(identity),
         "fusion_weights_digest": None,
         "retrieval_params": dict(retrieval_params),
-        "reference_protocol": longmemeval.REFERENCE_PROTOCOL,
-        "reference_embedder": longmemeval.REFERENCE_EMBEDDER,
-        "now_basis": NOW_BASIS_R1,
+        "reference_protocol": adapter.reference_protocol,
+        "reference_embedder": adapter.reference_embedder,
+        "now_basis": adapter.now_basis,
         "harness_version": schema.HARNESS_VERSION,
     }
     return sha256_text(canonical_json(payload))
 
 
 def _item_from_retrieval(
-    entry: longmemeval.LongMemEvalEntry,
-    retrieval: longmemeval.R1Retrieval,
+    question: R1Question,
+    retrieval: R1Retrieval,
+    hit_rank: int | None,
+    scores: Mapping[str, float],
     latency_ms: float,
 ) -> dict[str, Any]:
-    scores = score_retrieval(
-        retrieval.served_ids,
-        entry.answer_session_ids,
-        ks=DEFAULT_KS,
-        ndcg_k=NDCG_K,
-    )
-    return {
-        "qid": entry.qid,
-        "question_type": entry.question_type,
-        "answer_session_ids": list(entry.answer_session_ids),
+    item: dict[str, Any] = {
+        "qid": question.qid,
         "served_ids": list(retrieval.served_ids),
-        "hit_rank": retrieval.hit_rank,
-        "metrics": scores,
+        "hit_rank": hit_rank,
+        "metrics": dict(scores),
         "corpus_size": retrieval.corpus_size,
         "dropped_sessions": retrieval.dropped_sessions,
         "latency_ms": latency_ms,
@@ -180,15 +295,39 @@ def _item_from_retrieval(
         "floor_dropped": 0,
         "returned_count": len(retrieval.served_ids),
     }
+    item.update(question.item_static)
+    return item
 
 
-def run_retrieval(
+def _double_pass_digest(
+    adapter: RetrievalAdapter,
+    questions: Sequence[R1Question],
+    first_items: Sequence[Mapping[str, Any]],
+    embedder: Any,
     request: RunRequest,
+) -> str:
+    """Recompute pending retrievals directly on the provider embedder and compare digests."""
+    second_items: list[dict[str, Any]] = []
+    for question in questions:
+        retrieval = adapter.retrieve(question, embedder, request)
+        hit_rank, scores = adapter.metrics_for(question, retrieval, request)
+        second_items.append(_item_from_retrieval(question, retrieval, hit_rank, scores, 0.0))
+    first = schema.determinism_digest(first_items)
+    second = schema.determinism_digest(second_items)
+    if first != second:
+        raise BenchmarkError(f"R1 double-pass digest mismatch: {first} != {second}")
+    return second
+
+
+def run_retrieval_with_adapter(
+    request: RunRequest,
+    adapter: RetrievalAdapter,
     *,
     embedder_provider: EmbedderProvider | None = None,
 ) -> dict[str, Any]:
     run_started = time.perf_counter()
-    _validate_request(request)
+    _validate_common_request(request)
+    adapter.validate(request)
     provider = product_provider if embedder_provider is None else embedder_provider
     live_home = request.live_home if request.live_home is not None else default_live_home()
     temp_root = request.temp_root if request.temp_root is not None else default_temp_root()
@@ -209,14 +348,12 @@ def run_retrieval(
         if not request.resume and out_path.stat().st_size > 0:
             raise BenchmarkError(f"output exists; pass --resume to append: {out_path}")
     verified = verify_dataset(request.benchmark, dataset_path, manifest_path=manifest_path)
-    entries = longmemeval.load_entries(verified.path)
-    selected_qids = select_split(request.split, [entry.qid for entry in entries], verified.split)
+    questions = adapter.select(verified, request)
     if request.limit is not None:
-        selected_qids = selected_qids[: request.limit]
-    if not selected_qids:
+        questions = questions[: request.limit]
+    if not questions:
         raise DatasetError(f"split {request.split} selects no questions")
-    entries_by_qid = {entry.qid: entry for entry in entries}
-    selected_entries = [entries_by_qid[qid] for qid in selected_qids]
+    selected_qids = [question.qid for question in questions]
     sample_digest = journal.sample_digest(selected_qids)
     validate_bench_temp_root(temp_root, live_home=live_home)
     validate_bench_temp_root(cache_root, live_home=live_home)
@@ -245,9 +382,11 @@ def run_retrieval(
             max_length=identity.max_length,
             task_prefix=identity.task_prefix,
         )
-        retrieval_params = _retrieval_params(identity)
+        retrieval_params = adapter.retrieval_params(identity, request, questions)
+        metric_keys = adapter.metric_keys(request)
         config_digest = _config_digest(
             request=request,
+            adapter=adapter,
             dataset_id=verified.pin.dataset_id,
             dataset_revision=revision,
             dataset_sha256=dataset_sha,
@@ -264,21 +403,26 @@ def run_retrieval(
         run_id = uuid.uuid4().hex
         items: list[dict[str, Any]] = []
         new_latencies: list[float] = []
+        pending_questions: list[R1Question] = []
+        pending_items: list[dict[str, Any]] = []
         failure: Exception | None = None
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("a", encoding="utf-8", newline="\n") as handle:
             try:
-                for entry in selected_entries:
-                    prior = resumed.get(entry.qid)
+                for question in questions:
+                    prior = resumed.get(question.qid)
                     if prior is not None:
                         items.append(prior)
                         continue
                     started = time.perf_counter()
-                    retrieval = longmemeval.retrieve_r1(entry, cache, candidate_depth=CANDIDATE_DEPTH)
+                    retrieval = adapter.retrieve(question, cache, request)
                     latency_ms = (time.perf_counter() - started) * 1000.0
-                    item = _item_from_retrieval(entry, retrieval, latency_ms)
+                    hit_rank, scores = adapter.metrics_for(question, retrieval, request)
+                    item = _item_from_retrieval(question, retrieval, hit_rank, scores, latency_ms)
                     items.append(item)
                     new_latencies.append(latency_ms)
+                    pending_questions.append(question)
+                    pending_items.append(item)
                     journal.append_line(
                         handle,
                         {
@@ -289,6 +433,8 @@ def run_retrieval(
                             "item": item,
                         },
                     )
+                if adapter.verify_double_pass and pending_questions:
+                    _double_pass_digest(adapter, pending_questions, pending_items, raw_embedder, request)
             except Exception as exc:
                 failure = exc
             status = "partial" if failure is not None else "complete"
@@ -310,7 +456,7 @@ def run_retrieval(
                 config_digest=config_digest,
                 identity=identity,
                 retrieval_params=retrieval_params,
-                now_basis=NOW_BASIS_R1,
+                now_basis=adapter.now_basis,
                 sample_digest=sample_digest,
                 items=items,
                 cache_stats=cache_stats,
@@ -319,9 +465,25 @@ def run_retrieval(
                 cost_rows=cost_rows,
                 status=status,
                 code_revision=code_revision,
+                reference_protocol=adapter.reference_protocol,
+                reference_embedder=adapter.reference_embedder,
+                metric_keys=metric_keys,
+                per_category_of=adapter.per_category_of(),
             )
             schema.validate_result(result)
             journal.append_line(handle, result)
         if failure is not None:
             raise BenchmarkError(f"run incomplete: {failure}") from failure
         return result
+
+
+def run_retrieval(
+    request: RunRequest,
+    *,
+    embedder_provider: EmbedderProvider | None = None,
+) -> dict[str, Any]:
+    return run_retrieval_with_adapter(
+        request,
+        _LongMemEvalR1Adapter(),
+        embedder_provider=embedder_provider,
+    )

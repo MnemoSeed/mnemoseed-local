@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -513,6 +514,240 @@ def r2_vectors() -> dict[str, list[float]]:
         "what is abs": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         "user: abs answer": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     }
+
+
+# ---------------------------------------------------------------- locomo fixtures
+
+
+def make_locomo_qa(
+    question: str,
+    evidence: Sequence[str] | None,
+    *,
+    category: int = 1,
+    answer: str = "synthetic answer",
+) -> dict[str, Any]:
+    item: dict[str, Any] = {"question": question, "answer": answer, "category": category}
+    if evidence is not None:
+        item["evidence"] = list(evidence)
+    return item
+
+
+def make_locomo_sample(
+    sample_id: str,
+    sessions: Sequence[tuple[str, Sequence[tuple[str, str, str]]]],
+    qa: Sequence[dict[str, Any]],
+    *,
+    speaker_a: str = "Alice",
+    speaker_b: str = "Bob",
+) -> dict[str, Any]:
+    conversation: dict[str, Any] = {"speaker_a": speaker_a, "speaker_b": speaker_b}
+    for index, (date_time, dialogs) in enumerate(sessions, start=1):
+        conversation[f"session_{index}"] = [
+            {"speaker": speaker, "dia_id": dia_id, "text": text} for speaker, dia_id, text in dialogs
+        ]
+        conversation[f"session_{index}_date_time"] = date_time
+    return {"sample_id": sample_id, "conversation": conversation, "qa": list(qa)}
+
+
+def locomo_r1_sample() -> dict[str, Any]:
+    sessions = [
+        (
+            "1:56 pm on 8 May, 2023",
+            [
+                ("Alice", "D1:1", "alpha session line"),
+                ("Bob", "D1:2", "beta reply"),
+            ],
+        ),
+        (
+            "10:00 am on 9 May, 2023",
+            [
+                ("Alice", "D2:1", "gamma session line"),
+                ("Bob", "D2:2", "delta reply"),
+            ],
+        ),
+        (
+            "11:00 am on 10 May, 2023",
+            [("Alice", "D3:1", "epsilon session line")],
+        ),
+    ]
+    qa = [
+        make_locomo_qa("find alpha", ["D1:1"], category=1),
+        make_locomo_qa("find gamma and epsilon", ["D2:1", "D9:1"], category=4),
+        make_locomo_qa("no evidence question", [], category=3),
+        make_locomo_qa("compound evidence", ["D1:1; D2:1"], category=2),
+    ]
+    return make_locomo_sample("conv-t1", sessions, qa)
+
+
+def locomo_r1_vectors() -> dict[str, list[float]]:
+    return {
+        "find alpha": [1.0, 0.0, 0.0],
+        "find gamma and epsilon": [0.0, 1.0, 1.0],
+        "no evidence question": [0.2, 0.3, 0.9],
+        "compound evidence": [0.0, 0.0, 1.0],
+        'Alice said, "alpha session line"\nBob said, "beta reply"': [1.0, 0.0, 0.0],
+        'Alice said, "gamma session line"\nBob said, "delta reply"': [0.0, 1.0, 0.0],
+        'Alice said, "epsilon session line"': [0.0, 0.0, 1.0],
+        'Alice said, "alpha session line"': [1.0, 0.0, 0.0],
+        'Bob said, "beta reply"': [0.9, 0.1, 0.0],
+        'Alice said, "gamma session line"': [0.0, 1.0, 0.0],
+        'Bob said, "delta reply"': [0.8, 0.2, 0.0],
+    }
+
+
+def locomo_r1_split() -> dict[str, Any]:
+    return {
+        "dev": ["conv-t1:q0", "conv-t1:q1", "conv-t1:q2", "conv-t1:q3"],
+        "held_out": ["conv-t2:q0"],
+        "seed": 0,
+        "dev_size": 4,
+    }
+
+
+def run_locomo_r1_fake(tmp_path: Path, **overrides: Any) -> SimpleNamespace:
+    from mnemoseed_local.eval.benchmarks import locomo_runner, runner
+
+    model_cache = overrides.pop("model_cache_dir", write_model_cache(tmp_path / "model-cache"))
+    samples = overrides.pop("samples", None) or [locomo_r1_sample()]
+    fixture = write_manifest(
+        overrides.pop("workspace", tmp_path / "workspace"),
+        dataset_id="locomo",
+        entries=samples,
+        split=overrides.pop("split_doc", None) or locomo_r1_split(),
+    )
+    embedder = overrides.pop("embedder", None) or FakeEmbedder(
+        overrides.pop("vectors", None) or locomo_r1_vectors(), strict_vectors=True
+    )
+    provider = overrides.pop("embedder_provider", make_provider(embedder))
+    request = runner.RunRequest(
+        dataset_path=fixture.dataset_path,
+        out_path=overrides.pop("out_path", tmp_path / "out.jsonl"),
+        manifest_path=fixture.manifest_path,
+        temp_root=overrides.pop("temp_root", tmp_path / "temp"),
+        model_cache_dir=model_cache,
+        cache_dir=overrides.pop("cache_dir", tmp_path / "cache"),
+        benchmark="locomo",
+        **overrides,
+    )
+    result = locomo_runner.run_locomo_retrieval(request, embedder_provider=provider)
+    return SimpleNamespace(
+        result=result,
+        out=request.out_path,
+        fixture=fixture,
+        embedder=embedder,
+        request=request,
+        model_cache=model_cache,
+    )
+
+
+def locomo_product_sample() -> dict[str, Any]:
+    sessions = [
+        (
+            "1:56 pm on 8 May, 2023",
+            [
+                ("Alice", "D1:1", "alpha evidence"),
+                ("Bob", "D1:2", "alpha support"),
+            ],
+        ),
+        ("10:00 am on 9 May, 2023", [("Alice", "D2:1", "beta noise")]),
+        ("11:00 am on 10 May, 2023", [("Alice", "D3:1", "gamma noise")]),
+        ("12:00 pm on 11 May, 2023", [("Alice", "D4:1", "delta floor")]),
+    ]
+    qa = [
+        make_locomo_qa("where is alpha", ["D1:1"], category=1),
+        make_locomo_qa("where is beta", ["D2:1"], category=2),
+        make_locomo_qa("empty evidence question", None, category=3),
+        make_locomo_qa("missing evidence question", ["D9:1"], category=4),
+    ]
+    return make_locomo_sample("conv-p1", sessions, qa)
+
+
+def locomo_product_vectors() -> dict[str, list[float]]:
+    return {
+        "where is alpha": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "where is beta": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "empty evidence question": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "missing evidence question": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: Alice: alpha evidence\nassistant: Bob: alpha support": [
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        "user: Alice: beta noise": [0.7, 0.7141428429, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: Alice: gamma noise": [0.5, 0.0, 0.8660254038, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: Alice: delta floor": [0.4, 0.0, 0.0, 0.9165151390, 0.0, 0.0, 0.0, 0.0],
+    }
+
+
+def locomo_product_split() -> dict[str, Any]:
+    return {
+        "dev": ["conv-p1:q0", "conv-p1:q1", "conv-p1:q2", "conv-p1:q3"],
+        "held_out": ["conv-p2:q0"],
+        "seed": 0,
+        "dev_size": 4,
+    }
+
+
+def run_locomo_product_fake(tmp_path: Path, **overrides: Any) -> SimpleNamespace:
+    from mnemoseed_local.eval.benchmarks import locomo_product, runner
+
+    model_cache = overrides.pop("model_cache_dir", write_model_cache(tmp_path / "model-cache"))
+    samples = overrides.pop("samples", None) or [locomo_product_sample()]
+    fixture = write_manifest(
+        overrides.pop("workspace", tmp_path / "workspace"),
+        dataset_id="locomo",
+        entries=samples,
+        split=overrides.pop("split_doc", None) or locomo_product_split(),
+    )
+    override = overrides.pop("embed_override", None) or product_embed_override(
+        overrides.pop("vectors", None) or locomo_product_vectors()
+    )
+    overrides.setdefault("arm", "r2-default")
+    overrides.setdefault("benchmark", "locomo")
+    request = runner.RunRequest(
+        dataset_path=fixture.dataset_path,
+        out_path=overrides.pop("out_path", tmp_path / "out.jsonl"),
+        manifest_path=fixture.manifest_path,
+        temp_root=overrides.pop("temp_root", tmp_path / "temp"),
+        model_cache_dir=model_cache,
+        **overrides,
+    )
+    result = locomo_product.run_locomo_product(request, embed_override=override)
+    return SimpleNamespace(
+        result=result,
+        out=request.out_path,
+        fixture=fixture,
+        request=request,
+        model_cache=model_cache,
+        override=override,
+    )
+
+
+def locomo_matched_k_sample() -> dict[str, Any]:
+    sessions: list[tuple[str, list[tuple[str, str, str]]]] = []
+    for index in range(12):
+        text = f"item {index}"
+        sessions.append(
+            ("10:00 am on 9 May, 2023", [("Alice", f"D{index + 1}:1", text)]),
+        )
+    qa = [make_locomo_qa("find the item", ["D10:1"], category=1)]
+    return make_locomo_sample("conv-mk", sessions, qa)
+
+
+def locomo_matched_k_vectors() -> dict[str, list[float]]:
+    sims = [round(0.80 - 0.03 * index, 2) for index in range(12)]
+    vectors: dict[str, list[float]] = {"find the item": [1.0, *([0.0] * 12)]}
+    for index, sim in enumerate(sims):
+        vector = [0.0] * 13
+        vector[0] = sim
+        vector[index + 1] = math.sqrt(1.0 - sim * sim)
+        vectors[f"user: Alice: item {index}"] = vector
+    return vectors
 
 
 def run_product_fake(tmp_path: Path, **overrides: Any) -> SimpleNamespace:
