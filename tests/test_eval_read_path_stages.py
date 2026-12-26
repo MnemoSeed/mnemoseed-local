@@ -23,6 +23,7 @@ from mnemoseed_local.config import RECALL_PATH_SPLIT, load_config
 from mnemoseed_local.eval import read_path_parity as parity
 from mnemoseed_local.eval import read_path_stages as stages
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
+from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
 from mnemoseed_local.storage.factory import build_stores
 from mnemoseed_local.storage.ports import ChunkFilter
 from mnemoseed_local.storage.score_store import ScoreUpdate
@@ -124,12 +125,25 @@ def test_the_staged_pass_mirrors_the_dedup_step_with_duplicate_text(
     embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
 
     measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    before = (
+        driver_module.dedup_collapsed(),
+        driver_module.dedup_lookahead_exhausted(),
+        driver_module.dedup_failures(),
+        driver_module.dedup_shortfalls(),
+    )
     staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    after = (
+        driver_module.dedup_collapsed(),
+        driver_module.dedup_lookahead_exhausted(),
+        driver_module.dedup_failures(),
+        driver_module.dedup_shortfalls(),
+    )
 
     measured_ids = [hit.chunk.chunk_id for hit in measured]
     staged_ids = [hit.chunk.chunk_id for hit in staged.hits]
     assert "c_dup" not in measured_ids
     assert staged_ids == measured_ids
+    assert after == before
 
 
 def test_the_stages_name_every_step_and_sum_to_the_measured_total(

@@ -174,7 +174,9 @@ def staged_search(
         if rank.admits(state.decay_weight, explicit_pin=row.explicit_pin):
             admitted.append((row, similarity, state))
     marks.append(time.perf_counter())
-    candidates = driver._dedup_candidates(admitted, max(top_k * 4, top_k + 50))  # noqa: SLF001
+    candidates = driver._dedup_candidates(  # noqa: SLF001
+        admitted, max(top_k * 4, top_k + 50), count=False
+    )
     rows = driver._rows_by_ids([row.chunk_id for row, _, _ in candidates])  # noqa: SLF001
     marks.append(time.perf_counter())
     hits: list[SearchHit] = []

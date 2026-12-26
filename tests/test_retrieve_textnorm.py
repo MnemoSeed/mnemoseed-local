@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -73,3 +75,67 @@ def test_the_kernel_imports_the_product_normalizer_without_the_eval_package() ->
     assert not any(
         name == "mnemoseed_local.eval" or name.startswith("mnemoseed_local.eval.") for name in imported
     )
+
+
+def _reset_hash_cache(monkeypatch: pytest.MonkeyPatch, *, entries: int, chars: int) -> None:
+    monkeypatch.setattr(textnorm, "_hash_cache", OrderedDict())
+    monkeypatch.setattr(textnorm, "_hash_cache_chars", 0)
+    monkeypatch.setattr(textnorm, "_HASH_CACHE_ENTRIES", entries)
+    monkeypatch.setattr(textnorm, "_HASH_CACHE_CHARS", chars)
+
+
+def test_hash_cache_eviction_keeps_the_character_accounting_and_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reset_hash_cache(monkeypatch, entries=3, chars=10**9)
+    for index in range(40):
+        text = f"text-{index}-" + "x" * (index % 7)
+        digest = textnorm.text_sha256(text)
+        assert len(digest) == 64
+        assert len(textnorm._hash_cache) <= 3
+        assert textnorm._hash_cache_chars == sum(len(key) for key in textnorm._hash_cache)
+    assert len(textnorm._hash_cache) == 3
+
+
+def test_hash_cache_char_bound_evicts_the_oldest_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    _reset_hash_cache(monkeypatch, entries=100, chars=12)
+    textnorm.text_sha256("aaaaaaaa")
+    textnorm.text_sha256("bbbbbbbb")
+
+    assert list(textnorm._hash_cache) == ["bbbbbbbb"]
+    assert textnorm._hash_cache_chars == 8
+
+
+def test_hash_cache_evicts_an_oversized_single_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    _reset_hash_cache(monkeypatch, entries=10, chars=4)
+
+    digest = textnorm.text_sha256("longer-than-bound")
+
+    assert len(digest) == 64
+    assert textnorm._hash_cache == {}
+    assert textnorm._hash_cache_chars == 0
+
+
+def test_hash_cache_is_thread_safe_under_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    _reset_hash_cache(monkeypatch, entries=4, chars=40)
+    texts = [f"thread-text-{index:02d}-" + "y" * (index % 5) for index in range(64)]
+    expected = {
+        text: hashlib.sha256(textnorm.normalize_text(text).encode("utf-8")).hexdigest() for text in texts
+    }
+
+    def work(worker: int) -> list[tuple[str, str]]:
+        results: list[tuple[str, str]] = []
+        for step in range(30):
+            text = texts[(worker * 7 + step) % len(texts)]
+            results.append((text, textnorm.text_sha256(text)))
+        return results
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        batches = list(pool.map(work, range(8)))
+
+    for batch in batches:
+        for text, digest in batch:
+            assert digest == expected[text]
+    assert len(textnorm._hash_cache) <= 4
+    assert textnorm._hash_cache_chars == sum(len(key) for key in textnorm._hash_cache)
+    assert textnorm._hash_cache_chars <= 40

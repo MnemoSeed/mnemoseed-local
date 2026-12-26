@@ -20,8 +20,8 @@ _TRANSLATION: dict[int, str | None] | None = None
 
 #: Bounded content-keyed memo for normalized hashes: pure function of the
 #: exact text, capped by entry count and total characters.
-_HASH_CACHE_ENTRIES = 2048
-_HASH_CACHE_CHARS = 8_000_000
+_HASH_CACHE_ENTRIES = 1024
+_HASH_CACHE_CHARS = 4_000_000
 _hash_cache: OrderedDict[str, str] = OrderedDict()
 _hash_cache_chars = 0
 _hash_cache_lock = threading.Lock()
@@ -61,6 +61,6 @@ def text_sha256(text: str) -> str:
             _hash_cache[text] = digest
             _hash_cache_chars += len(text)
             while len(_hash_cache) > _HASH_CACHE_ENTRIES or _hash_cache_chars > _HASH_CACHE_CHARS:
-                _, evicted = _hash_cache.popitem(last=False)
-                _hash_cache_chars -= len(evicted)
+                evicted_key, _ = _hash_cache.popitem(last=False)
+                _hash_cache_chars -= len(evicted_key)
     return digest

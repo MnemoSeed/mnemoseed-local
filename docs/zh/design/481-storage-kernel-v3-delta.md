@@ -76,7 +76,7 @@ v2 把融合放在截断之前是错的：那会让候选集与今天不同，AC
 
 > 向量面以 **`(dataset_id, vector_epoch)`** 为身份。`vector_epoch` **只**由 `upsert_chunk(s)` / `delete_chunk` / `purge_range` 递增；`mark_consolidated`（`:250`）、`update_chunk_state`（`:346`）、`optimize`/cleanup **绝不**递增。用 `table.version` 相等的写法是错的：非向量写入每次都会加版本（导致每次 reconcile 都重建 89 MB–4.1 GB），而 S3 的覆盖式重建会让「版本 1」与新建实例的「版本 1」内容不同却相等。
 >
-> **内容去重不引入新身份/失效面**：预截断内容去重不维护文本或持久缓存，每次读取直接对当前表做只取 `chunk_id`+`text` 的投影（仅在一次读取内对相同文本复用哈希；`text_sha256` 另有一个按文本内容作键、受条数与总字符上限约束的纯函数记忆化，不持有数据集状态）。为按行地址取文本而保留的 `chunk_id -> _rowid` 行地址缓存以 **`(dataset_id, table.version)`** 为键：table.version 随每次写入/重写递增（失效频率不低于 `vector_epoch`，optimize/compaction 也会使旧行地址失效），键不一致即重建；去重结果随当前读取的表版本自然更新，无需新增 `(dataset_id, vector_epoch)` 校验。
+> **内容去重不引入新身份/失效面**：预截断内容去重不维护文本或持久缓存，每次读取直接对当前表做只取 `chunk_id`+`text` 的投影（`text_sha256` 另有一个按文本内容作键、上限 1024 条 / 4M 字符的纯函数记忆化，不持有数据集状态）。为按行地址取文本而保留的 `chunk_id -> _rowid` 行地址缓存以 **`(dataset_id, table.version)`** 为身份（`dataset_id` 每个表版本只读一次）：table.version 随每次写入/重写递增（失效频率不低于 `vector_epoch`，optimize/compaction 也会使旧行地址失效），键不一致即重建；缓存受 32 MiB 内存界约束（按实测约 149 B/行约 225k 行），超出上限或缺失 id 时改用过滤后的 `chunk_id -> _rowid` 查询再按行地址取 `chunk_id`+`text`；投影缺失 id 计入 `dedup_shortfalls` 并告警，缺行按唯一候选 fail-open。`eval` 的 staged pass 以 `count=False` 调同一 helper，不移动 store-local 去重计数器。去重结果随当前读取的表版本自然更新，无需新增 `(dataset_id, vector_epoch)` 校验。
 
 ## R9（NV8）— 评分行删除契约
 
