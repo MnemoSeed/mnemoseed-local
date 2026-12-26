@@ -520,6 +520,9 @@ class _StubVectorStore:
         self._hits = [_StubHit(chunk_id, similarity) for chunk_id in chunk_ids]
         self.depths: list[int] = []
 
+    def get_chunk(self, chunk_id: str) -> None:
+        return None
+
     def search(self, dense: object, sparse: object, store_filter: object, depth: int) -> list[_StubHit]:
         self.depths.append(depth)
         return self._hits[:depth]
@@ -1078,6 +1081,18 @@ def test_a_written_copy_is_refused_and_an_unwritten_one_accepted(tmp_path: Path)
     (home / "meta.db").write_bytes(b"state written by a recall")
     with pytest.raises(RuntimeError, match="already been written"):
         _require_unwritten_copy(home, marker_root=markers)
+
+
+def test_copy_root_tolerates_the_score_store_and_sqlite_sidecars(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    (home / "models" / "bge-m3").mkdir(parents=True)
+    for name in ("chunks.lance", "meta.db", "graph.db", "isolated.db", "scores.db", "meta.db-wal"):
+        (home / name).write_bytes(b"state")
+    coverage._require_copy_root(home)
+
+    (home / "foreign.db").write_bytes(b"foreign")
+    with pytest.raises(RuntimeError, match="does not match the copy manifest"):
+        coverage._require_copy_root(home)
 
 
 def test_copy_state_marker_is_keyed_by_the_home_path(tmp_path: Path) -> None:
