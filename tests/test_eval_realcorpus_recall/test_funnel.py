@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 
+from mnemoseed_local.daemon.memory import MemoryService
+from mnemoseed_local.dream.delta import estimate_tokens
 from mnemoseed_local.eval import recall_coverage as recall_coverage_module
 from mnemoseed_local.eval.realcorpus_recall import funnel
 from mnemoseed_local.eval.realcorpus_recall.funnel import (
@@ -56,6 +58,7 @@ _ALLOWED_EVAL_MODULES = {
     "mnemoseed_local.eval.realcorpus_recall.manifest",
     "mnemoseed_local.eval.realcorpus_recall.normalize",
     "mnemoseed_local.eval.realcorpus_recall.probes",
+    "mnemoseed_local.eval.realcorpus_recall.replay",
 }
 _ALLOWED_PRODUCT_CONFIG_MODULES = {
     "mnemoseed_local.retrieve.assemble",
@@ -188,7 +191,7 @@ def _body(
         counts.update(coverage)
     return {
         "memory": {
-            "entries": [dict(entry) for entry in entries],
+            "entries": [_wire_entry(entry) for entry in entries],
             "tokens_used": tokens_used,
             "dropped_count": dropped_count,
             "coverage": counts,
@@ -198,6 +201,45 @@ def _body(
 
 def _outsider(ident: str = "c2", text: str = "z", kind: str = "chunk") -> dict[str, Any]:
     return {"id": ident, "kind": kind, "text": text}
+
+
+_TRUNCATION_FIELDS = ("truncated", "original_tokens", "delivered_tokens")
+
+
+def _wire_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    wire = dict(entry)
+    if not set(_TRUNCATION_FIELDS) & set(wire):
+        tokens = wire.get("tokens", 0)
+        wire["tokens"] = tokens
+        wire["truncated"] = False
+        wire["original_tokens"] = tokens
+        wire["delivered_tokens"] = tokens
+    return wire
+
+
+def _entry(
+    ident: str = "c1",
+    *,
+    kind: str = "chunk",
+    text: str = "x",
+    tokens: int | None = None,
+    truncated: bool = False,
+    original_tokens: int | None = None,
+    delivered_tokens: int | None = None,
+) -> dict[str, Any]:
+    delivered = delivered_tokens
+    if delivered is None:
+        delivered = tokens if tokens is not None else (original_tokens or 0)
+    original = original_tokens if original_tokens is not None else delivered
+    return {
+        "id": ident,
+        "kind": kind,
+        "text": text,
+        "tokens": delivered if tokens is None else tokens,
+        "truncated": truncated,
+        "original_tokens": original,
+        "delivered_tokens": delivered,
+    }
 
 
 class StubSurface:
@@ -324,7 +366,11 @@ def _fate_parts(fate: str) -> tuple[ExplainView, dict[str, Any]]:
         return view, _body(tuple(_outsider(f"o{i}", "z") for i in range(8)))
     if fate == "BUDGET_KILLED":
         view = _view(windows=(_window(present=True, member_similarity=0.9),))
-        return view, _body((_outsider(),))
+        return view, _body(
+            (_entry("c2", text="z", tokens=800),),
+            tokens_used=800,
+            dropped_count=1,
+        )
     if fate == "CONSOLIDATED_GATED":
         view = _view(
             windows=(_window(),),
@@ -434,6 +480,366 @@ def test_funnel_refuses_malformed_recall_payload(body: dict[str, Any]) -> None:
         run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
 
 
+@pytest.mark.parametrize("field", _TRUNCATION_FIELDS)
+def test_funnel_refuses_missing_truncation_field(field: str) -> None:
+    body = _body()
+    del body["memory"]["entries"][0][field]
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun, match=field):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+def test_funnel_refuses_missing_entry_tokens() -> None:
+    body = _body()
+    del body["memory"]["entries"][0]["tokens"]
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun, match="tokens"):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("truncated", 0),
+        ("truncated", 1),
+        ("truncated", "true"),
+        ("truncated", None),
+        ("original_tokens", True),
+        ("original_tokens", False),
+        ("original_tokens", -1),
+        ("original_tokens", 12.5),
+        ("original_tokens", "12"),
+        ("original_tokens", None),
+        ("delivered_tokens", True),
+        ("delivered_tokens", False),
+        ("delivered_tokens", -1),
+        ("delivered_tokens", 1.5),
+        ("delivered_tokens", "1"),
+        ("delivered_tokens", None),
+    ],
+)
+def test_funnel_refuses_malformed_truncation_field(field: str, value: Any) -> None:
+    body = _body()
+    body["memory"]["entries"][0][field] = value
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun, match=field):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+@pytest.mark.parametrize(
+    ("truncated", "original_tokens", "delivered_tokens", "match"),
+    [
+        (False, 10, 9, "original_tokens"),
+        (False, 10, 11, "delivered_tokens"),
+        (True, 10, 10, "truncated"),
+        (True, 10, 11, "delivered_tokens"),
+    ],
+)
+def test_funnel_refuses_inconsistent_truncation_fields(
+    truncated: bool,
+    original_tokens: int,
+    delivered_tokens: int,
+    match: str,
+) -> None:
+    entry = _entry(
+        "c1",
+        truncated=truncated,
+        original_tokens=original_tokens,
+        delivered_tokens=delivered_tokens,
+    )
+    surface = StubSurface(recall=lambda **_: _body((entry,)))
+    with pytest.raises(InvalidRun, match=match):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+@pytest.mark.parametrize("tokens", (9, True, -1, 1.5, "10"))
+def test_funnel_refuses_entry_tokens_disagreeing_with_delivered_tokens(tokens: Any) -> None:
+    body = _body((_entry("c1", tokens=10),))
+    body["memory"]["entries"][0]["tokens"] = tokens
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun, match="tokens"):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
+def test_funnel_accepts_matching_untruncated_and_truncated_wire_fields() -> None:
+    untruncated = _entry("c1", tokens=10)
+    truncated = _entry("c1", truncated=True, original_tokens=2000, delivered_tokens=800)
+    for entry in (untruncated, truncated):
+        surface = StubSurface(
+            explain=lambda entry=entry, **_: _view(
+                windows=(_window(present=True, member_similarity=0.9),),
+                target_tokens=entry["original_tokens"],
+            ),
+            recall=lambda entry=entry, **_: _body((entry,), tokens_used=entry["delivered_tokens"]),
+        )
+        report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+        stage = report.probes[0].stage
+        assert (stage.fate, stage.reason) == ("SERVED", "served")
+        assert stage.served_rank == 1
+
+
+def test_truncated_long_target_is_served_not_budget_killed() -> None:
+    target = _entry("c1", truncated=True, original_tokens=2000, delivered_tokens=800)
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            target_tokens=2000,
+        ),
+        recall=lambda **_: _body((target,), tokens_used=800),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.reason) == ("SERVED", "served")
+    assert stage.served_rank == 1
+    assert stage.truncated_entries == 1
+    assert stage.truncated_ratio == pytest.approx(1.0)
+    assert stage.hit_truncated is True
+    assert report.truncated_entries == 1
+    assert report.truncated_probes == 1
+    assert report.truncated_ratio == pytest.approx(1.0)
+    assert report.truncated_probe_ratio == pytest.approx(1.0)
+    assert report.truncated_hits == 1
+    assert report.fates["BUDGET_KILLED"] == 0
+
+
+def test_budget_exhaustion_with_truncated_competitor_is_budget_killed() -> None:
+    competitor = _entry("c2", text="z", truncated=True, original_tokens=2000, delivered_tokens=800)
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            target_tokens=2000,
+        ),
+        recall=lambda **_: _body((competitor,), tokens_used=800, dropped_count=1),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.reason) == ("BUDGET_KILLED", "token-budget")
+    assert stage.truncated_entries == 1
+    assert stage.truncated_ratio == pytest.approx(1.0)
+    assert stage.hit_truncated is False
+    assert report.truncated_entries == 1
+    assert report.truncated_probes == 1
+    assert report.truncated_hits == 0
+
+
+def test_target_dropped_below_delivery_floor_is_budget_killed() -> None:
+    budget = AssembleConfig().min_entry_tokens - 1
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            budget_tokens=budget,
+            target_tokens=2000,
+        ),
+        recall=lambda **_: _body((), tokens_used=0, dropped_count=1),
+    )
+    report = run_funnel(
+        surface,
+        _probe_set(_probe()),
+        config=FunnelConfig(budget_tokens=budget),
+    )
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.reason) == ("BUDGET_KILLED", "token-budget")
+    assert stage.served_entries == 0
+    assert stage.truncated_entries == 0
+    assert stage.truncated_ratio == 0.0
+    assert stage.hit_truncated is False
+
+
+def test_long_target_at_delivery_floor_budget_is_served_clipped() -> None:
+    floor = AssembleConfig().min_entry_tokens
+    target = _entry("c1", truncated=True, original_tokens=2000, delivered_tokens=floor)
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            budget_tokens=floor,
+            target_tokens=2000,
+        ),
+        recall=lambda **_: _body((target,), tokens_used=floor),
+    )
+    report = run_funnel(
+        surface,
+        _probe_set(_probe()),
+        config=FunnelConfig(budget_tokens=floor),
+    )
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.reason) == ("SERVED", "served")
+    assert stage.truncated_entries == 1
+    assert stage.hit_truncated is True
+
+
+def test_funnel_truncation_ratios_aggregate_across_probes() -> None:
+    mixed = _body(
+        (
+            _entry("c2", text="z", truncated=True, original_tokens=900, delivered_tokens=100),
+            _entry("c1", text="x", tokens=10),
+        ),
+        tokens_used=110,
+    )
+    killed = _body((_entry("c2", text="z", tokens=800),), tokens_used=800, dropped_count=1)
+    views = {
+        "q0": _view(windows=(_window(present=True, member_similarity=0.9),)),
+        "q1": _view(windows=(_window(present=True, member_similarity=0.9),)),
+    }
+    bodies = {"q0": mixed, "q1": killed}
+    surface = StubSurface(
+        explain=lambda *, query, **_: views[query],
+        recall=lambda *, query, **_: bodies[query],
+    )
+    probes = (_probe("p0", "q0"), _probe("p1", "q1"))
+    report = run_funnel(surface, _probe_set(*probes), config=FunnelConfig())
+    first, second = (probe.stage for probe in report.probes)
+    assert (first.fate, second.fate) == ("SERVED", "BUDGET_KILLED")
+    assert (first.truncated_entries, first.served_entries) == (1, 2)
+    assert first.truncated_ratio == pytest.approx(0.5)
+    assert (second.truncated_entries, second.truncated_ratio) == (0, 0.0)
+    assert report.truncated_entries == 1
+    assert report.truncated_probes == 1
+    assert report.truncated_ratio == pytest.approx(1 / 3)
+    assert report.truncated_probe_ratio == pytest.approx(0.5)
+    assert report.truncated_hits == 0
+    assert sum(report.fates.values()) == len(report.probes) == 2
+
+
+def test_probe_with_two_truncated_entries_reports_stage_and_report_semantics() -> None:
+    entries = (
+        _entry("c1", text="x", truncated=True, original_tokens=900, delivered_tokens=100),
+        _entry("c2", text="z", truncated=True, original_tokens=800, delivered_tokens=100),
+        _entry("c3", text="w", tokens=10),
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            target_tokens=900,
+        ),
+        recall=lambda **_: _body(entries, tokens_used=210),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.served_rank) == ("SERVED", 1)
+    assert stage.served_entries == 3
+    assert stage.truncated_entries == 2
+    assert stage.truncated_ratio == pytest.approx(2 / 3)
+    assert stage.hit_truncated is True
+    assert report.truncated_entries == 2
+    assert report.truncated_probes == 1
+    assert report.truncated_ratio == pytest.approx(2 / 3)
+    assert report.truncated_probe_ratio == pytest.approx(1.0)
+    assert report.truncated_hits == 1
+
+
+def test_untruncated_hit_with_two_truncated_entries_keeps_hit_flag_false() -> None:
+    entries = (
+        _entry("c1", text="x", tokens=10),
+        _entry("c2", text="z", truncated=True, original_tokens=800, delivered_tokens=100),
+        _entry("c3", text="w", truncated=True, original_tokens=900, delivered_tokens=100),
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            target_tokens=10,
+        ),
+        recall=lambda **_: _body(entries, tokens_used=210),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.served_rank) == ("SERVED", 1)
+    assert stage.served_entries == 3
+    assert stage.truncated_entries == 2
+    assert stage.truncated_ratio == pytest.approx(2 / 3)
+    assert stage.hit_truncated is False
+    assert report.truncated_entries == 2
+    assert report.truncated_probes == 1
+    assert report.truncated_ratio == pytest.approx(2 / 3)
+    assert report.truncated_probe_ratio == pytest.approx(1.0)
+    assert report.truncated_hits == 0
+
+
+def test_truncation_ratios_are_zero_without_driven_probes() -> None:
+    probes = (_probe("p0", "q0", kind="honest_empty", family=()),)
+    report = run_funnel(StubSurface(), _probe_set(*probes), config=FunnelConfig())
+    assert report.probes == ()
+    assert report.truncated_entries == 0
+    assert report.truncated_probes == 0
+    assert report.truncated_ratio == 0.0
+    assert report.truncated_probe_ratio == 0.0
+    assert report.truncated_hits == 0
+
+
+def test_truncated_clone_text_hash_no_longer_hits_the_family() -> None:
+    original = "long stored text " * 40
+    truncated = original[:40] + "…"
+    probe = _probe(family=(("c1", text_sha256(original)),))
+    entry = _entry(
+        "c9",
+        text=truncated,
+        truncated=True,
+        original_tokens=estimate_tokens(original),
+        delivered_tokens=estimate_tokens(truncated),
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(windows=(_window(present=True, member_similarity=0.9),)),
+        recall=lambda **_: _body((entry,), tokens_used=entry["delivered_tokens"], dropped_count=1),
+    )
+    report = run_funnel(surface, _probe_set(probe), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.served_rank is None
+    assert stage.hit_truncated is False
+    assert stage.truncated_entries == 1
+
+
+def test_synthetic_truncated_funnel_record_uses_product_entry_payload_shape() -> None:
+    from mnemoseed_local.retrieve.assemble import AssembledEntry
+
+    def payload_entry(
+        ident: str,
+        *,
+        text: str,
+        tokens: int,
+        truncated: bool,
+        original_tokens: int,
+    ) -> dict[str, Any]:
+        return MemoryService._entry_payload(
+            AssembledEntry(
+                kind="chunk",
+                id=ident,
+                source="vector",
+                text=text,
+                score=0.9,
+                tokens=tokens,
+                flags=(),
+                truncated=truncated,
+                original_tokens=original_tokens,
+                delivered_tokens=tokens,
+            )
+        )
+
+    target = payload_entry("c1", text="long clipped…", tokens=32, truncated=True, original_tokens=500)
+    competitor = payload_entry("c2", text="short", tokens=3, truncated=False, original_tokens=3)
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            target_tokens=500,
+        ),
+        recall=lambda **_: _body((target, competitor), tokens_used=35),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert stage.fate == "SERVED"
+    assert stage.truncated_entries == 1
+    assert stage.truncated_ratio == pytest.approx(0.5)
+    assert report.truncated_entries == 1
+    assert report.truncated_probes == 1
+    assert report.truncated_ratio == pytest.approx(0.5)
+    assert report.truncated_hits == 1
+    decoded = json.loads(json.dumps(report.to_dict(), allow_nan=False))
+    assert decoded["schema"] == "mnemoseed.funnel/3"
+    assert decoded["truncated_entries"] == 1
+    stage_dict = decoded["probes"][0]["stage"]
+    assert stage_dict["truncated_entries"] == 1
+    assert stage_dict["truncated_ratio"] == 0.5
+    assert stage_dict["hit_truncated"] is True
+
+
 def test_funnel_calls_only_protocol_read_methods() -> None:
     spy = SpySurface()
     probes = (_probe("p1", "q1"), _probe("p2", "q2"))
@@ -516,7 +922,7 @@ def test_above_floor_boundary_accepts_equal_similarity() -> None:
             windows=(_window(present=True, member_similarity=0.45),),
             floor_dropped=1,
         ),
-        recall=lambda **_: _body((_outsider(),)),
+        recall=lambda **_: _body((_entry("c2", text="z", tokens=800),), tokens_used=800, dropped_count=1),
     )
     report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
     stage = report.probes[0].stage
@@ -1239,7 +1645,7 @@ def test_funnel_report_is_json_serializable() -> None:
     report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
     serialized = json.dumps(report.to_dict(), allow_nan=False)
     decoded = json.loads(serialized)
-    assert decoded["schema"] == "mnemoseed.funnel/2"
+    assert decoded["schema"] == "mnemoseed.funnel/3"
     assert decoded["schema"] == FUNNEL_SCHEMA
     assert sorted(decoded["config"]) == [
         "budget_tokens",
@@ -1253,6 +1659,15 @@ def test_funnel_report_is_json_serializable() -> None:
         "window_multiples",
     ]
     assert decoded["config"]["window_multiples"] == [1, 2, 4]
+    assert decoded["truncated_entries"] == 0
+    assert decoded["truncated_probes"] == 0
+    assert decoded["truncated_ratio"] == 0.0
+    assert decoded["truncated_probe_ratio"] == 0.0
+    assert decoded["truncated_hits"] == 0
+    stage = decoded["probes"][0]["stage"]
+    assert stage["truncated_entries"] == 0
+    assert stage["truncated_ratio"] == 0.0
+    assert stage["hit_truncated"] is False
     assert report.to_dict()["config"] == dataclasses.asdict(FunnelConfig())
     assert report.to_dict() == dataclasses.asdict(report)
 
@@ -1264,6 +1679,11 @@ def test_funnel_report_defaults_and_field_sets() -> None:
     assert report.probe_set_digest == "" and report.probe_set_phase == ""
     assert report.probes == () and report.fates == {}
     assert report.dominant_loss is None and report.confirmations == 0
+    assert report.truncated_entries == 0
+    assert report.truncated_probes == 0
+    assert report.truncated_ratio == 0.0
+    assert report.truncated_probe_ratio == 0.0
+    assert report.truncated_hits == 0
     assert dataclasses.fields(FunnelConfig) and (
         [field.name for field in dataclasses.fields(FunnelConfig)]
         == [
@@ -1426,6 +1846,7 @@ def test_funnel_import_names_are_pinned() -> None:
         "mnemoseed_local.eval.realcorpus_recall.manifest": {"InvalidRun"},
         "mnemoseed_local.eval.realcorpus_recall.normalize": {"text_sha256"},
         "mnemoseed_local.eval.realcorpus_recall.probes": {"ProbeSet", "probe_set_digest"},
+        "mnemoseed_local.eval.realcorpus_recall.replay": {"parse_truncation_wire"},
         "mnemoseed_local.retrieve.assemble": {"AssembleConfig"},
         "mnemoseed_local.retrieve.hybrid": {"HybridConfig"},
     }

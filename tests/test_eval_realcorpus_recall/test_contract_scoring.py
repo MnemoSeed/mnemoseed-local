@@ -56,7 +56,17 @@ def _observation(
     from mnemoseed_local.eval.realcorpus_recall.replay import EntryObservation
 
     entries = tuple(
-        EntryObservation(id=chunk_id, kind="chunk", rank=rank, score=score, tokens=tokens, text="")
+        EntryObservation(
+            id=chunk_id,
+            kind="chunk",
+            rank=rank,
+            score=score,
+            tokens=tokens,
+            text="",
+            truncated=False,
+            original_tokens=tokens,
+            delivered_tokens=tokens,
+        )
         for rank, (chunk_id, score, tokens) in enumerate(served, start=1)
     )
     return RecallObservation(
@@ -223,9 +233,32 @@ class _ReboundingService:
         query = kwargs["query"]
         self.state[query] = min(1.0, self.state.get(query, 0.30) + 0.25)
         score = self.state[query]
-        served = [{"id": "chunk-a", "kind": "chunk", "text": "a", "score": score, "tokens": 10}]
+        served = [
+            {
+                "id": "chunk-a",
+                "kind": "chunk",
+                "text": "a",
+                "score": score,
+                "tokens": 10,
+                "truncated": False,
+                "original_tokens": 10,
+                "delivered_tokens": 10,
+            }
+        ]
         if score > 0.8:
-            served.insert(0, {"id": "distractor", "kind": "chunk", "text": "d", "score": 0.9, "tokens": 10})
+            served.insert(
+                0,
+                {
+                    "id": "distractor",
+                    "kind": "chunk",
+                    "text": "d",
+                    "score": 0.9,
+                    "tokens": 10,
+                    "truncated": False,
+                    "original_tokens": 10,
+                    "delivered_tokens": 10,
+                },
+            )
         return {
             "memory": {
                 "entries": served,
