@@ -165,3 +165,42 @@ def test_determinism_digest_covers_qid_served_ids_ranks_and_metrics_only(tmp_pat
     changed_qid = copy.deepcopy(items)
     changed_qid[0]["qid"] = "other"
     assert schema.determinism_digest(changed_qid) != baseline
+
+
+def test_r1_items_and_cells_report_tokens_floor_and_returned_counters(tmp_path: Path) -> None:
+    result = _result(tmp_path)
+    for item in result["items"]:
+        assert item["tokens_used"] is None
+        assert item["floor_dropped"] == 0
+        assert item["returned_count"] == len(item["served_ids"])
+    overall = result["aggregates"]["overall"]
+    assert overall["tokens_used"] is None
+    expected_mean = sum(item["returned_count"] for item in result["items"]) / result["n"]
+    assert overall["returned_count_mean"] == pytest.approx(expected_mean)
+
+
+def test_validate_result_validates_present_determinism_restores(tmp_path: Path) -> None:
+    doc = _result(tmp_path)
+    digest = doc["determinism_digest"]
+    doc["determinism_restores"] = [
+        {"restore": 1, "digest": digest, "state_digest": "b" * 64},
+        {"restore": 2, "digest": digest, "state_digest": "b" * 64},
+    ]
+    schema.validate_result(doc)
+
+    bad_entries = [
+        [{"restore": 1, "digest": digest}],
+        [{"restore": 0, "digest": digest, "state_digest": "b" * 64}],
+        [{"restore": 1, "digest": "short", "state_digest": "b" * 64}],
+        [{"restore": 1, "digest": "c" * 64, "state_digest": "b" * 64}],
+        [{"restore": 1, "digest": digest, "state_digest": "b" * 64, "extra": True}],
+        [
+            {"restore": 1, "digest": digest, "state_digest": "b" * 64},
+            {"restore": 1, "digest": digest, "state_digest": "b" * 64},
+        ],
+    ]
+    for value in bad_entries:
+        mutated = copy.deepcopy(doc)
+        mutated["determinism_restores"] = value
+        with pytest.raises(ResultSchemaError):
+            schema.validate_result(mutated)

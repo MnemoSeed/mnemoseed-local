@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from mnemoseed_local.eval.realcorpus_recall.neutral import MODEL_FILE_NAMES
-from mnemoseed_local.storage.ports import DriverInfo, EmbeddingResult, SparseVector
+from mnemoseed_local.storage.ports import Capability, DriverInfo, EmbeddingResult, SparseVector
+from mnemoseed_local.storage.registry import EMBED_DRIVERS
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -120,6 +121,7 @@ def make_entry(
     *,
     question_type: str = "single-session-user",
     question_date: str = "2023/05/20 (Sat) 02:21",
+    dates: Sequence[str | None] | None = None,
 ) -> dict[str, Any]:
     return {
         "question_id": qid,
@@ -132,7 +134,7 @@ def make_entry(
             [{"role": role, "content": content} for role, content in turns] for _, turns in sessions
         ],
         "haystack_session_ids": [session_id for session_id, _ in sessions],
-        "haystack_dates": ["2023/05/10 (Wed) 10:00"] * len(sessions),
+        "haystack_dates": (list(dates) if dates is not None else ["2023/05/10 (Wed) 10:00"] * len(sessions)),
     }
 
 
@@ -327,3 +329,219 @@ def e2e_split() -> dict[str, Any]:
         "seed": 42,
         "dev_size": 2,
     }
+
+
+# ------------------------------------------------------- product arm fixtures
+
+PRODUCT_EMBEDDER_NAME = "bench_fake_product_embedder"
+
+
+class _ProductFixtureState:
+    def __init__(self) -> None:
+        self.vectors: dict[str, list[float]] = {}
+        self.dimension = 8
+        self.fail_on: str | None = None
+        self.calls: list[str] = []
+
+    def reset(
+        self,
+        vectors: dict[str, list[float]],
+        *,
+        dimension: int = 8,
+        fail_on: str | None = None,
+    ) -> None:
+        self.vectors = {key: [float(value) for value in values] for key, values in vectors.items()}
+        self.dimension = dimension
+        self.fail_on = fail_on
+        self.calls = []
+
+
+PRODUCT_STATE = _ProductFixtureState()
+
+
+class FakeProductEmbedder:
+    info = DriverInfo(
+        name=PRODUCT_EMBEDDER_NAME,
+        capabilities=frozenset({Capability.EMBED_LOCAL_INFERENCE, Capability.EMBED_BATCH}),
+        description="deterministic product-arm fixture",
+    )
+
+    def __init__(self, dimension: int | None = None, **kwargs: Any) -> None:
+        self.dimension = int(dimension if dimension is not None else PRODUCT_STATE.dimension)
+        self.params = dict(kwargs)
+
+    def capabilities(self) -> frozenset[Capability]:
+        return self.info.capabilities
+
+    def embed(self, text: str) -> EmbeddingResult:
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: Sequence[str]) -> list[EmbeddingResult]:
+        batch = list(texts)
+        for text in batch:
+            PRODUCT_STATE.calls.append(text)
+        if PRODUCT_STATE.fail_on is not None and any(PRODUCT_STATE.fail_on in text for text in batch):
+            raise RuntimeError(f"fixture embedder failure: {PRODUCT_STATE.fail_on}")
+        return [EmbeddingResult(dense=self._vector(text)) for text in batch]
+
+    def _vector(self, text: str) -> list[float]:
+        known = PRODUCT_STATE.vectors.get(text)
+        if known is not None:
+            return list(known)
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        values = [
+            (digest[index % len(digest)] / 255.0) * 2.0 - 1.0 for index in range(PRODUCT_STATE.dimension)
+        ]
+        norm = sum(value * value for value in values) ** 0.5 or 1.0
+        return [value / norm for value in values]
+
+
+def ensure_product_fake_registered() -> None:
+    if not EMBED_DRIVERS.contains(PRODUCT_EMBEDDER_NAME):
+        EMBED_DRIVERS.add(FakeProductEmbedder)
+
+
+def product_embed_override(
+    vectors: dict[str, list[float]] | None = None,
+    *,
+    dimension: int = 8,
+    identity_suffix: str = "fixture",
+    fail_on: str | None = None,
+) -> Any:
+    from mnemoseed_local.eval.benchmarks.models import EmbedderIdentity
+    from mnemoseed_local.eval.benchmarks.product_arm import EmbedOverride
+
+    ensure_product_fake_registered()
+    PRODUCT_STATE.reset(
+        vectors if vectors is not None else r2_vectors(),
+        dimension=dimension,
+        fail_on=fail_on,
+    )
+    identity = EmbedderIdentity(
+        embedder_model_version=f"{PRODUCT_EMBEDDER_NAME}@{identity_suffix}",
+        driver=PRODUCT_EMBEDDER_NAME,
+        pooling="mean",
+        dtype="float32",
+        tokenizer_identity="fixture-tokenizer",
+        truncation=False,
+        max_length=64,
+    )
+    return EmbedOverride(
+        section=f'driver = "{PRODUCT_EMBEDDER_NAME}"\ndimension = {dimension}\n',
+        identity=identity,
+        vector_dimensions=dimension,
+    )
+
+
+def r2_entries() -> list[dict[str, Any]]:
+    return [
+        make_entry(
+            "cc06de0d",
+            "where is alpha",
+            [
+                ("s1", [("user", "alpha answer"), ("assistant", "alpha noted")]),
+                ("s2", [("user", "beta noise")]),
+                ("s3", [("assistant", "assistant only noise")]),
+            ],
+            ["s1"],
+            question_type="single-session-user",
+            question_date="2023/05/20 (Sat) 02:21",
+            dates=[
+                "2023/05/10 (Wed) 10:00",
+                "2023/05/11 (Thu) 11:00",
+                "2023/05/12 (Fri) 12:00",
+            ],
+        ),
+        make_entry(
+            "f9e8c073",
+            "where is gamma",
+            [
+                ("g1", [("user", "gamma top noise")]),
+                ("g2", [("user", "gamma mid noise")]),
+                ("g3", [("user", "gamma answer")]),
+                ("g4", [("user", "gamma floor noise")]),
+            ],
+            ["g3"],
+            question_type="multi-session",
+            question_date="2023/05/21 (Sun) 03:00",
+            dates=[
+                "2023/05/13 (Sat) 10:00",
+                "2023/05/14 (Sun) 10:00",
+                "2023/05/15 (Mon) 10:00",
+                "2023/05/16 (Tue) 10:00",
+            ],
+        ),
+        make_entry(
+            "b320f3f8",
+            "where is delta",
+            [("d1", [("user", "delta answer")])],
+            ["d1"],
+            question_type="temporal-reasoning",
+        ),
+        make_entry(
+            "6456829e_abs",
+            "what is abs",
+            [("a1", [("user", "abs answer")])],
+            ["a1"],
+            question_type="single-session-preference",
+        ),
+    ]
+
+
+def r2_split() -> dict[str, Any]:
+    return {
+        "dev": ["cc06de0d", "f9e8c073"],
+        "held_out": ["b320f3f8", "6456829e_abs"],
+        "seed": 42,
+        "dev_size": 2,
+    }
+
+
+def r2_vectors() -> dict[str, list[float]]:
+    return {
+        "where is alpha": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: alpha answer\nassistant: alpha noted": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: beta noise": [0.2, 0.9797958971, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "assistant: assistant only noise": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "where is gamma": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: gamma top noise": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: gamma answer": [0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: gamma mid noise": [0.6, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: gamma floor noise": [0.3, 0.0, 0.0, 0.9539392014, 0.0, 0.0, 0.0, 0.0],
+        "where is delta": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: delta answer": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "what is abs": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: abs answer": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+
+
+def run_product_fake(tmp_path: Path, **overrides: Any) -> SimpleNamespace:
+    from mnemoseed_local.eval.benchmarks import product_arm, runner
+
+    model_cache = overrides.pop("model_cache_dir", write_model_cache(tmp_path / "model-cache"))
+    fixture = write_manifest(
+        overrides.pop("workspace", tmp_path / "workspace"),
+        entries=overrides.pop("entries", None) or r2_entries(),
+        split=overrides.pop("split_doc", None) or r2_split(),
+    )
+    override = overrides.pop("embed_override", None) or product_embed_override(
+        overrides.pop("vectors", None) or r2_vectors()
+    )
+    overrides.setdefault("arm", "r2-default")
+    request = runner.RunRequest(
+        dataset_path=fixture.dataset_path,
+        out_path=overrides.pop("out_path", tmp_path / "out.jsonl"),
+        manifest_path=fixture.manifest_path,
+        temp_root=overrides.pop("temp_root", tmp_path / "temp"),
+        model_cache_dir=model_cache,
+        **overrides,
+    )
+    result = product_arm.run_product(request, embed_override=override)
+    return SimpleNamespace(
+        result=result,
+        out=request.out_path,
+        fixture=fixture,
+        request=request,
+        model_cache=model_cache,
+        override=override,
+    )
