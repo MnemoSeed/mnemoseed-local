@@ -113,7 +113,7 @@ from mnemoseed_local.eval.corpus_baseline import (
 )
 from mnemoseed_local.eval.corpus_latency_profile import _clean_boot_artifacts
 from mnemoseed_local.eval.realcorpus_recall.corpus import default_temp_root
-from mnemoseed_local.eval.realcorpus_recall.manifest import _sha256_file
+from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun, _sha256_file
 from mnemoseed_local.eval.recall_harness import _LOOPBACK_HOST, _spare_loopback_port
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 from mnemoseed_local.retrieve.hybrid import HybridConfig
@@ -312,7 +312,7 @@ def _require_copy_root(home: Path) -> None:
     present = {entry.name for entry in home.iterdir()}
     sidecars = {
         f"{store}{suffix}"
-        for store in ("meta.db", "isolated.db", "scores.db")
+        for store in ("meta.db", "isolated.db", "scores.db", "graph.db")
         for suffix in ("-wal", "-shm", "-journal")
     }
     tolerated = set(_boot_tolerated_entries()) | {"scores.db"} | sidecars
@@ -496,12 +496,9 @@ def _staging_after_run(staging: Mapping[str, Any], home: Path) -> dict[str, Any]
 
 def _store_filter(config: HybridConfig) -> ChunkFilter:
     """The store filter the hybrid's vector track passes to the ANN search."""
-    return ChunkFilter(
-        profile_id=_PROFILE_ID,
-        min_decay=config.min_decay,
-        pin_min_decay=config.rescue_min_decay,
-        consolidated=False,
-    )
+    from mnemoseed_local.eval.realcorpus_recall.neutral_app import _product_filter
+
+    return _product_filter(_PROFILE_ID, config)
 
 
 def _probe_window(config: HybridConfig) -> int:
@@ -509,24 +506,24 @@ def _probe_window(config: HybridConfig) -> int:
     return config.vector_top_k
 
 
-def _live_hybrid_config(rig: SweepRig, fallback: HybridConfig) -> HybridConfig:
-    """The booted retriever's own config when the rig exposes one."""
+def _live_hybrid_config(rig: SweepRig) -> HybridConfig:
+    """The booted retriever's own config; a rig without one is refused."""
     memory = getattr(getattr(rig, "state", None), "memory", None)
     retriever = getattr(memory, "retriever", None)
     config = getattr(retriever, "config", None)
-    if isinstance(config, HybridConfig):
-        return config
-    return fallback
+    if not isinstance(config, HybridConfig):
+        raise InvalidRun("legacy funnel: the booted retriever exposes no config")
+    return config
 
 
 def _live_assembler_config(rig: SweepRig) -> AssembleConfig:
-    """The booted assembler's own config when the rig exposes one."""
+    """The booted assembler's own config; a rig without one is refused."""
     memory = getattr(getattr(rig, "state", None), "memory", None)
     assembler = getattr(memory, "_assembler", None)
     config = getattr(assembler, "config", None)
-    if isinstance(config, AssembleConfig):
-        return config
-    return AssembleConfig()
+    if not isinstance(config, AssembleConfig):
+        raise InvalidRun("legacy funnel: the booted assembler exposes no config")
+    return config
 
 
 def _target_gate_facts(rig: SweepRig, config: HybridConfig, probe: Probe, source_id: str) -> _GateFacts:
@@ -767,7 +764,7 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
     source_id = probe.source_chunk_id
     if source_id is None:
         raise RuntimeError(f"probe {probe.probe_id} carries no source chunk")
-    live_config = _live_hybrid_config(rig, config)
+    live_config = _live_hybrid_config(rig)
     assembler = _live_assembler_config(rig)
     gate = _target_gate_facts(rig, live_config, probe, source_id)
     memory = _recall(rig, probe.query)
@@ -1121,8 +1118,6 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
     )
     copy_state = _require_unwritten_copy(home)
     _require_copy_root(home)
-    config = HybridConfig()
-    contract = _instrument_contract(config)
     staging = _staging_record(home, _stage_models(home))
     (home / "config.toml").write_text(
         _config_toml(home, f"http://{_LOOPBACK_HOST}:{_spare_loopback_port()}"),
@@ -1131,7 +1126,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
     rng = random.Random(seed)
     settle = _SettleLog()
     with _home_scope(home), SweepRig(home) as rig:
-        config = _live_hybrid_config(rig, config)
+        config = _live_hybrid_config(rig)
         contract = _instrument_contract(config)
         store = cast(LanceDbEmbeddedStore, rig.state.stores.vector)
         chunks = _page_all(store)
@@ -1168,6 +1163,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
             "window_source": windows["window_source"],
             "relaxed_window": "profile-only filter at the same depth multipliers",
             "gate_facts": "ScoreReader target facts read before recall; live retriever gate bands",
+            "config_source": "live retriever and assembler config",
             "wire_pool": "per-probe wire_pool_size (the post-floor fused pool, not the ann width)",
             "floor": config.min_similarity,
             "fates": list(_FATES),

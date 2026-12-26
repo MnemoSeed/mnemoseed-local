@@ -10,6 +10,7 @@ import pytest
 from mnemoseed_local.dream.delta import estimate_tokens
 from mnemoseed_local.eval import recall_coverage as coverage
 from mnemoseed_local.eval.corpus_baseline import Probe
+from mnemoseed_local.eval.realcorpus_recall import neutral_app
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 from mnemoseed_local.retrieve.hybrid import HybridConfig
@@ -301,6 +302,25 @@ def test_funnel_uses_live_assembler_top_k() -> None:
     rig = _rig(_chunk(), hybrid=hybrid, assemble=AssembleConfig(top_k=5))
     result = coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
     assert result.top_k == 5
+
+
+def test_funnel_refuses_a_rig_without_live_retriever_config() -> None:
+    rig = _rig(_chunk(), hybrid=HybridConfig())
+    rig.state.memory.retriever = SimpleNamespace()
+    with pytest.raises(InvalidRun, match="retriever"):
+        coverage._funnel(rig, _probe("c1"), HybridConfig(), coverage._SettleLog())
+
+
+def test_funnel_refuses_a_rig_without_live_assembler_config() -> None:
+    rig = _rig(_chunk(), hybrid=HybridConfig())
+    rig.state.memory._assembler = SimpleNamespace()
+    with pytest.raises(InvalidRun, match="assembler"):
+        coverage._funnel(rig, _probe("c1"), HybridConfig(), coverage._SettleLog())
+
+
+def test_store_filter_delegates_to_the_shared_product_filter() -> None:
+    config = HybridConfig(min_decay=0.3, rescue_min_decay=0.1)
+    assert coverage._store_filter(config) == neutral_app._product_filter("default", config)
 
 
 def test_funnel_refuses_a_verified_target_it_cannot_parse() -> None:

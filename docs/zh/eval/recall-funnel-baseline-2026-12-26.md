@@ -41,7 +41,7 @@ uv run python -m mnemoseed_local.eval.recall_coverage `
 - 诊断运行耗时：523.3 s（约 8.7 分钟）；总计副本准备约 17.8 分钟。
 - 输出记录：`.eval-rigs\s1b-596\out\2026-12-25T23-28-15Z-recall-coverage.json` / `.md`（临时目录产物，未随仓库提交；本文摘录聚合量与指纹）。
 - 探针对齐：本次运行生成 60 条 source-backed 探针（30 paraphrase + 30 exact；seed `20261127`），与 `eval/2026-11-28T10-54-15Z-recall-coverage.json` 的 `probe_id`、`family`、`source_chunk_id`、`query` **集合与顺序完全一致**（60/60）；未修改探针。
-- 测量健康检查：`windows`：`vector_top_k=20`、`graph_top_k=20`、`fused_pool_bound=40`、`max_wire_pool_size=20`、`max_vector_hits=20`、`wire_pool_within_bound=true`；`settle`：61 次 flush、0 次超时、最终 settle 成功；wire `served_entries` 0–8，`tokens_used` 中位数 746，`dropped_count` 0–17。
+- 测量健康检查：`windows`：`vector_top_k=20`、`graph_top_k=20`、`fused_pool_bound=40`、`max_wire_pool_size=20`、`max_vector_hits=20`、`wire_pool_within_bound=true`；`settle`：61 次 flush、0 次超时、最终 settle 成功；wire `served_entries` 0–8，`tokens_used` 中位数 744，`dropped_count` 0–17。
 
 ## 3. 逐家族与总体结果（fate v2）
 
@@ -55,7 +55,7 @@ uv run python -m mnemoseed_local.eval.recall_coverage `
 
 - 主导损失：`paraphrase = DECAY_GATED`，`exact = DECAY_GATED`，总体 `dominant_loss = DECAY_GATED`。按 PRD-593 D4 的 `stop_rule` 规则，主导损失为 `DECAY_GATED` 时应返回 `reopen_admission`。
 - 门细分（`gate_detail`）：`decay_below_floor` 58 条，`consolidated+decay_below_floor` 2 条；`rescue_cue_below_min` 0 条；`target_explicit_pin` 命中 0 条；`target_consolidated` 命中 2 条。
-- 目标事实（ScoreReader overlay，召回前读取）：`target_decay_weight` 最小 0.00607、中位 0.19280、最大 0.39417（全部 < 0.4）；`target_tokens` 最小 17、中位 189、最大 5,054（总体；paraphrase 中位 158，exact 中位 245）。
+- 目标事实（ScoreReader overlay，召回前读取）：`target_decay_weight` 最小 0.00607、中位 0.12708、最大 0.39417（全部 < 0.4）；`target_tokens` 最小 17、中位 173.5、最大 5,054（总体；paraphrase 中位 125，exact 中位 217）。
 - 产品窗口成员：三个深度（k=20、2k=40、4k=80）产品过滤下目标命中均为 0/60；因此全部门控/预算/排序类后续桶均为 0（fate 阶梯先判门控，再判窗口）。
 
 ## 4. 放宽窗口（gate-relaxed）诊断
@@ -79,6 +79,8 @@ uv run python -m mnemoseed_local.eval.recall_coverage `
   - 代码版本不同：旧记录早于 S1/D4，也早于当前基线的 score-store 拆分与读取路径；
   - 时间/衰减状态不同：冻结副本的 score 列快照本身已按时间固定（迁移前快照中 60 个目标里 31 条 `<0.4`、29 条 `>=0.4`、最高 1.0；仅作漂移说明，不作分类依据），而本次真实启动时 daemon 的 decay sweep 按当前时钟把全部 60 个目标压到 `<0.4`（最大 0.39417）。因此旧记录的 `SERVED`/`BUDGET_KILLED` 桶在本次均不再出现，且旧 `BUDGET_KILLED=14` 不能与本次 `0` 直接比较。
 - 本次结论只回答“当前 revision + 当前时钟 + 旧 60 条探针下，门控感知漏斗如何分桶与放宽窗口能恢复多少”；不构成质量提升/回归结论，也不代表 S2–S6 的收益。
+- **停止条件判读（PRD-593）**：本次运行门控损失占主导（58/60 被门排除；放宽窗口中 37/60 位于 k=20 内，14/60 即使放宽到 4k=80 也未进入），因此本次不触发“真实窗口 miss 仍是主导且与门/预算/重复无关”的分支；但墙钟 decay sweep（#618）把快照衰减压到门下的效应，使本次无法判断 S2 之后的窗口 miss 主导性。处置：按 S2/S5 继续候选生成/词法并集方向，但不把 S2–S6 的收益当作已证明；S7 必须在固定时钟（pinned clock）下重新评估。
+- **版本与复核说明**：本次测量运行在 `6744c1c`（早于 S3 `558bac3` 合入）；由于全部 60 个目标都在 assemble 之前被门控排除，S3 的预算截断不会改变本次 fate 桶（`BUDGET_KILLED=0` 也因门先判），S2/S3 合入后的分布按 #618 re-run note 重测。
 
 ## 6. 限制（限制条件与不可外推项）
 
@@ -89,3 +91,4 @@ uv run python -m mnemoseed_local.eval.recall_coverage `
 5. **测量路径**：本次使用遗留 `recall_coverage` 路径的 `_funnel`（已接入 S1 共享的 `_classify_fate`、`_target_gate` 目标事实语义、实时 retriever/assembler 配置与放宽窗口），而非 `realcorpus_recall` 的 ProbeSet/neutral surface 驱动；两者共享同一 fate 阶梯与门控语义，但 legacy 报告字段与 wire 采集路径与 shared funnel v2 字段不同（legacy 记录 `relaxed_depths`/`relaxed_first_depth`，shared 报告为 `relaxed_windows`/`relaxed_first_window`）。
 6. **不可复核的随机/漂移项**：本次只测 60 条 source-backed 探针（`disjoint` 族按既有计划未运行）；embedder 缓存为本地 bge-m3 量化 ONNX；`/memory/recall` 的强化队列已逐探针排空（61 次 flush、0 超时）以保证候选成员测量稳定，但不消除 decay sweep 的时钟效应。
 7. **文档保管**：本记录只包含聚合结果与指纹/ID，不含探针原文或 haystack 文本；原始逐条诊断 JSON 仅存在于临时副本工作区 `.eval-rigs/`（不随仓库提交）。
+8. **逐条明细（可选未附）**：本文不附逐条探针表（紧凑性考虑）；逐条记录仅保存在上述临时 JSON，文档保留聚合与指纹。
