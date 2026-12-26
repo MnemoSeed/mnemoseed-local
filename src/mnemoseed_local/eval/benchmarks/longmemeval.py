@@ -51,6 +51,7 @@ class LongMemEvalEntry:
     answer_session_ids: tuple[str, ...]
     sessions: tuple[SessionInput, ...]
     question_date: str | None = None
+    answer: str = ""
 
     @property
     def session_ids(self) -> tuple[str, ...]:
@@ -138,6 +139,18 @@ def _parse_dates(raw_dates: object, count: int, label: str) -> tuple[str | None,
     return tuple(dates)
 
 
+def parse_answer(value: object, label: str) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int | float):
+        return str(value)
+    raise DatasetError(f"{label}.answer must be a scalar or string")
+
+
 def _parse_entry(raw: object, index: int) -> LongMemEvalEntry:
     label = f"entry[{index}]"
     if not isinstance(raw, dict):
@@ -175,6 +188,7 @@ def _parse_entry(raw: object, index: int) -> LongMemEvalEntry:
         answer_session_ids=tuple(raw_answers),
         sessions=sessions,
         question_date=question_date,
+        answer=parse_answer(raw.get("answer"), label),
     )
 
 
