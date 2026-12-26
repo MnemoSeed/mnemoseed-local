@@ -8,7 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from mnemoseed_local.eval.benchmarks import report
+from mnemoseed_local.eval.benchmarks import product_arm, report
 from mnemoseed_local.eval.benchmarks.datasets import (
     DEFAULT_DATASET_ID,
     DEFAULT_MANIFEST_PATH,
@@ -16,6 +16,7 @@ from mnemoseed_local.eval.benchmarks.datasets import (
     verify_manifest_entry,
 )
 from mnemoseed_local.eval.benchmarks.errors import BenchmarkError
+from mnemoseed_local.eval.benchmarks.product_arm import EmbedOverride
 from mnemoseed_local.eval.benchmarks.runner import EmbedderProvider, RunRequest, run_retrieval
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 
@@ -30,6 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--benchmark", default="longmemeval")
     run.add_argument("--mode", default="retrieval")
     run.add_argument("--arm", default="r1")
+    run.add_argument("--matched-k", type=int, default=10)
     run.add_argument("--split", default="dev")
     run.add_argument("--dataset-path", required=True)
     run.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -51,7 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_command(args: argparse.Namespace, embedder_provider: EmbedderProvider | None) -> int:
+def _run_command(
+    args: argparse.Namespace,
+    embedder_provider: EmbedderProvider | None,
+    embed_override: EmbedOverride | None,
+) -> int:
     request = RunRequest(
         dataset_path=Path(args.dataset_path),
         out_path=Path(args.out),
@@ -66,8 +72,12 @@ def _run_command(args: argparse.Namespace, embedder_provider: EmbedderProvider |
         model_cache_dir=Path(args.model_cache) if args.model_cache else None,
         cache_dir=Path(args.cache_dir) if args.cache_dir else None,
         code_revision=args.code_revision,
+        matched_k=args.matched_k,
     )
-    result = run_retrieval(request, embedder_provider=embedder_provider)
+    if request.arm in product_arm.R2_ARMS:
+        result = product_arm.run_product(request, embed_override=embed_override)
+    else:
+        result = run_retrieval(request, embedder_provider=embedder_provider)
     print(
         json.dumps(
             {
@@ -115,11 +125,12 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     embedder_provider: EmbedderProvider | None = None,
+    embed_override: EmbedOverride | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "run":
-            return _run_command(args, embedder_provider)
+            return _run_command(args, embedder_provider, embed_override)
         if args.command == "verify-dataset":
             return _verify_command(args)
         summary = report.summarize_results(Path(args.results))

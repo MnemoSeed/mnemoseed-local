@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -16,6 +18,10 @@ from mnemoseed_local.storage.ports import EmbeddingResult
 CANDIDATE_DEPTH = 50
 REFERENCE_PROTOCOL = "mempalace-raw-session@81c20ee"
 REFERENCE_EMBEDDER = "chroma-default/all-MiniLM-L6-v2"
+_LONGMEMEVAL_DATE = re.compile(
+    r"^\s*(?P<year>\d{4})/(?P<month>\d{1,2})/(?P<day>\d{1,2})"
+    r"(?:\s*\([A-Za-z]{3}\))?\s*(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*$"
+)
 
 
 class DenseEmbedder(Protocol):
@@ -34,6 +40,7 @@ class Turn:
 class SessionInput:
     session_id: str
     turns: tuple[Turn, ...]
+    date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,49 @@ def _parse_turns(raw: object, label: str) -> tuple[Turn, ...]:
     return tuple(turns)
 
 
+def parse_benchmark_timestamp(value: str | None) -> float | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    match = _LONGMEMEVAL_DATE.match(text)
+    if match is not None:
+        try:
+            moment = datetime(
+                int(match.group("year")),
+                int(match.group("month")),
+                int(match.group("day")),
+                int(match.group("hour")),
+                int(match.group("minute")),
+                tzinfo=UTC,
+            )
+        except ValueError:
+            return None
+        return moment.timestamp()
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        moment = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.astimezone(UTC).timestamp()
+
+
+def _parse_dates(raw_dates: object, count: int, label: str) -> tuple[str | None, ...]:
+    if raw_dates is None:
+        return (None,) * count
+    if not isinstance(raw_dates, list) or len(raw_dates) != count:
+        raise DatasetError(f"LongMemEval {label}.haystack_dates count mismatch")
+    dates: list[str | None] = []
+    for item in raw_dates:
+        if item is not None and not isinstance(item, str):
+            raise DatasetError(f"LongMemEval {label}.haystack_dates entries must be strings or null")
+        dates.append(item)
+    return tuple(dates)
+
+
 def _parse_entry(raw: object, index: int) -> LongMemEvalEntry:
     label = f"entry[{index}]"
     if not isinstance(raw, dict):
@@ -106,13 +156,12 @@ def _parse_entry(raw: object, index: int) -> LongMemEvalEntry:
         raise DatasetError(f"LongMemEval {label} haystack session count mismatch")
     if not all(isinstance(item, str) and item for item in raw_ids):
         raise DatasetError(f"LongMemEval {label}.haystack_session_ids must be strings")
-    raw_dates = raw.get("haystack_dates")
-    if raw_dates is not None and (not isinstance(raw_dates, list) or len(raw_dates) != len(raw_sessions)):
-        raise DatasetError(f"LongMemEval {label}.haystack_dates count mismatch")
+    dates = _parse_dates(raw.get("haystack_dates"), len(raw_sessions), label)
     sessions = tuple(
         SessionInput(
             session_id=raw_ids[session_index],
             turns=_parse_turns(session, f"{label}.haystack_sessions[{session_index}]"),
+            date=dates[session_index],
         )
         for session_index, session in enumerate(raw_sessions)
     )

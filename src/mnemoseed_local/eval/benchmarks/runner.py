@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mnemoseed_local.eval.benchmarks import cost, longmemeval, schema, telemetry
+from mnemoseed_local.eval.benchmarks import cost, envelope, journal, longmemeval, schema, telemetry
 from mnemoseed_local.eval.benchmarks.cache import EvalEmbeddingCache
 from mnemoseed_local.eval.benchmarks.datasets import (
     DEFAULT_MANIFEST_PATH,
@@ -36,7 +35,6 @@ from mnemoseed_local.eval.benchmarks.isolation import (
 )
 from mnemoseed_local.eval.benchmarks.metrics import (
     DEFAULT_KS,
-    DEFAULT_METRICS,
     NDCG_K,
     score_retrieval,
 )
@@ -66,27 +64,24 @@ class RunRequest:
     cache_dir: Path | None = None
     live_home: Path | None = None
     code_revision: str | None = None
+    matched_k: int = 10
 
 
-def _sample_digest(qids: Sequence[str]) -> str:
-    return sha256_text(canonical_json(list(qids)))
-
-
-def _default_temp_root() -> Path:
+def default_temp_root() -> Path:
     value = os.environ.get("MNEMOSEED_BENCH_TEMP", "").strip()
     if value:
         return Path(value)
     return Path(tempfile.gettempdir()) / "mnemoseed-benchmarks" / "temp"
 
 
-def _default_cache_root() -> Path:
+def default_cache_root() -> Path:
     value = os.environ.get("MNEMOSEED_BENCH_CACHE", "").strip()
     if value:
         return Path(value)
     return Path(tempfile.gettempdir()) / "mnemoseed-benchmarks"
 
 
-def _resolve_model_cache(request: RunRequest) -> Path:
+def resolve_model_cache(request: RunRequest) -> Path:
     if request.model_cache_dir is not None:
         return Path(request.model_cache_dir)
     value = os.environ.get("MNEMOSEED_BENCH_MODEL_CACHE", "").strip()
@@ -110,67 +105,6 @@ def _validate_request(request: RunRequest) -> None:
         raise BenchmarkError("limit must be a positive integer")
     if request.code_revision is not None and not request.code_revision.strip():
         raise BenchmarkError("code_revision must be non-empty when provided")
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise BenchmarkError(f"cannot read output journal: {exc}") from exc
-    records: list[dict[str, Any]] = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            decoded = json.loads(line)
-        except ValueError as exc:
-            raise BenchmarkError(f"invalid output journal line {line_number}: {exc}") from exc
-        if not isinstance(decoded, dict):
-            raise BenchmarkError(f"invalid output journal line {line_number}: object required")
-        records.append(decoded)
-    return records
-
-
-def _append_line(handle: Any, document: Mapping[str, Any]) -> None:
-    handle.write(canonical_json(dict(document)) + "\n")
-    handle.flush()
-
-
-def _resume_items(
-    path: Path,
-    *,
-    config_digest: str,
-    selected_qids: Sequence[str],
-) -> dict[str, dict[str, Any]]:
-    if not path.exists() or path.stat().st_size == 0:
-        return {}
-    records = _read_jsonl(path)
-    selected = frozenset(selected_qids)
-    resumed: dict[str, dict[str, Any]] = {}
-    for line_number, record in enumerate(records, start=1):
-        if record.get("record") == "item":
-            digest = record.get("config_digest")
-            if not isinstance(digest, str):
-                raise BenchmarkError(f"invalid item journal line {line_number}: missing config_digest")
-            if digest != config_digest:
-                raise BenchmarkError("resume config mismatch: item journal belongs to another config")
-            item = record.get("item")
-            if not isinstance(item, dict):
-                raise BenchmarkError(f"invalid item journal line {line_number}: missing item")
-            qid = item.get("qid")
-            if isinstance(qid, str) and qid in selected:
-                resumed[qid] = item
-        elif record.get("schema") == schema.RESULT_SCHEMA:
-            digest = record.get("config_digest")
-            if digest != config_digest:
-                raise BenchmarkError("resume config mismatch: result journal belongs to another config")
-        else:
-            raise BenchmarkError(f"invalid output journal line {line_number}: unknown record")
-    return resumed
-
-
-def _embedding_identity_dict(identity: EmbedderIdentity) -> dict[str, Any]:
-    return identity.to_dict()
 
 
 def _retrieval_params(identity: EmbedderIdentity) -> dict[str, Any]:
@@ -209,7 +143,7 @@ def _config_digest(
         "split_sha256": split_sha256,
         "code_revision": code_revision,
         "embedder_model_version": identity.embedder_model_version,
-        "embedding_identity": _embedding_identity_dict(identity),
+        "embedding_identity": envelope.embedding_identity_dict(identity),
         "fusion_weights_digest": None,
         "retrieval_params": dict(retrieval_params),
         "reference_protocol": longmemeval.REFERENCE_PROTOCOL,
@@ -218,39 +152,6 @@ def _config_digest(
         "harness_version": schema.HARNESS_VERSION,
     }
     return sha256_text(canonical_json(payload))
-
-
-def _mean(values: Sequence[float]) -> float | None:
-    if not values:
-        return None
-    return sum(values) / len(values)
-
-
-def _cell(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    count = len(items)
-    cell: dict[str, Any] = {
-        "n": count,
-        "empty_response_rate": (sum(1 for item in items if not item["served_ids"]) / count if count else 0.0),
-        "floor_dropped": 0,
-    }
-    for metric_name in DEFAULT_METRICS:
-        if count == 0:
-            cell[metric_name] = None
-        else:
-            cell[metric_name] = _mean([float(item["metrics"][metric_name]) for item in items])
-    return cell
-
-
-def _aggregates(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    by_type: dict[str, list[Mapping[str, Any]]] = {}
-    for item in items:
-        by_type.setdefault(str(item["question_type"]), []).append(item)
-    per_type = {question_type: _cell(group) for question_type, group in sorted(by_type.items())}
-    return {
-        "overall": _cell(items),
-        "per_type": per_type,
-        "per_category": {},
-    }
 
 
 def _item_from_retrieval(
@@ -275,69 +176,9 @@ def _item_from_retrieval(
         "dropped_sessions": retrieval.dropped_sessions,
         "latency_ms": latency_ms,
         "judge": None,
-    }
-
-
-def _build_result(
-    *,
-    request: RunRequest,
-    run_id: str,
-    dataset_id: str,
-    dataset_revision: str,
-    dataset_sha256: str,
-    license_name: str,
-    split_sha256: str,
-    config_digest: str,
-    identity: EmbedderIdentity,
-    retrieval_params: Mapping[str, Any],
-    sample_digest: str,
-    items: list[dict[str, Any]],
-    cache_stats: Mapping[str, Any],
-    latency_ms: float,
-    rss_mb: float | None,
-    cost_rows: list[dict[str, Any]],
-    status: str,
-    code_revision: str,
-) -> dict[str, Any]:
-    return {
-        "schema": schema.RESULT_SCHEMA,
-        "run_id": run_id,
-        "timestamp": telemetry.utc_now_iso(),
-        "benchmark": request.benchmark,
-        "dataset": dataset_id,
-        "dataset_revision": dataset_revision,
-        "dataset_sha256": dataset_sha256,
-        "license": license_name,
-        "split": request.split,
-        "split_sha256": split_sha256,
-        "mode": request.mode,
-        "arm": request.arm,
-        "code_revision": code_revision,
-        "harness_version": schema.HARNESS_VERSION,
-        "status": status,
-        "config_digest": config_digest,
-        "embedder_model_version": identity.embedder_model_version,
-        "fusion_weights_digest": None,
-        "retrieval_params": dict(retrieval_params),
-        "embedding_identity": _embedding_identity_dict(identity),
-        "reference_protocol": longmemeval.REFERENCE_PROTOCOL,
-        "reference_embedder": longmemeval.REFERENCE_EMBEDDER,
-        "now_basis": NOW_BASIS_R1,
-        "answerer_model": None,
-        "judge_model": None,
-        "prompt_version": None,
-        "cache_stats": dict(cache_stats),
-        "latency_ms": latency_ms,
-        "rss_mb": rss_mb,
-        "limit": request.limit,
-        "sample_digest": sample_digest,
-        "non_claimable": request.limit is not None or status == "partial",
-        "n": len(items),
-        "aggregates": _aggregates(items),
-        "items": items,
-        "determinism_digest": schema.determinism_digest(items),
-        "determinism_restores": None,
-        "cost_model": cost_rows,
+        "tokens_used": None,
+        "floor_dropped": 0,
+        "returned_count": len(retrieval.served_ids),
     }
 
 
@@ -350,11 +191,11 @@ def run_retrieval(
     _validate_request(request)
     provider = product_provider if embedder_provider is None else embedder_provider
     live_home = request.live_home if request.live_home is not None else default_live_home()
-    temp_root = request.temp_root if request.temp_root is not None else _default_temp_root()
+    temp_root = request.temp_root if request.temp_root is not None else default_temp_root()
     cache_root = (
-        Path(request.cache_dir) if request.cache_dir is not None else _default_cache_root() / "embeddings"
+        Path(request.cache_dir) if request.cache_dir is not None else default_cache_root() / "embeddings"
     )
-    model_cache = _resolve_model_cache(request)
+    model_cache = resolve_model_cache(request)
     out_path = Path(request.out_path)
     manifest_path = Path(request.manifest_path)
     dataset_path = Path(request.dataset_path)
@@ -376,7 +217,7 @@ def run_retrieval(
         raise DatasetError(f"split {request.split} selects no questions")
     entries_by_qid = {entry.qid: entry for entry in entries}
     selected_entries = [entries_by_qid[qid] for qid in selected_qids]
-    sample_digest = _sample_digest(selected_qids)
+    sample_digest = journal.sample_digest(selected_qids)
     validate_bench_temp_root(temp_root, live_home=live_home)
     validate_bench_temp_root(cache_root, live_home=live_home)
     revision = verified.pin.revision
@@ -416,7 +257,7 @@ def run_retrieval(
             code_revision=code_revision,
         )
         resumed = (
-            _resume_items(out_path, config_digest=config_digest, selected_qids=selected_qids)
+            journal.resume_items(out_path, config_digest=config_digest, selected_qids=selected_qids)
             if request.resume
             else {}
         )
@@ -438,7 +279,7 @@ def run_retrieval(
                     item = _item_from_retrieval(entry, retrieval, latency_ms)
                     items.append(item)
                     new_latencies.append(latency_ms)
-                    _append_line(
+                    journal.append_line(
                         handle,
                         {
                             "record": "item",
@@ -458,7 +299,7 @@ def run_retrieval(
                 warm_r1_ms=sum(new_latencies),
                 warm_items=len(new_latencies),
             )
-            result = _build_result(
+            result = envelope.build_result(
                 request=request,
                 run_id=run_id,
                 dataset_id=verified.pin.dataset_id,
@@ -469,6 +310,7 @@ def run_retrieval(
                 config_digest=config_digest,
                 identity=identity,
                 retrieval_params=retrieval_params,
+                now_basis=NOW_BASIS_R1,
                 sample_digest=sample_digest,
                 items=items,
                 cache_stats=cache_stats,
@@ -479,7 +321,7 @@ def run_retrieval(
                 code_revision=code_revision,
             )
             schema.validate_result(result)
-            _append_line(handle, result)
+            journal.append_line(handle, result)
         if failure is not None:
             raise BenchmarkError(f"run incomplete: {failure}") from failure
         return result

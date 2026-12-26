@@ -73,6 +73,9 @@ _ITEM_KEYS = frozenset(
         "dropped_sessions",
         "latency_ms",
         "judge",
+        "tokens_used",
+        "floor_dropped",
+        "returned_count",
     }
 )
 _IDENTITY_KEYS = frozenset(
@@ -88,8 +91,19 @@ _IDENTITY_KEYS = frozenset(
     }
 )
 _AGGREGATE_KEYS = frozenset({"overall", "per_type", "per_category"})
-_CELL_KEYS = frozenset({"n", "empty_response_rate", "floor_dropped", *DEFAULT_METRICS})
+_CELL_KEYS = frozenset(
+    {
+        "n",
+        "empty_response_rate",
+        "floor_dropped",
+        "tokens_used",
+        "returned_count_mean",
+        *DEFAULT_METRICS,
+    }
+)
 _COST_ROW_KEYS = frozenset({"phase", "status", "elapsed_ms", "detail"})
+_RESTORE_KEYS = frozenset({"restore", "digest", "state_digest"})
+_TWO_RESTORE_ARMS = frozenset({"r2-default", "r2-matched-k"})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -190,6 +204,12 @@ def _validate_cell(cell: object, label: str) -> None:
     dropped = cell.get("floor_dropped")
     if not _is_int(dropped) or dropped < 0:
         _fail(f"{label}.floor_dropped must be a non-negative integer")
+    tokens = cell.get("tokens_used")
+    if tokens is not None and (not _is_int(tokens) or tokens < 0):
+        _fail(f"{label}.tokens_used must be null or a non-negative integer")
+    returned_mean = cell.get("returned_count_mean")
+    if not _is_number(returned_mean) or returned_mean < 0.0:
+        _fail(f"{label}.returned_count_mean must be a non-negative number")
     for metric_name in DEFAULT_METRICS:
         value = cell.get(metric_name)
         if count == 0:
@@ -242,6 +262,15 @@ def _validate_item(item: object, index: int) -> None:
     latency = item.get("latency_ms")
     if not _is_number(latency) or latency < 0.0:
         _fail(f"{label}.latency_ms must be a non-negative number")
+    tokens = item.get("tokens_used")
+    if tokens is not None and (not _is_int(tokens) or tokens < 0):
+        _fail(f"{label}.tokens_used must be null or a non-negative integer")
+    floor_dropped = item.get("floor_dropped")
+    if not _is_int(floor_dropped) or floor_dropped < 0:
+        _fail(f"{label}.floor_dropped must be a non-negative integer")
+    returned = item.get("returned_count")
+    if not _is_int(returned) or returned < 0 or returned != len(item["served_ids"]):
+        _fail(f"{label}.returned_count must equal the served id count")
     judge = item.get("judge")
     if judge is not None and not isinstance(judge, dict):
         _fail(f"{label}.judge must be null or an object")
@@ -259,6 +288,30 @@ def _validate_identity(identity: object) -> None:
         _fail("embedding_identity.max_length must be a positive integer")
     if not isinstance(identity.get("task_prefix"), str):
         _fail("embedding_identity.task_prefix must be a string")
+
+
+def _validate_determinism_restores(restores: object, expected: str) -> None:
+    if restores is None:
+        return
+    if not isinstance(restores, list):
+        _fail("determinism_restores must be null or a list")
+    seen: set[int] = set()
+    for index, entry in enumerate(restores):
+        label = f"determinism_restores[{index}]"
+        if not isinstance(entry, dict) or set(entry) != _RESTORE_KEYS:
+            _fail(f"{label} keys mismatch")
+        number = entry.get("restore")
+        if not _is_int(number) or number < 1:
+            _fail(f"{label}.restore must be a positive integer")
+        if number in seen:
+            _fail(f"{label}.restore must be unique")
+        seen.add(number)
+        if not _is_sha(entry.get("digest")):
+            _fail(f"{label}.digest must be a lowercase sha256")
+        if entry["digest"] != expected:
+            _fail(f"{label}.digest must equal determinism_digest")
+        if not _is_sha(entry.get("state_digest")):
+            _fail(f"{label}.state_digest must be a lowercase sha256")
 
 
 def _validate_cost_model(rows: object) -> None:
@@ -359,8 +412,10 @@ def validate_result(document: object) -> None:
     if document.get("determinism_digest") != determinism_digest(items):
         _fail("determinism digest mismatch")
     restores = document.get("determinism_restores")
-    if restores is not None and not isinstance(restores, list):
-        _fail("determinism_restores must be null or a list")
+    _validate_determinism_restores(restores, str(document["determinism_digest"]))
+    if document.get("arm") in _TWO_RESTORE_ARMS and document.get("status") == "complete":
+        if restores is None or len(restores) != 2:
+            _fail("complete product-arm runs require two determinism restores")
     _validate_cost_model(document.get("cost_model"))
 
 
