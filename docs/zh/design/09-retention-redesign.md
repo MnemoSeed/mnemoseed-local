@@ -144,6 +144,8 @@ flowchart LR
 
 **实现批落地记录（2026-08-24；QA 修正轮由路线 (a) 改判 (b)）**：采用**路线 (b)**——元数据视图增补 `explicit_pin` 布尔位（`ChunkStamp.metadata_filter_view()`），LanceDB 驱动物化同名列（存量行为 NULL，pin 过滤子句回落 `provenance.source` 判类，NULL 永不改类籍）；`ChunkFilter.pin_min_decay` 使预过滤自身表达两带准入：主地板以下必须"显式钉住 ∧ 权重 ≥ 救援地板"才进向量轨 top-K 窗口——淡出的非钉住 chunk 从此在存储层即被排除，不再消耗窗口名额（路线 (a) 的"多捞有界、top-K 截断限界"论断对普通 chunk 不再成立，已废）；"钉住类 ∧ 线索达标"联合事后判定保留为纵深防御（候选携带 rescued 旗标直通强化通路）。阈值经新增的 `eval rescue` 标定臂 ACCEPTED：rescue_floor = 0.15、cue_min = 0.20（见 §7 第 3 条），常量在 `config.py` 的 `[recall]` 段。
 
+**修订补注（PRD-593 S2，2026-12-26）**：以上两带预过滤与救援带语义保留在配置与主动/默认召回路径；**显式召回面**（`MemoryService.recall`/`explain`，含 `session_id=None`）改用产品侧单一工厂 `HybridRetriever.explicit_filter(profile_id) -> ChunkFilter(profile_id=…, consolidated=None)`：无衰减地板、无 `consolidated` 过滤，衰减只作融合排序项，保留 `min_similarity=0.45` 底线；救援带在显式召回面因无主地板而自然空转（`rescued` 恒 false）。显式召回面服务的低衰减 chunk 在 `Reinforcer` 中刷新基线并按 `bonus` 回弹；主动召回面与 T3 路径保留 0.4 floor 守卫（表内后续救援带状态描述以主动面为准）。`eval rescue` 标定臂驱动 `/memory/recall` 的端到端条 bar 属于旧显式救援面口径，S2 后救援准入由主动/默认召回路径测试覆盖，标定矩阵数学本身不变。
+
 ### 3.6 索引残迹
 
 跌破救援地板的钉住类条目在召回面保留一行残迹：
@@ -182,7 +184,7 @@ stateDiagram-v2
 | 慢衰减钉住长期占据 top-K 与预算 | 有意为之：用户显式声明的记忆理应优先浮现 | 不缓解；预算尾裁 + dropped_count 自报保可见性 |
 | 晚年钉住先穿焦点地板、后穿候选地板的不对称窗 | T2 自动注入的焦点门槛（auto_recall_focal_floor，默认镜像 0.4，design/03 §3.5）与救援准入解耦后，出现"MCP 显式召回得回、自动注入不见"的窗口 | 如实记录为本设计的有意不对称；是否给注入面配残迹 = 开放问题 2 |
 | 预过滤放宽多捞候选 | 路线 (b) 后仅钉住类的救援带行可多捞：增量 ≤ 带宽 × 存量钉住数，与普通 chunk 数量无关 | top-K 截断限界；评测臂盯召回质量与延迟 |
-| 钉住 ∧ 已合并（dream merge 打 consolidated 标）的交互 | 双语义正交叠加：向量轨 `consolidated=False` 预过滤使该 chunk 退出召回面（证据角色保留，design/03 §4），衰减按钉住慢档 λ 再乘 consolidated 乘数（3×）叠速 | 如实记录，本设计不加特例；残迹扫描不查 consolidated 标——死区的已合并钉仍渲染一行钩子，可据此显式查询或重钉 |
+| 钉住 ∧ 已合并（dream merge 打 consolidated 标）的交互 | 双语义正交叠加：主动召回面（默认 vector track）的 `consolidated=False` 预过滤使该 chunk 不进入主动召回；显式召回面经 `explicit_filter` 不作此过滤，钉住 ∧ 已合并原件仍可显式召回（PRD-593 D2；衰减按钉住慢档 λ 再乘 consolidated 乘数 3× 叠速） | 如实记录，本设计不加特例；残迹扫描不查 consolidated 标——死区的已合并钉仍渲染一行钩子，可据此显式查询或重钉 |
 | 替换误伤（两个确属不同主题被判同主题） | 冲突阈未动、探针未动，风险面与现状一致 | 冲突子情形保留 needs_reconcile 而不静默覆盖；误替换可从 provenance 史找回原文 |
 
 ## 5. 范围护栏（绑定）与复开触发器

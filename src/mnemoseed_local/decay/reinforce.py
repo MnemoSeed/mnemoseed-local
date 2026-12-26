@@ -16,9 +16,11 @@ the baseline is the only way the ordering contract holds for the graph side.
 Guardrail (FR-4.3 ladder): a hit on an item whose decay_weight sits below the
 candidate floor still counts the usage but never rebounds — sunk memories are
 only resurrected by the explicit revival path, never by incidental recall hits.
-One deliberate contract revision (design/09 §3.2): a chunk that entered the
-pool through the cue-driven rescue band IS a real consumption event, so its
-hit rebounds like any above-floor hit.
+Two exceptions: a chunk that entered the pool through the cue-driven rescue
+band IS a real consumption event, and a chunk served on the explicit recall
+surface is a real user-requested hit even when its weight sits below the floor,
+so both rebound like any above-floor hit. Active-surface and T3 hits keep the
+floor guard.
 
 The rebound step is ``min(1.0, decay_weight + reinforcement_bonus)`` with a
 small constant bonus (see ``ReinforceConfig.bonus``). The spacing-effect
@@ -38,6 +40,7 @@ from mnemoseed_local.decay.model import chunk_baseline
 from mnemoseed_local.schema.graph import GraphNode
 from mnemoseed_local.schema.stamp import ChunkStamp, ProvenanceEvent
 from mnemoseed_local.storage.factory import Stores
+from mnemoseed_local.storage.ports import RecallSurface
 from mnemoseed_local.storage.score_store import ScoreUpdate
 
 __all__ = ["ReinforceConfig", "Reinforcer"]
@@ -95,6 +98,7 @@ class Reinforcer:
         *,
         rescued_chunk_ids: Sequence[str] = (),
         stamps: Mapping[str, ChunkStamp] | None = None,
+        surface: RecallSurface = RecallSurface.ACTIVE,
     ) -> None:
         """Consume one batch of retrieval usage events.
 
@@ -102,20 +106,21 @@ class Reinforcer:
         (vector track), ``node_ids`` the graph entries (graph track). Each live
         item above the floor gets its baseline refreshed and its weight
         rebounded; below-floor items only count their usage — except chunks
-        named in ``rescued_chunk_ids`` (design/09 §3.2): a cue-rescued hit is a
-        real consumption event, so the below-floor pin gets the same rebound.
-        ``stamps`` carries recall-time ChunkStamps keyed by id; an id present
-        there skips the per-id ``get_chunk`` point read (measured ~500 ms each
-        on the real corpus, eval/2026-11-28T04-18-07Z). Recall-time weights
-        coalesce rapid repeat hits inside one drain window: two hits on a 0.5
-        chunk rebound once to 0.6 where the old re-read path stepped 0.6 then
-        0.7 — bounded by one bonus step per coalesced pair (the spacing-effect
-        cooldown at reinforce.py:24-28, deliberately unimplemented, is thereby
+        named in ``rescued_chunk_ids`` (design/09 §3.2) and chunks served on
+        ``RecallSurface.EXPLICIT``: both are real consumption events and get
+        the same rebound. ``stamps`` carries recall-time ChunkStamps keyed by
+        id; an id present there skips the per-id ``get_chunk`` point read
+        (measured ~500 ms each on the real corpus,
+        eval/2026-11-28T04-18-07Z). Recall-time weights coalesce rapid repeat
+        hits inside one drain window: two hits on a 0.5 chunk rebound once to
+        0.6 where the old re-read path stepped 0.6 then 0.7 — bounded by one
+        bonus step per coalesced pair (the spacing-effect cooldown at
+        reinforce.py:24-28, deliberately unimplemented, is thereby
         approximated at drain-window scale).
         """
         now = self._clock()
         rescued = frozenset(rescued_chunk_ids)
-        self._record_chunk_hits(chunk_ids, now, rescued, stamps or {})
+        self._record_chunk_hits(chunk_ids, now, rescued, stamps or {}, surface)
         self._record_node_hits(node_ids, now)
 
     def _record_chunk_hits(
@@ -124,7 +129,9 @@ class Reinforcer:
         now: float,
         rescued: frozenset[str],
         stamps: Mapping[str, ChunkStamp],
+        surface: RecallSurface,
     ) -> None:
+        explicit = surface is RecallSurface.EXPLICIT
         updates: list[ScoreUpdate] = []
         for chunk_id in chunk_ids:
             chunk = stamps.get(chunk_id)
@@ -132,15 +139,17 @@ class Reinforcer:
                 chunk = self._stores.vector.get_chunk(chunk_id)
             if chunk is None:
                 continue
-            updates.append(self._chunk_update(chunk, chunk_id in rescued, now))
+            updates.append(self._chunk_update(chunk, chunk_id in rescued, now, explicit=explicit))
         # One score-store transaction for the whole recall: the rebound and the
         # usage accounting of every hit land together or not at all.
         if updates:
             self._stores.scores.apply(updates)
 
-    def _chunk_update(self, chunk: ChunkStamp, rescued: bool, now: float) -> ScoreUpdate:
+    def _chunk_update(
+        self, chunk: ChunkStamp, rescued: bool, now: float, *, explicit: bool = False
+    ) -> ScoreUpdate:
         """The hit's score write: usage always counts, the rebound is gated."""
-        if chunk.decay_weight >= self._config.min_decay or rescued:
+        if explicit or chunk.decay_weight >= self._config.min_decay or rescued:
             rebound = min(1.0, chunk.decay_weight + self._config.bonus)
             baseline = now
         else:

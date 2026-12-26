@@ -45,17 +45,18 @@ either; it falls through to the gate buckets, because the hybrid admits a
 rescued pin past the floor.
 
 Gate buckets read the target's live facts through the store's ScoreReader
-overlay before the wire recall: static admission for the consolidation gate,
-then the hybrid decay bands with the pin rescue cue for the decay gate, using
-the live retriever configuration. Gate-relaxed windows repeat the same depth
-measurements with a profile-only filter, separating a target excluded by a gate
-from one outside the ANN window.
+overlay before the wire recall: static admission and the score bands come from
+the product explicit filter factory the explicit recall surface shares. On the
+profile-only explicit filter no admission gate excludes the target, so the
+facts are still recorded while the gate buckets stay empty. Gate-relaxed
+windows repeat the same depth measurements with a profile-only filter,
+separating a target excluded by a gate from one outside the ANN window.
 
 The probe plan is the baseline's own (same seed, 30 paraphrase + 30 exact from
 the stratified order); the disjoint family is planned for the invariant checks
 but never run. Pool membership comes from direct ANN searches with the query's
-own embedding and the store filter the hybrid's vector track passes; the served
-set comes from the wire recall. The daemon boots against the copy on a spare
+own embedding and the store filter the product explicit recall surface passes;
+the served set comes from the wire recall. The daemon boots against the copy on a spare
 loopback port, never port 7788 and never the installed runtime.
 
 The copy is measured once: the run records a fingerprint of the copy's writable
@@ -194,8 +195,8 @@ _DISCLOSURES: tuple[str, ...] = (
     "the daemon boots against the copy on a spare loopback port; port 7788 and the installed "
     "runtime are never touched.",
     "pool membership is measured by direct ANN searches on the query's own embedding and the "
-    "store filter the hybrid's vector track passes; the operative window is the hybrid's "
-    "vector_top_k and the deeper windows are diagnostic, not a proposed setting.",
+    "store filter the product explicit recall surface passes; the operative window is the "
+    "hybrid's vector_top_k and the deeper windows are diagnostic, not a proposed setting.",
     "the recorded source score is the store hit similarity, not a fused multi-track score: it "
     "is the value the hybrid's floor compares against min_similarity.",
     "a pool-missing source carries no score: its similarity is bounded above by the last "
@@ -209,7 +210,7 @@ _DISCLOSURES: tuple[str, ...] = (
     "the embedder identity is read before and after the run, because a downloaded cache is "
     "materialized at first embed; a cache that differs between the two reads is flagged.",
     "target facts are read through the store's ScoreReader overlay before the wire recall and "
-    "the gate bands come from the live retriever configuration, not a default copy.",
+    "the gate bands come from the live retriever's explicit filter factory, not a default copy.",
     "gate-relaxed window membership repeats the depth measurements with a profile-only filter, "
     "separating a gate-excluded target from one truly outside the ANN window.",
 )
@@ -494,11 +495,11 @@ def _staging_after_run(staging: Mapping[str, Any], home: Path) -> dict[str, Any]
 # ---------------------------------------------------------------- funnel
 
 
-def _store_filter(config: HybridConfig) -> ChunkFilter:
-    """The store filter the hybrid's vector track passes to the ANN search."""
+def _store_filter(retriever: Any) -> ChunkFilter:
+    """The store filter the product explicit recall surface passes to the ANN search."""
     from mnemoseed_local.eval.realcorpus_recall.neutral_app import _product_filter
 
-    return _product_filter(_PROFILE_ID, config)
+    return _product_filter(_PROFILE_ID, retriever)
 
 
 def _probe_window(config: HybridConfig) -> int:
@@ -516,6 +517,16 @@ def _live_hybrid_config(rig: SweepRig) -> HybridConfig:
     return config
 
 
+def _live_retriever(rig: SweepRig) -> Any:
+    """The booted retriever whose explicit filter the funnel shares; a rig
+    without one is refused."""
+    memory = getattr(getattr(rig, "state", None), "memory", None)
+    retriever = getattr(memory, "retriever", None)
+    if retriever is None or not callable(getattr(retriever, "explicit_filter", None)):
+        raise InvalidRun("legacy funnel: the booted retriever exposes no explicit filter")
+    return retriever
+
+
 def _live_assembler_config(rig: SweepRig) -> AssembleConfig:
     """The booted assembler's own config; a rig without one is refused."""
     memory = getattr(getattr(rig, "state", None), "memory", None)
@@ -530,10 +541,12 @@ def _target_gate_facts(rig: SweepRig, config: HybridConfig, probe: Probe, source
     """The target's live gate facts, reusing the shared admission semantics."""
     from mnemoseed_local.eval.realcorpus_recall.neutral_app import _target_gate
 
+    retriever = _live_retriever(rig)
     resolved = _target_gate(
         memory=rig.state.memory,
         stores=rig.state.stores,
         hybrid=config,
+        retriever=retriever,
         profile_id=_PROFILE_ID,
         query=probe.query,
         family_ids=(source_id,),
@@ -765,6 +778,7 @@ def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
     if source_id is None:
         raise RuntimeError(f"probe {probe.probe_id} carries no source chunk")
     live_config = _live_hybrid_config(rig)
+    retriever = _live_retriever(rig)
     assembler = _live_assembler_config(rig)
     gate = _target_gate_facts(rig, live_config, probe, source_id)
     memory = _recall(rig, probe.query)
@@ -776,7 +790,7 @@ def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
     window = _probe_window(live_config)
     store = cast(LanceDbEmbeddedStore, rig.state.stores.vector)
     embedding = rig.state.stores.embed.embed(probe.query)
-    store_filter = _store_filter(live_config)
+    store_filter = _store_filter(retriever)
     relaxed_filter = ChunkFilter(profile_id=_PROFILE_ID)
 
     depths, source_score = _measure_depths(store, embedding, store_filter, source_id, window)
@@ -1162,7 +1176,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
             "window": windows["window"],
             "window_source": windows["window_source"],
             "relaxed_window": "profile-only filter at the same depth multipliers",
-            "gate_facts": "ScoreReader target facts read before recall; live retriever gate bands",
+            "gate_facts": "ScoreReader target facts read before recall; live retriever explicit filter",
             "config_source": "live retriever and assembler config",
             "wire_pool": "per-probe wire_pool_size (the post-floor fused pool, not the ann width)",
             "floor": config.min_similarity,

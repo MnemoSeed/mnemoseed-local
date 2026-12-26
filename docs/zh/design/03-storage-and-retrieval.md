@@ -183,7 +183,7 @@ flowchart LR
 
 ### 3.4 hybrid 双轨检索（`retrieve/hybrid.py`）
 
-- **向量轨**：query 过 Embedder 后 `search`；`ChunkFilter` 带 `min_decay=0.4`、实体过滤（仅当驱动声明 `vector.metadata_filter`）、`entities_allow_missing=True`（**缺实体标注是"无证据"而非矛盾**，D2）、**`consolidated=False`**（PRD-A2.5 任务 T2：合并后的 chunk 是事实的证据场景，不再是新鲜检索面），top 20。
+- **向量轨**：query 过 Embedder 后 `search`；**显式召回面**（`MemoryService.recall`/`explain`，含 `session_id=None`）经产品侧单一工厂 `HybridRetriever.explicit_filter(profile_id)` 构造 `ChunkFilter(profile_id=…, consolidated=None)`——无衰减地板、无合并准入过滤：衰减只留在融合分里作排序项（`γ·decay_weight`），`min_similarity=0.45` 底线保留，合并原件保持可召回；**主动召回面**（默认 surface）仍用 `min_decay=0.4`、救援带 `pin_min_decay`、`consolidated=False` 与 `entities_allow_missing=True`（**缺实体标注是"无证据"而非矛盾**，D2），top 20。合并事实节点与其 verbatim 原件可在显式召回面同时被服务，不做跨 kind 去重；`consolidated` 不作额外排名项或 tie-break（PRD-593 D2）。
 - **图轨**：`list_nodes(NodeFilter(entities))` 取种子（种子不做 decay 过滤，让"只能经由一条已衰减事实可达的永不衰减约束"仍能浮现），再 2-hop `traverse`，候选池在 `min_decay=0.4` 地板处截断、按 decay 降序取前 20；1 跳度中心度饱和于 8。
 - **融合**：`score = α·semantic + β·cue_overlap + γ·decay_weight + δ·graph_centrality`，默认 α=1.0 / β=1.0 / γ=0.8 / δ=0.5；β 内部 entity 0.6 / tool 0.25 / context 0.15。每分量归一到 [0,1]，权重表达相对重要性、不必和为一。**ε·共现项当前未启用**（端口暴露不出廉价边读，`breakdown.cooccurrence` 恒 0.0，`HybridRecall.cooccurrence_term=False` 自报缺失）。
 - **弱线索纪律**：host/project/time_bucket 只进 β 的 context 分量，永不过滤候选（`hybrid.py:33-40`）。实体重叠比较 casefold；向量轨的存储级元数据预过滤按原样实体匹配，故"唯一实体匹配是大写差异"的 chunk 可能在计分前被切掉——已注明（`hybrid.py:39-40`）。
@@ -199,7 +199,7 @@ flowchart LR
 ### 3.6 decay 引擎（`decay/{model,reinforce,sweeper}.py`）
 
 - **曲线**：`decay_weight = confidence × exp(−λ × days_since_last_reinforced)`，钳制 [0,1]；λ 分层（`config.py:163-180`）：fact 类 0.01（半衰期≈69 天，USER/HABIT/DECISION/PROJECT/TOOL/SKILL_SEQUENCE/CONSTRAINT）、preference 类 0.005（≈139 天，PREFERENCE/ANIMA）、episode 类 0.03（≈23 天，EPISODE/INTENTION）、chunk 伪类型 0.03。`consolidated` 的 chunk 按 `CONSOLIDATED_LAMBDA_MULTIPLIER=3.0`（`model.py:48`）倍率衰减——gist 进图后，verbatim 证据场景快速淡出。**分层 λ 的真实值以 `config.py` 为准**（`decay.lambda_per_type` 注册键可热改，未列条目回落设计默认）。
-- **reinforce**：命中即事件——`min(1.0, w + 0.1)` 回弹 + 刷新 `last_reinforced`（`REINFORCE_BONUS=0.1`，与 capture 侧 stamper 的 Hebbian 回弹同一步进）；门槛 0.4 以下只计 usage 不回弹（FR-4.3）。图侧因批量端口带不了 `last_reinforced`，走全节点 upsert（`reinforce.py:122-147`）。
+- **reinforce**：命中即事件——`min(1.0, w + 0.1)` 回弹 + 刷新 `last_reinforced`（`REINFORCE_BONUS=0.1`，与 capture 侧 stamper 的 Hebbian 回弹同一步进）；门槛 0.4 以下只计 usage 不回弹（FR-4.3），但救援带命中与显式召回面服务的低衰减 chunk 例外：显式面命中（含低于 0.4 的 chunk）同样刷新基线并按 `bonus` 回弹，主动召回面与 T3 路径保留既有 floor 守卫。图侧因批量端口带不了 `last_reinforced`，走全节点 upsert（`reinforce.py:122-147`）。
 - **sweep**：趋势——只降不升、单调 min、`min_apply_delta=0.01` 亚阈跳过；`never_decay` 显式排除、reinforced 于本间隔内的项跳过（事件的价值立住）；每 profile 游标持久化于 meta 配置（`__decay__cursor`，刻意避开 configwrite 注册表）使崩溃后重扫幂等；每 profile 一条 `decay_sweep` 审计。
 - **soft fading 生命周期（sunk/frozen/archived）未实施**：本仓只有候选地板 0.4 + 门槛下不回弹的护栏，没有主仓设计里的 sunk/frozen/archived 状态阈值。如实记录为"未实施（main repo 设计有）"。
 
@@ -214,7 +214,7 @@ flowchart LR
 
 ## 4. 红线与诚实边界
 
-1. **合并后 chunk 退出搜索面，且双表示绝不重复命中**：主检索轨与 Freshness 探针都过滤 `consolidated=false`（PRD-A2.5 T2 + mvp-design §4.4）；检索面 = 合并产物 graph nodes + 未合并 verbatim chunks——MVP 阶段记忆一定可找回（verbatim 原文保留为证据链，可经 provenance 追溯取回，不进向量召回）。
+1. **合并后原件保持可召回，双表示不做跨 kind 去重**：显式召回面经 `explicit_filter` 不再以 `consolidated` 或衰减做准入门（衰减仍参与融合排序），合并事实节点与其 verbatim 原件可在显式召回面同时被服务，不做跨 kind 去重，`consolidated` 也不作额外排名项或 tie-break（PRD-593 D2）；主动召回面（默认 vector track）与 Freshness 探针仍过滤 `consolidated=false`。检索面 = 合并产物 graph nodes + verbatim chunks（原文保留为证据链，可经 provenance 追溯或显式召回取回）。
 2. **isolated 图实例必需，缺失即报错，绝不静默丢**：init 模板默认写入 `[storage.graph.instances.isolated]`（`config.py:717-719`）；启动/doctor/merge 三处硬检查。
 3. **能力缺失无静默路径**：HARD 拒启、DEGRADE 告警，`dropped_count` 与 coverage 自报让"丢了多少、搜了什么"永远可见。
 4. **冲突对子不静默拆散**；只有一边进池/整组装不下时以显式 `conflict_omitted` 标记呈现并计入丢弃。

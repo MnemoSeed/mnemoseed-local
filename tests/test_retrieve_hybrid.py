@@ -31,7 +31,7 @@ from mnemoseed_local.schema.stamp import EXPLICIT_PIN_SOURCE, ChunkStamp, Cognit
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.drivers.sqlite_graph import SqliteGraphDriver
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
-from mnemoseed_local.storage.ports import ChunkFilter
+from mnemoseed_local.storage.ports import ChunkFilter, RecallSurface
 from mnemoseed_local.storage.registry import GRAPH_DRIVERS, VECTOR_DRIVERS, register
 from mnemoseed_local.storage.score_store import ScoreStore
 
@@ -245,6 +245,44 @@ def _recall_at_floor(
     )
 
 
+def _recall_explicit(
+    stack: _Stack,
+    text: str,
+    cues: ExtractedCues,
+    config: HybridConfig | None = None,
+    *,
+    now: float | None = None,
+) -> HybridRecall:
+    effective = replace(config if config is not None else HybridConfig(), min_similarity=-1e9)
+    return stack.retrievers.build(effective).recall(
+        text,
+        cues,
+        profile_id=_PROFILE,
+        vector_store=stack.vector,
+        graph_store=stack.graph,
+        embedder=stack.embed,
+        now=now,
+        surface=RecallSurface.EXPLICIT,
+    )
+
+
+def _recall_explicit_at_floor(
+    stack: _Stack,
+    text: str,
+    cues: ExtractedCues,
+    config: HybridConfig | None = None,
+) -> HybridRecall:
+    return stack.retrievers.build(config if config is not None else HybridConfig()).recall(
+        text,
+        cues,
+        profile_id=_PROFILE,
+        vector_store=stack.vector,
+        graph_store=stack.graph,
+        embedder=stack.embed,
+        surface=RecallSurface.EXPLICIT,
+    )
+
+
 def _chunk_candidates(result: HybridRecall) -> list[Candidate]:
     return [c for c in result.candidates if c.kind == "chunk"]
 
@@ -301,12 +339,113 @@ def test_id_query_without_matching_cue_still_serves_chunk(stack) -> None:
 
 
 def test_vector_track_excludes_decay_below_floor(stack) -> None:
-    _write(stack, _chunk("c_high", "LanceDb loader", decay=0.9, entities=("LanceDb",)))
-    _write(stack, _chunk("c_low", "LanceDb loader", decay=0.2, entities=("LanceDb",)))
+    _write(stack, _chunk("c_high", "LanceDb loader high", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_low", "LanceDb loader low", decay=0.2, entities=("LanceDb",)))
     result = _recall(stack, "lancedb loader", _query_cues(("LanceDb",)))
     ids = {c.id for c in _chunk_candidates(result)}
     assert "c_high" in ids
     assert "c_low" not in ids
+
+
+def test_explicit_filter_is_profile_scope_only(stack) -> None:
+    """The explicit recall surface factory: profile scope, no decay band, no
+    consolidation admission filter."""
+    retriever = stack.retrievers.build()
+    explicit = retriever.explicit_filter(_PROFILE)
+    assert explicit == ChunkFilter(profile_id=_PROFILE, consolidated=None)
+    assert explicit.min_decay == 0.0
+    assert explicit.pin_min_decay is None
+    assert explicit.consolidated is None
+
+
+def test_explicit_surface_admits_low_decay_chunks(stack) -> None:
+    _write(stack, _chunk("c_high", "LanceDb loader high", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_low", "LanceDb loader low", decay=0.02, entities=("LanceDb",)))
+    result = _recall_explicit(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    ids = {c.id for c in _chunk_candidates(result)}
+    assert {"c_high", "c_low"} <= ids
+
+
+def test_explicit_surface_skips_decay_floor_rescue_judgment(stack) -> None:
+    """Below the main floor the explicit surface admits every candidate as a
+    normal hit: the rescue-band judgment is skipped and ``rescued`` stays
+    false, even for a pin that sits below the rescue floor."""
+    config = HybridConfig(rescue_min_decay=0.25, rescue_cue_min=0.3)
+    _write(
+        stack,
+        _chunk("pin", "LanceDb loader", decay=0.1, entities=("LanceDb",), source=EXPLICIT_PIN_SOURCE),
+    )
+    result = _recall_explicit(stack, "lancedb loader", _query_cues(("LanceDb",)), config=config)
+    by_id = {c.id: c for c in _chunk_candidates(result)}
+    assert "pin" in by_id
+    assert by_id["pin"].rescued is False
+    assert all(candidate.rescued is False for candidate in result.candidates)
+
+
+def test_explicit_surface_rescue_does_not_bypass_similarity_floor(stack) -> None:
+    config = HybridConfig(rescue_min_decay=0.25, rescue_cue_min=0.3)
+    _write(
+        stack,
+        _chunk(
+            "pin",
+            "unrelated topic number one",
+            decay=0.3,
+            entities=("LanceDb",),
+            source=EXPLICIT_PIN_SOURCE,
+        ),
+    )
+    result = _recall_explicit_at_floor(stack, "lancedb loader", _query_cues(("LanceDb",)), config)
+    assert _chunk_candidates(result) == []
+    assert result.floor_dropped == 1
+
+
+def test_explicit_surface_served_chunk_carries_no_rescued_flag(stack) -> None:
+    from types import SimpleNamespace
+
+    from mnemoseed_local.retrieve.assemble import Assembler, EntryFlag
+
+    class _Meta:
+        def pool_state(self, _profile_id: str) -> object:
+            return SimpleNamespace(watermark=None)
+
+    _write(
+        stack,
+        _chunk("pin", "LanceDb loader", decay=0.1, entities=("LanceDb",), source=EXPLICIT_PIN_SOURCE),
+    )
+    result = _recall_explicit(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    context = Assembler().assemble(
+        result,
+        profile_id=_PROFILE,
+        meta_store=_Meta(),
+        vector_store=stack.vector,
+        graph_store=stack.graph,
+    )
+    entries = {entry.id: entry for entry in context.entries}
+    assert "pin" in entries
+    assert EntryFlag.RESCUED not in entries["pin"].flags
+    assert entries["pin"].provenance_source == EXPLICIT_PIN_SOURCE
+
+
+def test_explicit_surface_keeps_similarity_floor_and_honest_empty(stack) -> None:
+    _write(
+        stack,
+        _chunk("noise", "unrelated topic number one", decay=0.05, entities=("LanceDb",), consolidated=True),
+    )
+    result = _recall_explicit_at_floor(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    assert result.candidates == []
+    assert result.vector_hits == 0
+    assert result.floor_dropped == 1
+
+
+def test_explicit_surface_graph_track_keeps_min_decay_floor(stack) -> None:
+    stack.graph.upsert_node(_node("lan", NodeType.PREFERENCE, ("LanceDb",), decay=0.9))
+    stack.graph.upsert_node(_node("weak", NodeType.EPISODE, (), decay=0.3))
+    _edge(stack, "lan", "weak")
+    result = _recall_explicit(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    ids = {c.id for c in _graph_candidates(result)}
+    assert "lan" in ids
+    assert "weak" not in ids
+    assert HybridConfig().min_decay == 0.4
 
 
 # ---------------------------------------------------- cue-driven rescue band
@@ -551,10 +690,51 @@ def test_expired_window_flag_ignores_ingested_at_and_decay(stack) -> None:
     assert flags["c_new"] is True
 
 
-def test_vector_track_excludes_consolidated_chunks(stack) -> None:
-    """AC1: a chunk the dream merge marked consolidated exits the recall
-    surface — retained as evidence, never re-surfaced as a candidate — while
-    unconsolidated chunks keep appearing (status quo)."""
+def test_active_surface_keeps_consolidated_and_decay_admission(stack) -> None:
+    _write(
+        stack,
+        _chunk("c_merged", "LanceDb loader merged", decay=0.9, entities=("LanceDb",), consolidated=True),
+    )
+    _write(stack, _chunk("c_low", "LanceDb loader low", decay=0.02, entities=("LanceDb",)))
+    _write(stack, _chunk("c_ok", "LanceDb loader ok", decay=0.9, entities=("LanceDb",)))
+    active = _recall(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    assert {c.id for c in _chunk_candidates(active)} == {"c_ok"}
+    explicit = _recall_explicit(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    assert {"c_ok", "c_merged", "c_low"} <= {c.id for c in _chunk_candidates(explicit)}
+
+
+def test_explicit_surface_sequential_matches_concurrent(stack) -> None:
+    _write(
+        stack,
+        _chunk("c_merged", "LanceDb loader", decay=0.02, entities=("LanceDb",), consolidated=True),
+    )
+    retriever = stack.retrievers.build(replace(HybridConfig(), min_similarity=-1e9))
+    cues = _query_cues(("LanceDb",))
+    concurrent = retriever.recall(
+        "lancedb loader",
+        cues,
+        profile_id=_PROFILE,
+        vector_store=stack.vector,
+        graph_store=stack.graph,
+        embedder=stack.embed,
+        surface=RecallSurface.EXPLICIT,
+    )
+    sequential = retriever._recall_sequential(
+        "lancedb loader",
+        cues,
+        profile_id=_PROFILE,
+        vector_store=stack.vector,
+        graph_store=stack.graph,
+        embedder=stack.embed,
+        surface=RecallSurface.EXPLICIT,
+    )
+    assert concurrent == sequential
+    assert [c.id for c in _chunk_candidates(concurrent)] == ["c_merged"]
+
+
+def test_explicit_surface_recalls_consolidated_originals(stack) -> None:
+    """Consolidated originals stay recallable on the explicit surface: the
+    merge marker is not an admission condition there."""
     _write(
         stack,
         _chunk("c_merged", "the LanceDb loader caches vectors", decay=0.9, entities=("LanceDb",)),
@@ -564,25 +744,51 @@ def test_vector_track_excludes_consolidated_chunks(stack) -> None:
         stack,
         _chunk("c_fresh", "the LanceDb loader caches vectors fresh", decay=0.9, entities=("LanceDb",)),
     )
-    result = _recall(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    result = _recall_explicit(stack, "lancedb loader", _query_cues(("LanceDb",)))
     ids = {c.id for c in _chunk_candidates(result)}
-    assert "c_fresh" in ids
-    assert "c_merged" not in ids
+    assert {"c_merged", "c_fresh"} <= ids
 
 
-def test_consolidated_chunk_not_duplicated_by_graph_node(stack) -> None:
-    """AC2: one fact kept both as a merged chunk (consolidated) and its graph
-    node double — recall surfaces the graph node only, never the chunk."""
+def test_explicit_surface_serves_consolidated_chunk_and_graph_node_side_by_side(stack) -> None:
+    """No cross-kind dedup on the explicit surface: the consolidated fact node
+    and its verbatim original can both be served."""
     _write(
         stack,
         _chunk("c_digest", "prefers vim for edits", decay=0.9, entities=("LanceDb",)),
     )
     stack.vector.mark_consolidated(["c_digest"])
     stack.graph.upsert_node(_node("g_digest", NodeType.PREFERENCE, ("LanceDb",), decay=0.9))
-    result = _recall(stack, "prefers vim for edits", _query_cues(("LanceDb",)))
+    result = _recall_explicit(stack, "prefers vim for edits", _query_cues(("LanceDb",)))
     ids = {c.id for c in result.candidates}
-    assert "g_digest" in ids
-    assert "c_digest" not in ids
+    assert {"g_digest", "c_digest"} <= ids
+
+
+def test_explicit_surface_ranks_consolidated_and_plain_chunks_identically(stack) -> None:
+    """``consolidated`` is not a ranking term or tie-break: identical-embedding
+    pairs differing only in the merge marker keep the same breakdown and the
+    stable (kind, id) order in both directions (plain lower id and consolidated
+    lower id)."""
+    for chunk_id, text in (
+        ("chunk-a", "the LanceDb loader caches vectors alpha"),
+        ("chunk-b", "the LanceDb loader caches vectors beta"),
+        ("chunk-c", "the LanceDb loader caches vectors gamma"),
+        ("chunk-d", "the LanceDb loader caches vectors delta"),
+    ):
+        _write_sharing_embedding(
+            stack,
+            _chunk(chunk_id, text, decay=0.9, entities=("LanceDb",)),
+            "the LanceDb loader caches vectors",
+        )
+    stack.vector.mark_consolidated(["chunk-b", "chunk-c"])
+    result = _recall_explicit(stack, "lancedb loader", _query_cues(("LanceDb",)))
+    chunks = {c.id: c for c in _chunk_candidates(result)}
+    assert all(chunks[chunk_id].breakdown == chunks["chunk-a"].breakdown for chunk_id in chunks)
+    assert [c.id for c in _chunk_candidates(result)] == [
+        "chunk-a",
+        "chunk-b",
+        "chunk-c",
+        "chunk-d",
+    ]
 
 
 def test_vector_track_scopes_to_profile(stack) -> None:

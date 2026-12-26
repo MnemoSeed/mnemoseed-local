@@ -161,19 +161,18 @@ def test_full_core_loop(stores: tuple[Stores, Config]) -> None:
     assert chunks, "no chunks captured"
     assert all(chunk.consolidated for chunk in chunks), "chunks not marked consolidated"
 
-    # ---- recall after the dream: consolidated chunks exit the search surface
-    # design/03 §4 (A2.5 baseline fix): mark-consolidated keeps the verbatim
-    # chunk as evidence but removes it from recall. A query with no extractable
-    # entities skips the entity gate, so the vector track (every chunk now
-    # consolidated) and the graph track (no entity seeds) both return nothing:
-    # an honest empty result, never stale verbatim chunks. The evidence stays
-    # reachable through the provenance channel.
+    # ---- recall after the dream: consolidated originals stay on the explicit
+    # surface (PRD-593 D2). A query with no matching chunk text lands on the
+    # similarity floor and returns an honest empty result; a query matching a
+    # chunk's own text serves the consolidated original itself.
     with memory_support.closing_memory_service(built, config) as memory:
         result = memory.recall(profile_id=PROFILE, query="pnpm", top_k=5)
-        assert result["memory"]["entries"] == [], "consolidated chunks must exit the recall surface"
+        assert result["memory"]["entries"] == [], "unmatched noise must stay an honest empty result"
         assert result["memory"]["coverage"]["vector_hits"] == 0
         assert result["memory"]["coverage"]["graph_hits"] == 0
         assert result["memory"]["coverage"]["profile_chunks"] == len(chunks)
+        matched = memory.recall(profile_id=PROFILE, query=chunks[0].text, top_k=5)
+        assert chunks[0].chunk_id in [entry["id"] for entry in matched["memory"]["entries"]]
         audited = memory.audit(profile_id=PROFILE, chunk_id=chunks[0].chunk_id)
         assert audited["target"] == {"type": "chunk", "id": chunks[0].chunk_id}
         assert "asserted_by" in audited["provenance"]

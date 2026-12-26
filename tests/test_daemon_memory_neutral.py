@@ -31,7 +31,7 @@ from mnemoseed_local.eval.realcorpus_recall.neutral import DigestReport, writabl
 from mnemoseed_local.retrieve.cues import CueExtractor
 from mnemoseed_local.retrieve.readview import RecallVectorView
 from mnemoseed_local.storage.factory import Stores, build_stores
-from mnemoseed_local.storage.ports import GraphFlag
+from mnemoseed_local.storage.ports import GraphFlag, RecallSurface
 
 
 def _load_neutral_fixture() -> Any:
@@ -338,6 +338,7 @@ def test_explain_matches_recall_inputs(tmp_path: Path) -> None:
             activation_snapshot=None,
             session_id=None,
             now=FIXED_CLOCK,
+            surface=RecallSurface.EXPLICIT,
         )
         assert explain.candidates
         assert [candidate.id for candidate in explain.candidates] == [
