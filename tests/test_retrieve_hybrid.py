@@ -1082,7 +1082,7 @@ def test_tie_break_by_stable_id(stack) -> None:
 
 def test_default_config_documented_defaults() -> None:
     config = HybridConfig()
-    assert config.vector_top_k == 20
+    assert config.vector_top_k == 24
     assert config.graph_top_k == 20
     assert config.min_decay == 0.4
     assert config.min_similarity == 0.45
@@ -1090,6 +1090,8 @@ def test_default_config_documented_defaults() -> None:
     assert config.weight_cue_overlap == 1.0
     assert config.weight_decay == 0.2
     assert config.weight_centrality == 0.5
+    assert config.fusion_dense_weight == 0.5
+    assert config.fusion_sparse_weight == 0.5
     assert config.centrality_saturation == 8
 
 

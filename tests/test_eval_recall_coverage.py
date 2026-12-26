@@ -368,7 +368,8 @@ def test_above_floor_is_inclusive_at_the_floor() -> None:
 
 
 def test_probe_window_comes_from_the_hybrid_vector_top_k() -> None:
-    assert _probe_window(HybridConfig()) == 20
+    assert _probe_window(HybridConfig()) == 24
+    assert _probe_window(HybridConfig()) >= 3 * _TOP_K
     assert _probe_window(HybridConfig(vector_top_k=7)) == 7
     assert _probe_window(HybridConfig(vector_top_k=7)) != _TOP_K
 
@@ -391,7 +392,7 @@ def test_window_checks_record_the_wire_pool_separately_and_enforce_the_bound() -
         ),
     ]
     checks = _window_checks(results, HybridConfig())
-    assert checks["vector_top_k"] == 20
+    assert checks["vector_top_k"] == 24
     assert checks["graph_top_k"] == 20
     assert checks["probes_checked"] == 2
     assert checks["max_wire_pool_size"] == 34
@@ -402,11 +403,11 @@ def test_window_checks_refuses_a_fused_pool_beyond_the_ann_bound() -> None:
     over = [
         _probe(
             probe_id="pool_over",
-            wire_pool_size=41,
-            coverage={"pool_size": 41, "vector_hits": 20, "graph_hits": 20},
+            wire_pool_size=45,
+            coverage={"pool_size": 45, "vector_hits": 24, "graph_hits": 20},
         ),
     ]
-    with pytest.raises(RuntimeError, match="fused pool of 41"):
+    with pytest.raises(RuntimeError, match="fused pool of 45"):
         _window_checks(over, HybridConfig())
 
 
@@ -414,11 +415,11 @@ def test_window_checks_refuses_vector_hits_beyond_the_vector_window() -> None:
     over = [
         _probe(
             probe_id="vector_over",
-            wire_pool_size=21,
-            coverage={"pool_size": 21, "vector_hits": 21, "graph_hits": 0},
+            wire_pool_size=25,
+            coverage={"pool_size": 25, "vector_hits": 25, "graph_hits": 0},
         ),
     ]
-    with pytest.raises(RuntimeError, match="21 vector hits"):
+    with pytest.raises(RuntimeError, match="25 vector hits"):
         _window_checks(over, HybridConfig())
 
 
@@ -611,8 +612,8 @@ def test_funnel_measures_one_probe_on_a_stub_rig() -> None:
     result = coverage._funnel(rig, _source_probe("c25"), log)
 
     assert rig.client.calls == [("/memory/recall", {"profile_id": "default", "query": "q"})]
-    assert result.window == 20
-    assert [measure.depth for measure in result.depths] == [20, 40, 80]
+    assert result.window == 24
+    assert [measure.depth for measure in result.depths] == [24, 48, 96]
     assert [measure.present for measure in result.depths] == [False, True, True]
     assert result.first_depth == "2k"
     assert result.served_rank is None
@@ -825,7 +826,7 @@ def test_instrument_contract_pins_quotas_and_top_k() -> None:
     assert contract["plan_probes"] == 90
     assert contract["served_window"] == contract["assemble_top_k"] == _TOP_K
     assert contract["budget_tokens"] > 0
-    assert contract["vector_top_k"] == contract["window"] == 20
+    assert contract["vector_top_k"] == contract["window"] == 24
 
 
 def test_instrument_contract_fails_loudly_when_a_quota_drifts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1183,7 +1184,7 @@ def _record(families: dict[str, dict[str, object]], probes: list[FunnelResult]) 
             "served_window": _TOP_K,
             "depth_multipliers": [1, 2, 4],
             "candidate_window": "HybridConfig.vector_top_k",
-            "window": 20,
+            "window": HybridConfig().vector_top_k,
             "window_source": "HybridConfig.vector_top_k",
             "wire_pool": "per-probe wire_pool_size",
             "floor": 0.45,

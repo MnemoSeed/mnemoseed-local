@@ -129,7 +129,7 @@ _PLAN_PROBES = _PER_FAMILY * len(_FAMILIES)
 #: The operative ANN candidate window this record is about: the hybrid vector
 #: track's width, pinned so a change to its default fails at run start instead
 #: of re-basing every depth measurement and pool bound underneath the record.
-_WINDOW = 20
+_WINDOW = 24
 
 #: The daemon memory service's reinforcement drain: the one attribute every
 #: caller uses to wait for a settled store.

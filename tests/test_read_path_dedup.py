@@ -159,14 +159,15 @@ def test_tied_copies_keep_the_smaller_chunk_id(stack: _Stack) -> None:
 # ---------------------------------------------------------- bounded lookahead
 
 
-def test_lookahead_cap_truncates_the_scan_and_reports_exhaustion(
+def test_the_sparse_arm_recovers_the_lifted_row_past_the_dense_lookahead_cap(
     stack: _Stack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A window that only duplicates can fill stops at the cap and says so.
+    """A lexical match survives dense duplicate crowding and the lookahead cap.
 
-    ``top_k=1`` gives a 51-row window and a 256-row cap. Two hundred fifty-six
-    copies sit ahead of one sparse-lifted unique row; the capped scan never
-    reaches it, and the exhaustion counter names the truncation.
+    ``top_k=1`` gives a 51-row dense window and a 256-row lookahead cap. Two
+    hundred fifty-six copies sit ahead of one sparse-lifted unique row; the
+    dense walk cannot reach it and names its exhaustion, while the sparse arm's
+    own ranking puts the lexical row first and serves it.
     """
     entries: list[tuple[str, float, str, SparseVector | None]] = [
         (f"dup{index:03d}", 0.5, "same body", None) for index in range(256)
@@ -179,9 +180,9 @@ def test_lookahead_cap_truncates_the_scan_and_reports_exhaustion(
 
     before_exhausted = driver_module.dedup_lookahead_exhausted()
     before_collapsed = driver_module.dedup_collapsed()
-    capped = stack.search(top_k=1, sparse=query_sparse)
+    hits = stack.search(top_k=1, sparse=query_sparse)
 
-    assert _ids(capped) == ["dup000"]
+    assert _ids(hits) == ["lifted"]
     assert driver_module.dedup_lookahead_exhausted() == before_exhausted + 1
     assert driver_module.dedup_collapsed() == before_collapsed + 255
 
@@ -240,9 +241,15 @@ def test_lookahead_exhaustion_warns_once_but_counts_every_read(
     assert len(warnings) == 1
 
 
-def test_the_candidate_window_boundary_cuts_the_sparse_lifted_row_just_past_it(
+def test_the_candidate_window_boundary_is_crossed_by_the_sparse_union(
     stack: _Stack,
 ) -> None:
+    """The dense window keeps its boundary, and the sparse arm unions past it.
+
+    Fifty-two unique dense rows fill the ``top_k=2`` window ahead of two
+    sparse-matched rows. The lexical arm brings both lifted rows into the union
+    before fusion, so both are served; dense-only still cuts the second one.
+    """
     query_sparse = SparseVector((7,), (1.0,))
     disjoint = SparseVector((9,), (1.0,))
     entries: list[tuple[str, float, str, SparseVector | None]] = []
@@ -254,8 +261,10 @@ def test_the_candidate_window_boundary_cuts_the_sparse_lifted_row_just_past_it(
     stack.select()
 
     hits = stack.search(top_k=2, sparse=query_sparse)
+    dense_only = stack.search(top_k=2, sparse=None)
 
-    assert _ids(hits) == ["lifted-inside", "r00"]
+    assert _ids(hits) == ["lifted-inside", "lifted-outside"]
+    assert _ids(dense_only) == ["r00", "r01"]
 
 
 # ------------------------------------------------------------ text projection

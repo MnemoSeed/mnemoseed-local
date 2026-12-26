@@ -26,15 +26,19 @@ dead slots trigger, is what reclaims them.
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from operator import attrgetter
 
 import numpy
 
 from mnemoseed_local.schema.stamp import EXPLICIT_PIN_SOURCE
-from mnemoseed_local.storage.ports import StaticAdmission
+from mnemoseed_local.storage.ports import SparseVector, StaticAdmission
 
 __all__ = [
     "BAND_COLUMNS",
@@ -42,7 +46,9 @@ __all__ = [
     "FaceRow",
     "VectorFace",
     "band_covers",
+    "current_fusion_weights",
     "face_row_from_columns",
+    "fusion_weights",
     "rebuild_interval_s",
 ]
 
@@ -94,6 +100,32 @@ _DENSE_SELECTION_SHARE = 0.25
 #: no admission's profile can match.
 _NO_PROFILE = -1
 
+#: Fusion weights for the store-level dense and sparse similarities. ``None``
+#: keeps the frozen default (0.5 dense, 0.5 sparse); a retriever sets its
+#: configured weights for the duration of one store call.
+_DEFAULT_FUSION_WEIGHTS: tuple[float, float] = (0.5, 0.5)
+_FUSION_WEIGHTS: ContextVar[tuple[float, float] | None] = ContextVar("mnemoseed_fusion_weights", default=None)
+
+
+def current_fusion_weights() -> tuple[float, float]:
+    """The dense and sparse fusion weights active on this call path."""
+    weights = _FUSION_WEIGHTS.get()
+    return _DEFAULT_FUSION_WEIGHTS if weights is None else weights
+
+
+@contextmanager
+def fusion_weights(dense_weight: float, sparse_weight: float) -> Iterator[None]:
+    """Set the dense and sparse fusion weights for one store call."""
+    values = (float(dense_weight), float(sparse_weight))
+    if not all(math.isfinite(value) and value >= 0.0 for value in values):
+        raise ValueError("fusion weights must be finite and non-negative")
+    token = _FUSION_WEIGHTS.set(values)
+    try:
+        yield
+    finally:
+        _FUSION_WEIGHTS.reset(token)
+
+
 _chunk_id = attrgetter("chunk_id")
 
 
@@ -137,6 +169,50 @@ def _norm_of(vector: numpy.ndarray) -> float:
 
 def _norms_of(vectors: numpy.ndarray) -> numpy.ndarray:
     norms = numpy.linalg.norm(vectors, axis=1).astype(numpy.float32)
+    norms[norms == 0.0] = 1.0
+    return norms  # type: ignore[no-any-return]
+
+
+def _normalise_sparse(
+    sparse: SparseVector | tuple[Sequence[int], Sequence[float]] | None,
+) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """One row's sparse vector as sorted int32 indices and float32 values."""
+    if sparse is None:
+        return numpy.zeros(0, dtype=numpy.int32), numpy.zeros(0, dtype=numpy.float32)
+    if isinstance(sparse, SparseVector):
+        raw_indices: Sequence[int] = sparse.indices
+        raw_values: Sequence[float] = sparse.values
+    else:
+        raw_indices, raw_values = sparse
+    if len(raw_indices) != len(raw_values):
+        raise ValueError("sparse indices and values must be parallel")
+    if not len(raw_indices):
+        return numpy.zeros(0, dtype=numpy.int32), numpy.zeros(0, dtype=numpy.float32)
+    indices = numpy.asarray(raw_indices, dtype=numpy.int64)
+    values = numpy.asarray(raw_values, dtype=numpy.float64)
+    if int(indices.min()) < 0:
+        raise ValueError("sparse indices must be non-negative")
+    if indices.size > 1 and not bool(numpy.all(indices[1:] > indices[:-1])):
+        collapsed: dict[int, float] = {}
+        for index, value in zip(indices.tolist(), values.tolist(), strict=True):
+            collapsed[int(index)] = float(value)
+        ordered = sorted(collapsed)
+        indices = numpy.asarray(ordered, dtype=numpy.int64)
+        values = numpy.asarray([collapsed[index] for index in ordered], dtype=numpy.float64)
+    return indices.astype(numpy.int32), values.astype(numpy.float32)
+
+
+def _sparse_row_norms(values: numpy.ndarray, row_lengths: numpy.ndarray) -> numpy.ndarray:
+    """Per-row sparse norms; an empty row carries 1.0 (no division by zero)."""
+    if not len(values):
+        return numpy.ones(len(row_lengths), dtype=numpy.float32)
+    squares = values * values
+    starts = numpy.zeros(len(row_lengths), dtype=numpy.int64)
+    numpy.cumsum(row_lengths[:-1], out=starts[1:])
+    safe = numpy.clip(starts, 0, len(squares) - 1)
+    sums = numpy.add.reduceat(squares, safe)
+    sums[row_lengths == 0] = 0.0
+    norms = numpy.sqrt(sums).astype(numpy.float32)
     norms[norms == 0.0] = 1.0
     return norms  # type: ignore[no-any-return]
 
@@ -232,6 +308,17 @@ class VectorFace:
         self._consolidated = numpy.zeros(0, dtype=numpy.int8)
         self._profiles: dict[str, int] = {}
         self._profile_names: list[str] = []
+        self._sparse_indptr = numpy.zeros(0, dtype=numpy.int64)
+        self._sparse_indices = numpy.zeros(0, dtype=numpy.int32)
+        self._sparse_data = numpy.zeros(0, dtype=numpy.float32)
+        self._sparse_norms = numpy.zeros(0, dtype=numpy.float32)
+        self._sparse_col_offsets = numpy.zeros(0, dtype=numpy.int32)
+        self._sparse_post_rows: numpy.ndarray = numpy.zeros(0, dtype=numpy.uint16)
+        self._sparse_post_values = numpy.zeros(0, dtype=numpy.float32)
+        self._sparse_postings_dirty = False
+        self._sparse_total = 0
+        self._sparse_max_index = -1
+        self._sparse_loaded_rows = 0
         self._used = 0
         self._live = 0
         self._rebuilds = 0
@@ -271,6 +358,19 @@ class VectorFace:
             + int(self._profile_codes.nbytes)
             + int(self._ingested.nbytes)
             + int(self._consolidated.nbytes)
+        )
+
+    @property
+    def sparse_bytes(self) -> int:
+        """Bytes the sparse view holds: CSR arrays and the column postings."""
+        return (
+            int(self._sparse_indptr.nbytes)
+            + int(self._sparse_indices.nbytes)
+            + int(self._sparse_data.nbytes)
+            + int(self._sparse_norms.nbytes)
+            + int(self._sparse_col_offsets.nbytes)
+            + int(self._sparse_post_rows.nbytes)
+            + int(self._sparse_post_values.nbytes)
         )
 
     @property
@@ -318,7 +418,11 @@ class VectorFace:
 
     # ------------------------------------------------------------- mutation
 
-    def load(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
+    def load(
+        self,
+        entries: list[tuple[FaceRow, numpy.ndarray]],
+        sparse: Sequence[SparseVector | tuple[Sequence[int], Sequence[float]] | None] | None = None,
+    ) -> None:
         """Replace the whole band with `entries` (startup build / rebuild).
 
         One id holds one slot: a repeated id keeps its first entry and its later
@@ -326,16 +430,24 @@ class VectorFace:
         cannot disagree about which row is reachable.
         """
         with self._lock:
-            self._load(entries)
+            self._load(entries, sparse)
 
-    def _load(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
-        unique: list[tuple[FaceRow, numpy.ndarray]] = []
+    def _load(
+        self,
+        entries: list[tuple[FaceRow, numpy.ndarray]],
+        sparse: Sequence[SparseVector | tuple[Sequence[int], Sequence[float]] | None] | None = None,
+    ) -> None:
+        if sparse is not None and len(sparse) != len(entries):
+            raise ValueError("sparse rows must align with the face entries")
+        rows: list[tuple[FaceRow, numpy.ndarray]] = []
+        sparse_rows: list[SparseVector | tuple[Sequence[int], Sequence[float]] | None] = []
         seen: set[str] = set()
-        for row, vector in entries:
+        for position, (row, vector) in enumerate(entries):
             if row.chunk_id not in seen:
                 seen.add(row.chunk_id)
-                unique.append((row, vector))
-        entries = unique
+                rows.append((row, vector))
+                sparse_rows.append(None if sparse is None else sparse[position])
+        entries = rows
         capacity = len(entries) + max(1, int(len(entries) * _BUILD_HEADROOM))
         vectors = numpy.zeros((capacity, self._dimensions), dtype=numpy.float32)
         slots: list[FaceRow | None] = [None] * capacity
@@ -361,6 +473,80 @@ class VectorFace:
         self._used = len(entries)
         self._live = len(entries)
         self._rebuilds += 1
+        self._load_sparse_rows(sparse_rows, capacity, complete=sparse is not None)
+
+    def _load_sparse_rows(
+        self,
+        sparse_rows: Sequence[SparseVector | tuple[Sequence[int], Sequence[float]] | None],
+        capacity: int,
+        *,
+        complete: bool,
+    ) -> None:
+        normalised = [_normalise_sparse(item) for item in sparse_rows]
+        row_lengths = numpy.asarray([len(indices) for indices, _ in normalised], dtype=numpy.int64)
+        total = int(row_lengths.sum())
+        indptr = numpy.zeros(capacity + 1, dtype=numpy.int64)
+        indptr[0] = 0
+        if len(row_lengths):
+            numpy.cumsum(row_lengths, out=indptr[1 : len(row_lengths) + 1])
+            indptr[len(row_lengths) :] = total
+        indices_array = numpy.zeros(total, dtype=numpy.int32)
+        values_array = numpy.zeros(total, dtype=numpy.float32)
+        norms = numpy.ones(capacity, dtype=numpy.float32)
+        position = 0
+        max_index = -1
+        for slot, (indices, values) in enumerate(normalised):
+            length = len(indices)
+            if length:
+                indices_array[position : position + length] = indices
+                values_array[position : position + length] = values
+                position += length
+                max_index = max(max_index, int(indices[-1]))
+                norm = float(
+                    numpy.sqrt(float(numpy.dot(values.astype(numpy.float64), values.astype(numpy.float64))))
+                )
+                norms[slot] = norm if norm > 0.0 else 1.0
+        self._sparse_indptr = indptr
+        self._sparse_indices = indices_array
+        self._sparse_data = values_array
+        self._sparse_norms = norms
+        self._sparse_total = total
+        self._sparse_max_index = max_index
+        self._sparse_loaded_rows = len(normalised) if complete else 0
+        self._sparse_postings_dirty = True
+        if complete:
+            self._rebuild_postings()
+
+    def finish_sparse_load(self) -> None:
+        """Build the column postings after a streamed sparse load."""
+        with self._lock:
+            self._rebuild_postings()
+
+    def _rebuild_postings(self) -> None:
+        used = self._used
+        nnz = int(self._sparse_indptr[used]) if used else 0
+        row_dtype = numpy.uint16 if used <= 0xFFFF else numpy.int32
+        if nnz == 0:
+            self._sparse_col_offsets = numpy.zeros(0, dtype=numpy.int32)
+            self._sparse_post_rows = numpy.zeros(0, dtype=row_dtype)
+            self._sparse_post_values = numpy.zeros(0, dtype=numpy.float32)
+            self._sparse_postings_dirty = False
+            return
+        indices = self._sparse_indices[:nnz]
+        data = self._sparse_data[:nnz]
+        order = numpy.argsort(indices, kind="stable")
+        lengths = numpy.diff(self._sparse_indptr[: used + 1])
+        row_ids = numpy.repeat(numpy.arange(used, dtype=row_dtype), lengths)
+        post_rows = row_ids[order]
+        post_values = numpy.asarray(data[order], dtype=numpy.float32)
+        max_index = int(indices.max())
+        counts = numpy.bincount(indices, minlength=max_index + 1)
+        col_offsets = numpy.zeros(max_index + 2, dtype=numpy.int32)
+        col_offsets[1:] = numpy.cumsum(counts, dtype=numpy.int64).astype(numpy.int32)
+        self._sparse_col_offsets = col_offsets
+        self._sparse_post_rows = post_rows
+        self._sparse_post_values = post_values
+        self._sparse_postings_dirty = False
 
     @staticmethod
     def _mask_columns(
@@ -378,7 +564,11 @@ class VectorFace:
             consolidated[position] = 1 if row.consolidated else 0
         return codes, ingested, consolidated
 
-    def add(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
+    def add(
+        self,
+        entries: list[tuple[FaceRow, numpy.ndarray]],
+        sparse: Sequence[SparseVector | tuple[Sequence[int], Sequence[float]] | None] | None = None,
+    ) -> None:
         """Record rows the vector store just wrote.
 
         A known id takes a new slot of its own and leaves the published one a
@@ -386,10 +576,16 @@ class VectorFace:
         and its row, and those must stay the version they were published as.
         """
         with self._lock:
-            self._add(entries)
+            self._add(entries, sparse)
 
-    def _add(self, entries: list[tuple[FaceRow, numpy.ndarray]]) -> None:
-        for row, vector in entries:
+    def _add(
+        self,
+        entries: list[tuple[FaceRow, numpy.ndarray]],
+        sparse: Sequence[SparseVector | tuple[Sequence[int], Sequence[float]] | None] | None = None,
+    ) -> None:
+        if sparse is not None and len(sparse) != len(entries):
+            raise ValueError("sparse rows must align with the face entries")
+        for position, (row, vector) in enumerate(entries):
             slot = self._used
             if slot >= len(self._slots):
                 self._grow()
@@ -397,6 +593,8 @@ class VectorFace:
             self._norms[slot] = _norm_of(vector)
             self._slots[slot] = row
             self._set_columns(slot, row)
+            sparse_item = None if sparse is None else sparse[position]
+            self._append_sparse_row(slot, sparse_item)
             previous = self._index.get(row.chunk_id)
             if previous is None:
                 self._live += 1
@@ -405,6 +603,140 @@ class VectorFace:
             self._index[row.chunk_id] = slot
             self._used += 1
         self._maybe_compact()
+
+    def _append_sparse_row(
+        self,
+        slot: int,
+        sparse: SparseVector | tuple[Sequence[int], Sequence[float]] | None,
+    ) -> None:
+        indices, values = _normalise_sparse(sparse)
+        total = self._sparse_total
+        needed = total + len(indices)
+        if needed > len(self._sparse_indices):
+            capacity = max(needed, len(self._sparse_indices) + max(len(self._sparse_indices) // 8, 1024))
+            grown_indices = numpy.zeros(capacity, dtype=numpy.int32)
+            grown_values = numpy.zeros(capacity, dtype=numpy.float32)
+            grown_indices[:total] = self._sparse_indices[:total]
+            grown_values[:total] = self._sparse_data[:total]
+            self._sparse_indices = grown_indices
+            self._sparse_data = grown_values
+        if len(indices):
+            self._sparse_indices[total:needed] = indices
+            self._sparse_data[total:needed] = values
+            norm = float(
+                numpy.sqrt(float(numpy.dot(values.astype(numpy.float64), values.astype(numpy.float64))))
+            )
+            self._sparse_norms[slot] = norm if norm > 0.0 else 1.0
+            self._sparse_max_index = max(self._sparse_max_index, int(indices[-1]))
+            self._sparse_postings_dirty = True
+        else:
+            self._sparse_norms[slot] = 1.0
+        if slot + 1 >= len(self._sparse_indptr):
+            raise RuntimeError("sparse index is not aligned with the face slots")
+        self._sparse_indptr[slot] = total
+        self._sparse_indptr[slot + 1] = needed
+        self._sparse_total = needed
+
+    def load_sparse_block(
+        self,
+        chunk_ids: Sequence[str],
+        offsets: numpy.ndarray,
+        indices: numpy.ndarray,
+        values: numpy.ndarray,
+    ) -> None:
+        """Append one page of sparse rows to a face built in slot order."""
+        with self._lock:
+            self._load_sparse_block(chunk_ids, offsets, indices, values)
+
+    def _load_sparse_block(
+        self,
+        chunk_ids: Sequence[str],
+        offsets: numpy.ndarray,
+        indices: numpy.ndarray,
+        values: numpy.ndarray,
+    ) -> None:
+        rows = len(chunk_ids)
+        if rows == 0:
+            return
+        if len(offsets) != rows + 1 or int(offsets[0]) != 0:
+            raise ValueError("sparse block offsets must cover every row")
+        if len(indices) != len(values):
+            raise ValueError("sparse indices and values must be parallel")
+        expected = self._sparse_loaded_rows
+        for position, chunk_id in enumerate(chunk_ids):
+            if self._index.get(chunk_id) != expected + position:
+                raise ValueError("sparse block rows must follow the face slot order")
+        block_offsets = numpy.asarray(offsets, dtype=numpy.int64)
+        block_indices = numpy.asarray(indices, dtype=numpy.int64)
+        block_values = numpy.asarray(values, dtype=numpy.float64)
+        if len(block_indices):
+            if int(block_indices.min()) < 0:
+                raise ValueError("sparse indices must be non-negative")
+            row_lengths = numpy.diff(block_offsets)
+            rows_for_entry = numpy.repeat(numpy.arange(rows, dtype=numpy.int64), row_lengths)
+            same_row = rows_for_entry[:-1] == rows_for_entry[1:]
+            bad = same_row & (block_indices[:-1] >= block_indices[1:])
+            if bool(bad.any()):
+                block_offsets, block_indices, block_values = self._normalise_sparse_block(
+                    block_offsets, block_indices, block_values
+                )
+        indices32 = block_indices.astype(numpy.int32)
+        values32 = block_values.astype(numpy.float32)
+        total = self._sparse_total
+        block_nnz = len(indices32)
+        needed = total + block_nnz
+        if needed > len(self._sparse_indices):
+            capacity = needed
+            grown_indices = numpy.zeros(capacity, dtype=numpy.int32)
+            grown_values = numpy.zeros(capacity, dtype=numpy.float32)
+            grown_indices[:total] = self._sparse_indices[:total]
+            grown_values[:total] = self._sparse_data[:total]
+            self._sparse_indices = grown_indices
+            self._sparse_data = grown_values
+        if block_nnz:
+            self._sparse_indices[total:needed] = indices32
+            self._sparse_data[total:needed] = values32
+        row_lengths = numpy.diff(block_offsets)
+        norms = _sparse_row_norms(values32, row_lengths)
+        start_slot = expected
+        self._sparse_indptr[start_slot + 1 : start_slot + 1 + rows] = total + block_offsets[1:]
+        self._sparse_indptr[start_slot + 1 + rows :] = needed
+        self._sparse_norms[start_slot : start_slot + rows] = norms
+        if block_nnz:
+            self._sparse_max_index = max(self._sparse_max_index, int(indices32.max()))
+            self._sparse_postings_dirty = True
+        self._sparse_total = needed
+        self._sparse_loaded_rows = expected + rows
+
+    @staticmethod
+    def _normalise_sparse_block(
+        offsets: numpy.ndarray,
+        indices: numpy.ndarray,
+        values: numpy.ndarray,
+    ) -> tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+        rows = len(offsets) - 1
+        new_indices: list[numpy.ndarray] = []
+        new_values: list[numpy.ndarray] = []
+        new_offsets = numpy.zeros(rows + 1, dtype=numpy.int64)
+        for row in range(rows):
+            start = int(offsets[row])
+            stop = int(offsets[row + 1])
+            collapsed: dict[int, float] = {}
+            for index, value in zip(indices[start:stop].tolist(), values[start:stop].tolist(), strict=True):
+                collapsed[int(index)] = float(value)
+            ordered = sorted(collapsed)
+            row_indices = numpy.asarray(ordered, dtype=numpy.int64)
+            row_values = numpy.asarray([collapsed[index] for index in ordered], dtype=numpy.float64)
+            new_indices.append(row_indices)
+            new_values.append(row_values)
+            new_offsets[row + 1] = new_offsets[row] + len(row_indices)
+        if new_indices:
+            return (
+                new_offsets,
+                numpy.concatenate(new_indices).astype(numpy.int64),
+                numpy.concatenate(new_values).astype(numpy.float64),
+            )
+        return new_offsets, numpy.zeros(0, dtype=numpy.int64), numpy.zeros(0, dtype=numpy.float64)
 
     def _retire(self, slot: int, *, drop: bool) -> None:
         """Turn a slot into a tombstone: unreachable, and never written again.
@@ -464,11 +796,21 @@ class VectorFace:
         ingested[: self._used] = self._ingested[: self._used]
         consolidated = numpy.full(capacity, _NO_PROFILE, dtype=numpy.int8)
         consolidated[: self._used] = self._consolidated[: self._used]
+        indptr = numpy.zeros(capacity + 1, dtype=numpy.int64)
+        old_indptr = self._sparse_indptr
+        copy_len = min(len(old_indptr), self._used + 1, capacity + 1)
+        if copy_len:
+            indptr[:copy_len] = old_indptr[:copy_len]
+        indptr[copy_len:] = self._sparse_total
+        sparse_norms = numpy.ones(capacity, dtype=numpy.float32)
+        sparse_norms[: self._used] = self._sparse_norms[: self._used]
         self._vectors = vectors
         self._norms = norms
         self._profile_codes = codes
         self._ingested = ingested
         self._consolidated = consolidated
+        self._sparse_indptr = indptr
+        self._sparse_norms = sparse_norms
         self._slots.extend([None] * (capacity - len(self._slots)))
 
     def _compact(self) -> None:
@@ -508,6 +850,48 @@ class VectorFace:
         self._profile_names = names
         self._used = len(kept)
         self._live = len(kept)
+        self._compact_sparse(kept, capacity)
+
+    def _compact_sparse(self, kept: list[tuple[int, FaceRow]], capacity: int) -> None:
+        old_indptr = self._sparse_indptr
+        old_indices = self._sparse_indices
+        old_data = self._sparse_data
+        indptr = numpy.zeros(capacity + 1, dtype=numpy.int64)
+        lengths = numpy.asarray(
+            [int(old_indptr[source_slot + 1] - old_indptr[source_slot]) for source_slot, _ in kept],
+            dtype=numpy.int64,
+        )
+        total = int(lengths.sum())
+        indices = numpy.zeros(total, dtype=numpy.int32)
+        data = numpy.zeros(total, dtype=numpy.float32)
+        sparse_norms = numpy.ones(capacity, dtype=numpy.float32)
+        position = 0
+        max_index = -1
+        for new_slot, (source_slot, _) in enumerate(kept):
+            start = int(old_indptr[source_slot])
+            stop = int(old_indptr[source_slot + 1])
+            length = stop - start
+            if length:
+                indices[position : position + length] = old_indices[start:stop]
+                data[position : position + length] = old_data[start:stop]
+                max_index = max(max_index, int(old_indices[stop - 1]))
+                position += length
+            sparse_norms[new_slot] = self._sparse_norms[source_slot]
+            indptr[new_slot] = position - length
+            indptr[new_slot + 1] = position
+        if kept:
+            indptr[len(kept) :] = total
+        self._sparse_indptr = indptr
+        self._sparse_indices = indices
+        self._sparse_data = data
+        self._sparse_norms = sparse_norms
+        self._sparse_total = total
+        self._sparse_max_index = max_index
+        self._sparse_loaded_rows = len(kept)
+        self._sparse_postings_dirty = True
+        self._sparse_col_offsets = numpy.zeros(0, dtype=numpy.int32)
+        self._sparse_post_rows = numpy.zeros(0, dtype=numpy.uint16)
+        self._sparse_post_values = numpy.zeros(0, dtype=numpy.float32)
 
     # ----------------------------------------------------------------- read
 
@@ -575,6 +959,12 @@ class VectorFace:
         is stable over the caller's id order, so equal similarities keep the
         order the admission returned.
         """
+        return [(row, similarity) for row, _, similarity in self.rank_with_slots(chunk_ids, query)]
+
+    def rank_with_slots(
+        self, chunk_ids: Sequence[str], query: numpy.ndarray
+    ) -> list[tuple[FaceRow, int, float]]:
+        """Exact cosine with each resolved row's slot address."""
         query = numpy.asarray(query, dtype=numpy.float32)
         with self._lock:
             index = self._index
@@ -595,12 +985,133 @@ class VectorFace:
             return []
         similarities = _cosines(vectors, norms, slots, used, query, float(numpy.linalg.norm(query)) or 1.0)
         order = numpy.argsort(-similarities, kind="stable")
-        hits: list[tuple[FaceRow, float]] = []
+        hits: list[tuple[FaceRow, int, float]] = []
         for position in order.tolist():
-            row = face_slots[int(slots[position])]
+            slot = int(slots[position])
+            row = face_slots[slot]
             if row is not None:
-                hits.append((row, float(similarities[position])))
+                hits.append((row, slot, float(similarities[position])))
         return hits
+
+    def rank_with_slots_and_sparse(
+        self, chunk_ids: Sequence[str], query: numpy.ndarray, sparse: SparseVector
+    ) -> tuple[list[tuple[FaceRow, int, float]], numpy.ndarray]:
+        """Dense ranking and full sparse scores from ONE face snapshot.
+
+        The face lock is held while both the slot resolution and the sparse
+        score vector are taken, so a compaction cannot remap a slot between
+        the two. Published slot bytes and the captured sparse arrays are never
+        rewritten, so the dense computation can finish outside the lock.
+        """
+        query = numpy.asarray(query, dtype=numpy.float32)
+        with self._lock:
+            index = self._index
+            vectors = self._vectors
+            norms = self._norms
+            face_slots = self._slots
+            used = self._used
+            slots = numpy.fromiter(
+                (
+                    slot
+                    for slot in (index.get(chunk_id) for chunk_id in chunk_ids)
+                    if slot is not None and slot < used
+                ),
+                dtype=numpy.int64,
+                count=-1,
+            )
+            sparse_scores = self.sparse_score_vector(sparse)
+        if slots.size == 0:
+            return [], sparse_scores
+        similarities = _cosines(vectors, norms, slots, used, query, float(numpy.linalg.norm(query)) or 1.0)
+        order = numpy.argsort(-similarities, kind="stable")
+        hits: list[tuple[FaceRow, int, float]] = []
+        for position in order.tolist():
+            slot = int(slots[position])
+            row = face_slots[slot]
+            if row is not None:
+                hits.append((row, slot, float(similarities[position])))
+        return hits, sparse_scores
+
+    def _sparse_score_vector(self, query: SparseVector) -> tuple[numpy.ndarray, numpy.ndarray, int, float]:
+        query_map: dict[int, float] = {}
+        for token_index, value in zip(query.indices, query.values, strict=False):
+            query_map[int(token_index)] = float(value)
+        query_values = numpy.asarray(list(query_map.values()), dtype=numpy.float64)
+        query_norm = float(numpy.sqrt(float((query_values * query_values).sum()))) or 1.0
+        with self._lock:
+            if self._sparse_postings_dirty:
+                self._rebuild_postings()
+            used = self._used
+            indptr = self._sparse_indptr
+            norms = self._sparse_norms
+            col_offsets = self._sparse_col_offsets
+            post_rows = self._sparse_post_rows
+            post_values = self._sparse_post_values
+            nnz = int(indptr[used]) if used else 0
+        if not query_map:
+            return numpy.zeros(used, dtype=numpy.float32), norms[:used], nnz, 1.0
+        totals = numpy.zeros(used, dtype=numpy.float32)
+        if nnz and len(col_offsets):
+            for token, weight in query_map.items():
+                if token < 0 or token + 1 >= len(col_offsets):
+                    continue
+                start = int(col_offsets[token])
+                stop = int(col_offsets[token + 1])
+                if start >= stop:
+                    continue
+                counts = numpy.bincount(
+                    post_rows[start:stop], weights=post_values[start:stop], minlength=used
+                )
+                totals += counts.astype(numpy.float32) * numpy.float32(weight)
+        return totals, norms[:used], nnz, query_norm
+
+    def sparse_score_vector(self, query: SparseVector) -> numpy.ndarray:
+        """Sparse cosine of `query` against every used slot, by slot index."""
+        totals, norms, nnz, query_norm = self._sparse_score_vector(query)
+        used = len(norms)
+        if used == 0:
+            return numpy.zeros(0, dtype=numpy.float64)
+        if nnz == 0:
+            return numpy.zeros(used, dtype=numpy.float64)
+        denominator = (norms * numpy.float32(query_norm)).astype(numpy.float32)
+        denominator[denominator == 0.0] = 1.0
+        return (totals / denominator).astype(numpy.float64)  # type: ignore[no-any-return]
+
+    def sparse_scores_for_slots(self, slots: Sequence[int], query: SparseVector) -> numpy.ndarray:
+        """Sparse cosine for the given row slots, aligned with `slots`."""
+        totals, norms, nnz, query_norm = self._sparse_score_vector(query)
+        slot_array = numpy.asarray(slots, dtype=numpy.int64)
+        if slot_array.size == 0:
+            return numpy.zeros(0, dtype=numpy.float64)
+        if nnz == 0:
+            return numpy.zeros(slot_array.size, dtype=numpy.float64)
+        denominator = (norms[slot_array] * numpy.float32(query_norm)).astype(numpy.float32)
+        denominator[denominator == 0.0] = 1.0
+        return (totals[slot_array] / denominator).astype(numpy.float64)  # type: ignore[no-any-return]
+
+    def sparse_similarities(self, chunk_ids: Sequence[str], query: SparseVector) -> dict[str, float]:
+        """Sparse cosine of `query` against `chunk_ids`, from the CSR view.
+
+        The per-column postings derived from the CSR arrays answer the query:
+        only the postings of the query's token ids are visited. Empty stored
+        rows and rows without a lexical overlap score 0.0. The face lock covers
+        the postings refresh and the snapshot of the arrays, so a concurrent
+        write cannot blend two versions into one answer.
+        """
+        with self._lock:
+            slot_index = self._index
+            used = self._used
+            resolved: list[tuple[str, int]] = []
+            for chunk_id in chunk_ids:
+                slot = slot_index.get(chunk_id)
+                if slot is not None and slot < used:
+                    resolved.append((chunk_id, slot))
+        if not resolved:
+            return {}
+        scores = self.sparse_scores_for_slots([slot for _, slot in resolved], query)
+        return {
+            chunk_id: float(score) for (chunk_id, _), score in zip(resolved, scores.tolist(), strict=True)
+        }
 
 
 def _cosines(
