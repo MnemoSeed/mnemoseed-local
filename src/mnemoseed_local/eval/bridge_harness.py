@@ -10,7 +10,8 @@ loopback port, seeds the byte-pinned corpus through the real ingest funnel
   store fuses ``0.5*dense + 0.5*sparse`` on the dense ANN candidate window,
   so a ``sparse=None`` search returns the dense-only scores for the SAME
   candidates and ``sparse = 2*fused - dense`` recovers the sparse component
-  exactly);
+  exactly), read through the live explicit recall surface filter
+  (``HybridRetriever.explicit_filter``) the wire recall route uses;
 - the store-similarity floor decision per candidate (the D1 inputs);
 - the wire recall response — served top-k with scores, budget metrics and
   coverage — the RED baseline on current main;
@@ -324,16 +325,13 @@ class BridgeRig:
 
     def measure_probe(self, text: str, *, top_k: int = _MEASUREMENT_TOP_K) -> ProbeMeasurement:
         """Per-candidate similarity decomposition over the whole pool, with
-        the exact store filter the vector track passes (the pool sits far
-        below the dense-ANN candidate window, so nothing is prefiltered)."""
-        config = HybridConfig()
+        the live explicit recall surface filter the product's vector track
+        passes (the pool sits far below the dense-ANN candidate window, so
+        nothing is prefiltered)."""
+        retriever = self._state.memory.retriever
+        config = retriever.config
         embedding = self._state.stores.embed.embed(text)
-        store_filter = ChunkFilter(
-            profile_id=self.profile_id,
-            min_decay=config.min_decay,
-            pin_min_decay=config.rescue_min_decay,
-            consolidated=False,
-        )
+        store_filter = retriever.explicit_filter(self.profile_id)
         fused_hits = self._state.stores.vector.search(embedding.dense, embedding.sparse, store_filter, top_k)
         dense_hits = self._state.stores.vector.search(embedding.dense, None, store_filter, top_k)
         dense_by_id = {hit.chunk.chunk_id: hit.similarity for hit in dense_hits}
@@ -598,7 +596,7 @@ def run_calibration(
             raise RuntimeError(
                 f"corpus pool {pool} exceeds the measurement candidate window {candidate_window}"
             )
-        config = HybridConfig()
+        config = rig._state.memory.retriever.config
         probes: list[ProbeRecord] = []
         for probe in bridge_probes():
             probes.append(

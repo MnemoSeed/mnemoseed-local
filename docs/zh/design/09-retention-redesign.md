@@ -146,6 +146,11 @@ flowchart LR
 
 **修订补注（PRD-593 S2，2026-12-26）**：以上两带预过滤与救援带语义保留在配置与主动/默认召回路径；**显式召回面**（`MemoryService.recall`/`explain`，含 `session_id=None`）改用产品侧单一工厂 `HybridRetriever.explicit_filter(profile_id) -> ChunkFilter(profile_id=…, consolidated=None)`：无衰减地板、无 `consolidated` 过滤，衰减只作融合排序项，保留 `min_similarity=0.45` 底线；救援带在显式召回面因无主地板而自然空转（`rescued` 恒 false）。显式召回面服务的低衰减 chunk 在 `Reinforcer` 中刷新基线并按 `bonus` 回弹；主动召回面与 T3 路径保留 0.4 floor 守卫（表内后续救援带状态描述以主动面为准）。`eval rescue` 标定臂驱动 `/memory/recall` 的端到端条 bar 属于旧显式救援面口径，S2 后救援准入由主动/默认召回路径测试覆盖，标定矩阵数学本身不变。
 
+**S7 注记（S2 后现状，未改行为）**：
+
+- **T1 `session_recent` 无衰减地板（既有行为）**：`/session/recent` 的会话尾部读取直接经 `list_chunks(ChunkFilter(profile_id))` 按 `ingested_at` 倒序取 chunk，不带 `min_decay`、也不带 `consolidated` 过滤；S7 若要求主动面一致克制，需另行评估。
+- **ACTIVE hybrid 路径现仅供测试/诊断**：S2 之后产品 wire（`MemoryService.recall`/`explain`）恒传 `RecallSurface.EXPLICIT`，`HybridRetriever` 的默认 ACTIVE surface（0.4 地板 + 救援带 + `consolidated=False`）在 `src/` 中已无产品调用方，只由测试与诊断夹具直接驱动；S7 评估主动面或清理旧路径时以此为基线。
+
 ### 3.6 索引残迹
 
 跌破救援地板的钉住类条目在召回面保留一行残迹：

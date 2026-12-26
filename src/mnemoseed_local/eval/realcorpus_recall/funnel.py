@@ -57,6 +57,13 @@ class FunnelCandidate:
 
 @dataclass(frozen=True)
 class ExplainView:
+    """One probe's explain view over the explicit recall surface.
+
+    ``min_decay``, ``rescue_min_decay`` and ``rescue_cue_min`` record the
+    retriever's active-surface settings for diagnostics; the explicit surface
+    this view describes applies no decay floor and no rescue band.
+    """
+
     profile_id: str
     query: str
     candidates: tuple[FunnelCandidate, ...] = ()

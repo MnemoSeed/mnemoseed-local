@@ -14,7 +14,7 @@
 
 - **同源移植、独立并行演化、不回流主仓**（mvp-design.md §1）：主仓与本仓按同一设计哲学并行演化，不允许"本仓为主、主仓跟随"，本仓代码不回写主仓。
 - 地基层原样移植：config / secrets / schema / storage 四接口；生产驱动裁剪为 `lancedb_embedded` + `sqlite_graph` + `sqlite_meta` + `bge_m3_onnx`（见 §3）。
-- 管线原则继承：capture → consolidate(dream) → decay → retrieve + provenance 审计横切；mark-consolidated 语义（合并后的 raw chunk 标记退出搜索面但不删除）与全部产品红线按 mvp-design.md §3 保留。
+- 管线原则继承：capture → consolidate(dream) → decay → retrieve + provenance 审计横切；mark-consolidated 语义（合并后的 raw chunk 打 `consolidated` 标记、原件不删除：主动召回面与 Freshness 探针仍过滤 `consolidated=false`，显式召回面保留合并原件并可与其 graph 事实同时被服务，不做跨 kind 去重，graph/主动面保留衰减地板）与全部产品红线按 mvp-design.md §3 保留。
 
 ### 0.3 为什么"长上下文不是记忆"（沿用主仓 00 §2 的三维论证）
 
@@ -129,7 +129,7 @@ flowchart TB
     WD -.->|"探针 + 日志"| Daemon
 ```
 
-**文字走查**：opencode 宿主由 plugin.ts 将聊天/工具/生命周期事件映射为 `/ingest`（用户轮、助手轮、工具轮）、`/flush`（空闲/出错/压缩）、`/session/end`（仅 `session.deleted`）POST 进 daemon（fire-and-forget、2s 超时）。daemon 的 capture 管线在消费侧依次做 F1 剥噪、F2 持久性注解、F3 重要性打分，把 verbatim chunk 逐字写入 lancedb_embedded，并把每 turn 的 S 积分累入 ScorePool；达到门槛或硬期限后，事件经 DreamScheduler → DreamWorker（独立线程，不阻塞事件循环）→ snapshot/delta/reflect/merge 链，把反射出的 triple 按 core/isolated/salvage 写回 sqlite_graph，并对源 chunk 打 `consolidated` 标记（watermark 前进，仅按 provenance 可追溯取回）。检索侧从 graph 节点 + 未合并 chunks 双轨取候选，经预算门（top-k=5 / 800 tokens）、冲突成对、Freshness Guard 组装成上下文包，经 MCP 网关 7 工具或 REST 暴露给宿主；宿主把回放/回忆注入回 `chat.system.transform`。watchdog 与 `daemon.log` 旁挂在进程内：socket 探针失效即取证并 `os._exit(1)`，日志持久落盘。
+**文字走查**：opencode 宿主由 plugin.ts 将聊天/工具/生命周期事件映射为 `/ingest`（用户轮、助手轮、工具轮）、`/flush`（空闲/出错/压缩）、`/session/end`（仅 `session.deleted`）POST 进 daemon（fire-and-forget、2s 超时）。daemon 的 capture 管线在消费侧依次做 F1 剥噪、F2 持久性注解、F3 重要性打分，把 verbatim chunk 逐字写入 lancedb_embedded，并把每 turn 的 S 积分累入 ScorePool；达到门槛或硬期限后，事件经 DreamScheduler → DreamWorker（独立线程，不阻塞事件循环）→ snapshot/delta/reflect/merge 链，把反射出的 triple 按 core/isolated/salvage 写回 sqlite_graph，并对源 chunk 打 `consolidated` 标记（watermark 前进；主动召回面不再主动注入，原件保留且仍可经显式召回与 provenance 追溯取回）。检索侧从 graph 节点 + verbatim chunks 双轨取候选（显式召回面保留合并原件、不做跨 kind 去重；主动召回面过滤已合并原件），经预算门（top-k=5 / 800 tokens）、冲突成对、Freshness Guard 组装成上下文包，经 MCP 网关 7 工具或 REST 暴露给宿主；宿主把回放/回忆注入回 `chat.system.transform`。watchdog 与 `daemon.log` 旁挂在进程内：socket 探针失效即取证并 `os._exit(1)`，日志持久落盘。
 
 ---
 

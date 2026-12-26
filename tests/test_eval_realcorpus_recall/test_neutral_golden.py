@@ -370,7 +370,7 @@ def test_write_golden_refuses_existing_file(tmp_path: Path, monkeypatch: pytest.
         "schema": golden_capture.GOLDEN_SCHEMA,
         "version": golden_capture.GOLDEN_VERSION,
         "header": "MNEMOSEED-WRITABLE-STATE/1",
-        "head": "a" * 40,
+        "head": "b" * 40,
         "fixture_sha256": "b" * 64,
         "request": {"profile_id": "default", "query": "q"},
         "payload_sha256": "c" * 64,
@@ -386,7 +386,9 @@ def test_write_golden_refuses_existing_file(tmp_path: Path, monkeypatch: pytest.
     golden_capture.write_golden(replace=True)
     raw = out.read_bytes()
     assert raw.endswith(b"\n") and b"\r\n" not in raw
-    assert json.loads(raw.decode("utf-8")) == sample
+    written = json.loads(raw.decode("utf-8"))
+    assert written["head"] == "a" * 40
+    assert {**written, "head": sample["head"]} == sample
 
 
 def _write_golden_calls(tree: ast.AST) -> list[ast.Call]:

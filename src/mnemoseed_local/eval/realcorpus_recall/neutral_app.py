@@ -240,6 +240,9 @@ def explain_view_from(
     family_ids: Sequence[str],
     window_multiples: tuple[int, ...] = (1, 2, 4),
 ) -> ExplainView:
+    """Project one explain payload onto the funnel view. The recorded decay
+    floors and rescue settings are informational: the explicit recall surface
+    this view describes applies none of them."""
     hybrid = _hybrid_config(memory)
     retriever = _retriever(memory)
     assembler_config = memory._assembler.config

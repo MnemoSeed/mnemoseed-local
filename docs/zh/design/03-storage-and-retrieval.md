@@ -53,7 +53,7 @@ sequenceDiagram
     E-->>C: ExtractedCues(entities/tools/context + intent)
     C->>H: recall(query_text, cues)
     par 并发双轨 (2-worker DaemonExecutor)
-        H->>V: search(dense/sparse, min_decay=0.4,<br/>entities_allow_missing, consolidated=false, top 20)
+        H->>V: search(dense/sparse, explicit_filter(profile_id):<br/>无衰减地板, consolidated=None, top 20)
         V-->>H: 候选 chunk(语义相似度)
     and
         H->>G: list_nodes(entities) 种子 → traverse 2-hop → decay 地板 0.4 → 池上限 20
@@ -69,7 +69,7 @@ sequenceDiagram
     A-->>C: 上下文包 + dropped_count + coverage 自报 + 诚实空语义
 ```
 
-走查：cues 提取是确定性、零 LLM 的（`retrieve/cues.py`，正则 + 双语标记，entities_cap=16 / tools_cap=8）。hybrid 双轨并发跑在两个 daemon 线程上，合并走"分数降序 + (kind, id)"的稳定排序，与顺序参考路径字节级一致（`hybrid.py:202-221`）；两轨读独立存储，结果与求值顺序无关。assemble 先预算闸（`assemble.py:263-334`），再对 provisional 成员跑 Freshness 探针（`assemble.py:338-394`），命中即把候选的融合分 × `freshness_demotion`（0.8）后**重跑选择循环**（`assemble.py:211-241`）直到成员不再变化——一次降权改变 top-k 成员关系也被兑现；标记最后持久化到 graph 的 `pending_consolidation` 旗标，供 dream 引擎消费。
+走查：cues 提取是确定性、零 LLM 的（`retrieve/cues.py`，正则 + 双语标记，entities_cap=16 / tools_cap=8）。`MemoryService.recall`/`explain` 走显式召回面：向量轨用 `explicit_filter`（无衰减地板、`consolidated=None`，衰减只进融合排序），图轨与主动召回面仍守 `min_decay=0.4` 地板；合并事实节点与 verbatim 原件可在显式召回面同时被服务（PRD-593 D2）。hybrid 双轨并发跑在两个 daemon 线程上，合并走"分数降序 + (kind, id)"的稳定排序，与顺序参考路径字节级一致（`hybrid.py:202-221`）；两轨读独立存储，结果与求值顺序无关。assemble 先预算闸（`assemble.py:263-334`），再对 provisional 成员跑 Freshness 探针（`assemble.py:338-394`），命中即把候选的融合分 × `freshness_demotion`（0.8）后**重跑选择循环**（`assemble.py:211-241`）直到成员不再变化——一次降权改变 top-k 成员关系也被兑现；标记最后持久化到 graph 的 `pending_consolidation` 旗标，供 dream 引擎消费。
 
 ### 1.3 遗忘与强化生命周期（常驻后台）
 
@@ -148,7 +148,7 @@ flowchart LR
 
 - **Miller 7±2** 不得作为任何 top-k/预算常量的出处：工作记忆容量若被提及，只可引 Cowan（2001）"chunk 依赖的 ~4"（已核验 · REFERENCES R13 ✅，同主仓 R15 组合条目内）。本仓 top_k=5/20、budget=800 等均为机制层标定值，非容量锚。
 - **"相似度越高，记忆越可信"** 不收：相似度只决定可及性（排序），不进入 provenance.confidence（情绪同理，见 §4）。
-- **"向量库 = 长期记忆"** 的简化话术不收：本仓明确是双存储——verbatim 向量层（证据场景）+ 图层（合并产物），检索面是两者的合流，任何单库叙事都会漏掉"合并后 chunk 退出搜索面"这一关键语义。
+- **"向量库 = 长期记忆"** 的简化话术不收：本仓明确是双存储——verbatim 向量层（证据场景）+ 图层（合并产物），检索面是两者的合流，任何单库叙事都会漏掉"合并后原件在主动召回面退出、在显式召回面仍可被召回"这一关键语义。
 
 ## 3. 实施方式（code-level）
 
@@ -183,7 +183,7 @@ flowchart LR
 
 ### 3.4 hybrid 双轨检索（`retrieve/hybrid.py`）
 
-- **向量轨**：query 过 Embedder 后 `search`；**显式召回面**（`MemoryService.recall`/`explain`，含 `session_id=None`）经产品侧单一工厂 `HybridRetriever.explicit_filter(profile_id)` 构造 `ChunkFilter(profile_id=…, consolidated=None)`——无衰减地板、无合并准入过滤：衰减只留在融合分里作排序项（`γ·decay_weight`），`min_similarity=0.45` 底线保留，合并原件保持可召回；**主动召回面**（默认 surface）仍用 `min_decay=0.4`、救援带 `pin_min_decay`、`consolidated=False` 与 `entities_allow_missing=True`（**缺实体标注是"无证据"而非矛盾**，D2），top 20。合并事实节点与其 verbatim 原件可在显式召回面同时被服务，不做跨 kind 去重；`consolidated` 不作额外排名项或 tie-break（PRD-593 D2）。
+- **向量轨**：query 过 Embedder 后 `search`；**显式召回面**（`MemoryService.recall`/`explain`，含 `session_id=None`）经产品侧单一工厂 `HybridRetriever.explicit_filter(profile_id)` 构造 `ChunkFilter(profile_id=…, consolidated=None)`——无衰减地板、无合并准入过滤：衰减只留在融合分里作排序项（`γ·decay_weight`），`min_similarity=0.45` 底线保留，合并原件保持可召回；**主动召回面**（默认 surface）仍用 `min_decay=0.4`、救援带 `pin_min_decay`、`consolidated=False` 与 `entities_allow_missing=True`（**缺实体标注是"无证据"而非矛盾**，D2），top 20。合并事实节点与其 verbatim 原件可在显式召回面同时被服务，不做跨 kind 去重；`consolidated` 不作额外排名项或 tie-break（PRD-593 D2）。S2 之后产品 wire 恒走显式召回面，该 ACTIVE 默认路径仅由测试与诊断夹具驱动（见 09 的 S7 注记）。
 - **图轨**：`list_nodes(NodeFilter(entities))` 取种子（种子不做 decay 过滤，让"只能经由一条已衰减事实可达的永不衰减约束"仍能浮现），再 2-hop `traverse`，候选池在 `min_decay=0.4` 地板处截断、按 decay 降序取前 20；1 跳度中心度饱和于 8。
 - **融合**：`score = α·semantic + β·cue_overlap + γ·decay_weight + δ·graph_centrality`，默认 α=1.0 / β=1.0 / γ=0.8 / δ=0.5；β 内部 entity 0.6 / tool 0.25 / context 0.15。每分量归一到 [0,1]，权重表达相对重要性、不必和为一。**ε·共现项当前未启用**（端口暴露不出廉价边读，`breakdown.cooccurrence` 恒 0.0，`HybridRecall.cooccurrence_term=False` 自报缺失）。
 - **弱线索纪律**：host/project/time_bucket 只进 β 的 context 分量，永不过滤候选（`hybrid.py:33-40`）。实体重叠比较 casefold；向量轨的存储级元数据预过滤按原样实体匹配，故"唯一实体匹配是大写差异"的 chunk 可能在计分前被切掉——已注明（`hybrid.py:39-40`）。
@@ -193,7 +193,7 @@ flowchart LR
 - **预算闸**（`assemble.py`）：按融合分降序步行排序池，`top_k=8`、`budget_tokens=800` 双闸；单条超过剩余预算的候选不再因长度丢弃，而是交付满足 `estimate_tokens(前缀 + 固定截断标记) <= 剩余预算` 的最长 UTF-8 字符边界前缀（确定性二分查找），保留原 id、kind 与 provenance，并携带 `truncated` / `original_tokens` / `delivered_tokens`；仅当条目无法整条放下、需要截断且剩余预算低于最小交付下限 `min_entry_tokens=32` 时，才跳过该条并尝试后续更短候选（能整条放下的条目仍会被交付），所有拒绝计入 `dropped_count`——**丢弃永不静默**。
 - **冲突成对**：`conflict_flag ∧ conflict_group` 的图候选按组原子放行（`CONFLICT_PAIR`）；组内按排序顺序为每个成员预留 `min(cost, min_entry_tokens)`，剩余预算再按排序顺序分配（确定性），若剩余预算不足以满足每个成员的最小交付下限则整组丢弃并计入 `dropped_count`；组内只到单边或整组超出剩余 top-k 槽位时，允许最高分者单独入（`CONFLICT_OMITTED`，缺失边计入 dropped_count）——对子绝不静默拆散，且 pair 标记只用于全员在场的返回。
 - **Freshness Guard**（`assemble.py:1-44` 语义、`:336-394` 实现）：在 provisional selection 之后跑探针。watermark = `MetaStore.pool_state` 返回的"**最后一次 dream run 合并的 turn range**"（`PoolState.watermark: TurnRange`），chunk 携带 `turn_start/turn_end` 捕获窗，故"自上次合并以来的新证据"精确判定为 `turn_start > watermark.end`，探针 filter 用 `turn_start = watermark.end + 1`（`:371`）把设计散文谓词（ingested_at > watermark）映射到真实存储类型（turn 号而非时间戳）。命中即：受影响图候选融合分 × `freshness_demotion`（0.8）后重跑选择循环至成员稳定；至多 `evidence_cap=2` 段截断原文（`evidence_max_chars=400`）作为 `recent_evidence` 附回；并 `graph_store.set_flags(..., [PENDING_CONSOLIDATION])` 供 dream 合并。探针同样只读 `consolidated=False`——已合并 chunk 不会重新武装 pending 或作为"新鲜证据"回载（`assemble.py:347-356`）。
-- **同一实体重叠探针的另一消费方**：recall-pending 的 focal 扫描是 mirror（`daemon/memory.py:827` 的 casefold 权威重叠过滤，`auto_recall_focal_floor` 默认 0.4 镜像 hybrid `min_decay`）——两者共用同一实体重叠语义但服务不同机制（一个保合并新鲜度、一个做中段自动回忆），后者完整设计归 06。
+- **同一实体重叠探针的另一消费方**：recall-pending 的 focal 扫描是 mirror（`daemon/memory.py:827` 的 casefold 权威重叠过滤，`auto_recall_focal_floor` 默认 0.4 镜像 hybrid `min_decay`）——两者共用同一实体重叠语义但服务不同机制（一个保合并新鲜度、一个做中段自动回忆），后者完整设计归 06。T1 `/session/recent` 的会话尾部读取直接走 `list_chunks(ChunkFilter(profile_id))`（`ingested_at` 倒序），不带衰减地板也不带 `consolidated` 过滤——既有行为，S2 未改动（见 09 的 S7 注记）。
 - **诚实空**：零合格候选返回显式空 `AssembledContext`，带 `dropped_count` 与 `coverage` 自报（vector/graph 命中数、池大小、profile chunk 总数、watermark、fresh_evidence_chunks、pending_marked），不塞填充物。
 
 ### 3.6 decay 引擎（`decay/{model,reinforce,sweeper}.py`）
