@@ -496,15 +496,15 @@ def test_row8_conflicting_expiry_chunk_keeps_its_normal_rank(stack) -> None:
 
 
 def test_row10_age_controls_nothing(stack) -> None:
-    """D04 age negative: two chunks with identical texts but different
-    ingested_at and decay carry the same flag — with and without an expiry
-    marker, age never touches the verdict."""
+    """D04 age negative: two chunks per text variant with different ingested_at
+    and decay carry the same flag — with and without an expiry marker, age
+    never touches the verdict."""
     plain = "user: the shared ops runbook is the source of truth"
     marked = "user: the shared ops runbook is the source of truth, temporary until 2026-09-08"
-    _write(stack, _chunk("c-old-plain", plain, decay=0.9, ingested_at=1.0))
-    _write(stack, _chunk("c-new-plain", plain, decay=0.5, ingested_at=_NOW - 86400))
-    _write(stack, _chunk("c-old-marked", marked, decay=0.9, ingested_at=1.0))
-    _write(stack, _chunk("c-new-marked", marked, decay=0.5, ingested_at=_NOW - 86400))
+    _write(stack, _chunk("c-old-plain", f"old copy. {plain}", decay=0.9, ingested_at=1.0))
+    _write(stack, _chunk("c-new-plain", f"new copy. {plain}", decay=0.5, ingested_at=_NOW - 86400))
+    _write(stack, _chunk("c-old-marked", f"old copy. {marked}", decay=0.9, ingested_at=1.0))
+    _write(stack, _chunk("c-new-marked", f"new copy. {marked}", decay=0.5, ingested_at=_NOW - 86400))
 
     result = _recall(stack, "ops runbook", _query_cues())
 

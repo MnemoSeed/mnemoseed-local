@@ -40,6 +40,7 @@ from lancedb.table import LanceTable
 
 import mnemoseed_local.config as config_module
 from mnemoseed_local.config import RECALL_PATH_SPLIT, RECALL_PATHS
+from mnemoseed_local.retrieve import textnorm
 from mnemoseed_local.schema.stamp import (
     ChunkStamp,
     CognitiveTier,
@@ -263,6 +264,53 @@ def near_duplicate_widenings() -> int:
     return _widening_count
 
 
+#: Bounds of the content-dedup lookahead: the candidate window times this
+#: factor, with a floor, so a duplicate-heavy head cannot scan the whole set.
+_DEDUP_LOOKAHEAD_FACTOR = 4
+_DEDUP_LOOKAHEAD_FLOOR = 256
+
+#: Row-address map memory bound: measured ~149 bytes per chunk_id entry
+#: (dict slot, key string, int), so 32 MiB holds about 225k rows. Larger
+#: tables and missing ids use the filtered row-address lookup instead.
+_ROW_ID_CACHE_BYTES = 32 * 1024 * 1024
+_ROW_ID_MAP_BYTES_PER_ROW = 149
+_ROW_ID_CACHE_LIMIT = _ROW_ID_CACHE_BYTES // _ROW_ID_MAP_BYTES_PER_ROW
+
+_dedup_collapsed_count = 0
+_dedup_lookahead_exhausted_count = 0
+_dedup_failure_count = 0
+_dedup_shortfall_count = 0
+_dedup_exhausted_warned = False
+
+
+def dedup_collapsed() -> int:
+    """Total content-duplicate rows collapsed in the candidate window since
+    import; approximate under concurrent reads (unlocked counter, diagnostics
+    only)."""
+    return _dedup_collapsed_count
+
+
+def dedup_lookahead_exhausted() -> int:
+    """Total reads whose dedup lookahead reached its cap before filling the
+    window; approximate under concurrent reads (unlocked counter, diagnostics
+    only)."""
+    return _dedup_lookahead_exhausted_count
+
+
+def dedup_failures() -> int:
+    """Total reads that fell back to the dense window because content dedup
+    failed; approximate under concurrent reads (unlocked counter, diagnostics
+    only)."""
+    return _dedup_failure_count
+
+
+def dedup_shortfalls() -> int:
+    """Total text projections that returned fewer rows than requested; each
+    missing row is kept as a unique candidate; approximate under concurrent
+    reads (unlocked counter, diagnostics only)."""
+    return _dedup_shortfall_count
+
+
 def _escape(value: object) -> str:
     """SQL string/number literal for the LanceDB WHERE clause."""
     if isinstance(value, bool):
@@ -376,6 +424,7 @@ class LanceDbEmbeddedStore:
         self._band_built_at: float | None = None
         self._band_commit_mib: float | None = None
         self._dataset_identity = DATASET_IDENTITY_UNKNOWN
+        self._row_ids_cache: tuple[int, str | None, dict[str, int]] | None = None
         created = self._ensure_table()
         self._vector_schema_version = self._reconcile_vector_schema(created=created)
 
@@ -1447,11 +1496,13 @@ class LanceDbEmbeddedStore:
         filter: ChunkFilter,
         top_k: int,
     ) -> list[SearchHit]:
-        """The read path: admit, score, join, gate, truncate, fuse.
+        """The read path: admit, score, join, gate, dedup, truncate, fuse.
 
-        The order is the contract (storage kernel v2 §3.3): the dynamic gate
-        applies to the FULL admission set before any truncation, so a sub-floor
-        row never consumes a candidate slot.
+        The order is the contract (storage kernel v2 §3.3, v3 R2): the dynamic
+        gate applies to the FULL admission set before any truncation, so a
+        sub-floor row never consumes a candidate slot; content duplicates are
+        then collapsed before the dense truncation, so no copy takes a window
+        slot from a unique row.
         """
         scores = self._scores
         if scores is None:
@@ -1485,8 +1536,9 @@ class LanceDbEmbeddedStore:
             )
             if rank.admits(state.decay_weight, explicit_pin=row.explicit_pin):
                 admitted.append((row, similarity, state))
-        # 5. truncate by DENSE similarity to the candidate window.
-        candidates = admitted[: max(top_k * 4, top_k + 50)]
+        # 5. collapse content-identical copies, then truncate by DENSE similarity
+        #    to the candidate window.
+        candidates = self._dedup_candidates(admitted, max(top_k * 4, top_k + 50))
         if not candidates:
             return []
         # 6. fuse sparse inside that window, order by the fused score.
@@ -1505,6 +1557,162 @@ class LanceDbEmbeddedStore:
             )
         hits.sort(key=_rank_key)
         return hits[:top_k]
+
+    def _dedup_candidates(
+        self,
+        admitted: list[tuple[FaceRow, float, ChunkScore]],
+        window: int,
+        *,
+        count: bool = True,
+    ) -> list[tuple[FaceRow, float, ChunkScore]]:
+        """Step 5: keep one representative per normalized-text hash, then window.
+
+        The admitted rows are already in dense rank order, so the first row of
+        a content group is its best-ranked representative. The walk stops once
+        `window` unique candidates are collected or the lookahead cap is
+        reached; hitting the cap with the window unfilled is counted and
+        logged. A projection or hashing failure returns the dense window, so
+        dedup never fails a read. The text-to-hash map stays local to this
+        walk; the only reused state is the row-address map for the current
+        table version.
+        """
+        global _dedup_collapsed_count, _dedup_failure_count, _dedup_lookahead_exhausted_count
+        global _dedup_exhausted_warned, _dedup_shortfall_count
+        if not admitted:
+            return []
+        cap = max(window * _DEDUP_LOOKAHEAD_FACTOR, _DEDUP_LOOKAHEAD_FLOOR)
+        limit = min(cap, len(admitted))
+        lookahead = admitted[:limit]
+        batch_size = max(window * 2, 1)
+        try:
+            unique: list[tuple[FaceRow, float, ChunkScore]] = []
+            seen: set[str] = set()
+            text_hashes: dict[str, str] = {}
+            collapsed = 0
+            scanned = 0
+            for start in range(0, limit, batch_size):
+                if len(unique) >= window:
+                    break
+                batch = lookahead[start : min(limit, start + batch_size)]
+                batch_ids = [row.chunk_id for row, _, _ in batch]
+                texts = self._text_projection(batch_ids)
+                if count:
+                    missing = [chunk_id for chunk_id in batch_ids if chunk_id not in texts]
+                    if missing:
+                        _dedup_shortfall_count += 1
+                        logger.warning(
+                            "content dedup projection missed %d of %d rows; keeping them unique",
+                            len(missing),
+                            len(batch_ids),
+                        )
+                for row, similarity, state in batch:
+                    scanned += 1
+                    text = texts.get(row.chunk_id)
+                    if text is not None:
+                        key = text_hashes.get(text)
+                        if key is None:
+                            key = textnorm.text_sha256(text)
+                            text_hashes[text] = key
+                        if key in seen:
+                            collapsed += 1
+                            continue
+                        seen.add(key)
+                    unique.append((row, similarity, state))
+                    if len(unique) >= window:
+                        break
+            if count:
+                _dedup_collapsed_count += collapsed
+                if len(admitted) > cap and scanned >= cap and len(unique) < window:
+                    _dedup_lookahead_exhausted_count += 1
+                    if not _dedup_exhausted_warned:
+                        _dedup_exhausted_warned = True
+                        logger.warning(
+                            "content dedup lookahead exhausted: %d rows scanned, %d of %d unique candidates",
+                            scanned,
+                            len(unique),
+                            window,
+                        )
+            return unique
+        except Exception:
+            if count:
+                _dedup_failure_count += 1
+                logger.error("content dedup failed; falling back to the dense window", exc_info=True)
+            return admitted[:window]
+
+    def _row_ids(self) -> dict[str, int]:
+        """Chunk-id to Lance row address for the current table version.
+
+        The dataset id is read once per version when the map is built; any
+        write or rewrite changes the version and drops the map, so a row
+        address never outlives the table state it was read from. Oversized
+        tables keep no map and use the filtered row-address lookup.
+        """
+        version = int(self._table.version)
+        cached = self._row_ids_cache
+        if cached is not None and cached[0] == version:
+            return cached[2]
+        rows = int(self._table.count_rows())
+        if rows == 0 or rows > _ROW_ID_CACHE_LIMIT:
+            return {}
+        dataset_id = self._marker_dataset_id()
+        entries = self._table.search().select(["chunk_id", "_rowid"]).limit(rows).to_list()
+        mapping = {
+            str(row["chunk_id"]): int(row["_rowid"])
+            for row in entries
+            if row.get("chunk_id") is not None and row.get("_rowid") is not None
+        }
+        self._row_ids_cache = (version, dataset_id, mapping)
+        return mapping
+
+    def _lookup_row_ids(self, chunk_ids: Sequence[str]) -> dict[str, int]:
+        """Filtered chunk-id to row-address lookup for ids outside the map."""
+        if not chunk_ids:
+            return {}
+        clause = ", ".join(_escape(chunk_id) for chunk_id in chunk_ids)
+        rows = (
+            self._table.search()
+            .where(f"chunk_id IN ({clause})")
+            .select(["chunk_id", "_rowid"])
+            .limit(len(chunk_ids))
+            .to_list()
+        )
+        return {
+            str(row["chunk_id"]): int(row["_rowid"])
+            for row in rows
+            if row.get("chunk_id") is not None and row.get("_rowid") is not None
+        }
+
+    @staticmethod
+    def _texts_from_rows(rows: Sequence[dict[str, Any]]) -> dict[str, str | None]:
+        texts: dict[str, str | None] = {}
+        for row in rows:
+            chunk_id = row.get("chunk_id")
+            if chunk_id is not None:
+                text = row.get("text")
+                texts[str(chunk_id)] = text if isinstance(text, str) else None
+        return texts
+
+    def _text_projection(self, chunk_ids: Sequence[str]) -> dict[str, str | None]:
+        """Text-only projection for the dedup lookahead; no vectors are read."""
+        if not chunk_ids:
+            return {}
+        ids = [str(chunk_id) for chunk_id in chunk_ids]
+        addresses = self._row_ids()
+        targets = {chunk_id: addresses.get(chunk_id) for chunk_id in ids}
+        missing = [chunk_id for chunk_id in ids if targets[chunk_id] is None]
+        if missing:
+            for chunk_id, row_id in self._lookup_row_ids(missing).items():
+                targets[chunk_id] = row_id
+        ready = [chunk_id for chunk_id in ids if targets[chunk_id] is not None]
+        if not ready:
+            return {}
+        take_addresses: list[int] = []
+        for chunk_id in ready:
+            target = targets[chunk_id]
+            if target is not None:
+                take_addresses.append(int(target))
+        rows = self._table.take_row_ids(take_addresses).select(["chunk_id", "text"]).to_list()
+        return self._texts_from_rows(rows)
 
     def _admit_ids(self, face: VectorFace, admission: StaticAdmission) -> list[str]:
         """Step 1: the ids the static admission selects, in chunk-id order.

@@ -60,8 +60,8 @@ v1 把动态下限放在 top-K **之后**，制造了「后置下限丢命中」
 2. **精确向量打分**：对准入集算余弦（§5 的向量面）。
 3. **左连接** `chunk_score`（缺行走默认解析）。
 4. **对完整准入集**应用 `DynamicRank`（decay 下限、pin 双带、reinforcement 加权）——**在截断之前**，与今天「低于下限的非 pin 永远不占 top-K」一致（`ports.py:121-124`、`hybrid.py:279-283`）。
-5. 融合 sparse。
-6. 按 `candidate_k = max(top_k*4, top_k+50)` 截断后取 `top_k`（`lancedb_embedded.py:362`）。
+5. **内容去重（预截断）**：在 step 4 之后、稠密截断之前，按 `mnemoseed-normalize/1` 的 `text_sha256` 折叠内容相同的拷贝：按 dense 排序逐行前进，保留排序最前的代表，唯一候选凑满 `candidate_k` 或达到 `lookahead_cap = max(candidate_k * 4, 256)` 行即停，触顶记录 `dedup_lookahead_exhausted`。重复行不删除，也不占用候选窗口槽位；文本只做 `chunk_id`+`text` 投影读取，投影/去重失败 fail-open 回退到 dense 窗口并记计数器与日志。
+6. 按稠密相似度截断到 `candidate_k = max(top_k*4, top_k+50)` 个唯一候选，然后只在这批唯一候选上融合 sparse，按融合分数排序，取 `top_k`（与 v3 R2 同序）。
 
 这个顺序使「后置下限丢命中」不再是风险（v1 的 AC-3 随之删除），并让 AC-2 的逐字节一致可以真正被检查。
 

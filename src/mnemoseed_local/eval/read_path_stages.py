@@ -3,8 +3,9 @@
 The exact scan is one read path but not one operation. ``_split_search`` runs, in
 contract order: the face's store re-check, the id-only admission scan, the exact
 cosine over the admitted ids, the score store join, the dynamic gate over the
-FULL admission set, hydration of the candidate window from the vector table, and
-the sparse fusion plus the dense-score truncation. A budget for the seam is only
+FULL admission set, the pre-truncation content dedup and dense truncation to the
+candidate window, hydration of that window from the vector table, and the sparse
+fusion. A budget for the seam is only
 meaningful if every one of those is priced, so this instrument times each step of
 the pass the driver actually runs, per query, over a copied corpus home.
 
@@ -173,7 +174,9 @@ def staged_search(
         if rank.admits(state.decay_weight, explicit_pin=row.explicit_pin):
             admitted.append((row, similarity, state))
     marks.append(time.perf_counter())
-    candidates = admitted[: max(top_k * 4, top_k + 50)]
+    candidates = driver._dedup_candidates(  # noqa: SLF001
+        admitted, max(top_k * 4, top_k + 50), count=False
+    )
     rows = driver._rows_by_ids([row.chunk_id for row, _, _ in candidates])  # noqa: SLF001
     marks.append(time.perf_counter())
     hits: list[SearchHit] = []
@@ -479,6 +482,9 @@ _DISCLOSURES: tuple[str, ...] = (
     "first difference when they disagree.",
     "the dynamic gate (stage: gate) walks the full admission set before any truncation and is "
     "priced on its own: that walk is a step of the real pass, not part of the admission scan.",
+    "the hydrate stage includes step 5's pre-truncation content dedup (the text-only projection "
+    "and hash walk over the driver's own helper) beside the dense-window hydration, so the stage "
+    "prices the whole window-selection boundary.",
     "face_check is the face's store re-check, paid at most once per second; the staged pass usually "
     "sees its throttled fast path, so face_probe_ms reports the forced-probe median beside it, and "
     "a sample whose real search paid it carries that probe in its residual.",

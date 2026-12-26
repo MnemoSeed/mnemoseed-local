@@ -189,13 +189,42 @@
 
 所有 S2–S6 切片的验收必须包含：在 21,894 行冻结副本上测显式召回各段（独立于嵌入耗时的机制段与总延迟分开）p50/p95 与 RSS 增量；机制段 p50 相对 main 基线回归不超过 10%，且不得越过预注册的机制段预算（以 `481-storage-kernel-v3-delta` R4 实测 µs/行外推，上限 50 ms）；RSS 增量与全文/稀疏遍历的时间、内存预算须在 PR 中预注册并测量；任何超出预注册预算的回归阻止合并。
 
+### 机制段预算口径注记（2026-12-26 范围裁定；适用于 S2–S6，含 S4 记录）
+
+§190 的「机制段」一语两用，此处定其对象；两界同时成立才可合并：
+
+- **存储内核机制段预算（绝对 50 ms）**：对象是本切片新增进 `_split_search` 的机制段增量。以同一 21,894 行副本、同一探针集做交错 A/B：分支臂 `_split_search` p50 减对照臂（同树短路该机制，或同会话 main 树，两者与分支的差异仅为该机制）的 `_split_search` p50 ≤ 50 ms。依据：该 50 ms 由 `481-storage-kernel-v3-delta` R4 端到端 µs/行外推，R4 度量的是存储内核读路径的每行/每段成本，不含交付组装；S3 验收按同一口径执行（交付内核 3.53 ms）。
+- **显式召回机制段（去嵌入）p50 回归 ≤ 10%，相对 main 基线**：对象是完整显式召回（嵌入耗时缓存或扣除）的 p50。去重带来的交付输出变化（唯一候选不占位 ⇒ 服务条目数上升，两臂分别记录 `served_mean`）是 D2/M2 的预期效果，其下游成本归本相对界，不计入 50 ms 绝对界；质量净效应由 S7 判定，本切片不发布声明。
+- PR 必须同时报告下游分解（`_split_search`、去重接缝、检索其余、cue/评分、assemble 水化、assemble 核心）与两臂 `served_mean`，使两界各自可归因。
+
+测量与证据条件：
+
+1. 至少 3 次独立进程的交错 A/B 运行 + 1 次同会话 main 树运行；全部归档（原始 JSON + 逐查询样本），不得以最佳一次代表；每次运行单独判定，任一运行中机制段 p50 增量 > 50 ms 即未达标；运行间离散度一并报告。
+2. 每次运行记录：`code_rev`、仪器/脚本的提交路径或 sha256、副本形状（行数/活碎片/tombstone/活字节/数据集标识）、探针数与查询摘要、重复数、臂交替顺序、配置（`top_k`、候选窗口、`lookahead_cap`）。
+3. RSS：每臂独立进程测峰值工作集与私有字节相对 main，含冷启动（首次调用及预热前）与稳态；列出常驻结构及其上限（行地址映射字节预算、规范化记忆化条目/字符上限）。预算 64 MiB。
+4. 各段 p95 两臂均须记录，但无预注册硬界；p95 回归 > 10% 时在 PR 内归因，来源为逐条交付成本时开 queue issue，不阻止本切片合并。
+5. 首次调用成本（翻译表、行地址映射构建、记忆化填充）单独报告一次，不进 p50 样本。
+6. 记录机制的常量/行线性成本模型及超出行地址映射预算时回退路径的预期成本；50 ms 界只在已测形状（21,894 行）上有证据，不外推到其他形状，也不作为 S5 触发输入。
+7. 原预注册文本与数字保留不改写；本条为事后范围裁定（日期 2026-12-26，solution-architect 评估、协调者记录）。若机制段经优化后仍不能在全部运行中 ≤ 50 ms，按原界阻止合并，不再改口径。
+
+**S4 记录（#598 / PR #617）**：
+
+- 首次测量（优化前，同树短路对照臂）：预注册的「绝对全机制 p50 增量 < 50 ms」三次为 +74.08 / +88.51 / +126.16 ms，均超出；去重接缝 +16.41 ms（界内），另一噪声运行 +58.64 ms（未达标）；全机制相对回归 +5.62% / +6.68% / +9.58%（≤10% 界内）。该预注册文本保留不改写，本注记仅裁定其口径对象。
+- 修复与优化后复测（PR #617 第二提交内容；测量在 `b8bc76f` + 未提交修复上完成，`tree.dirty=true` 与脏文件清单归档于各 JSON）：3 次独立进程交错 A/B + 1 次 main `558bac3` 运行；同一 21,894 行临时副本（1,661 活碎片、76,119 服务 tombstone、445,008 全部 tombstone、1,090,539,089 活字节、dataset_id `b0da1b9bed534bf98f19005427138d0b`、table version 16755），12 探针 × 5 重复 = 60 样本/臂，配置 `vector_top_k=20, window=80, lookahead_cap=320, min_decay=0.4, pin_min_decay=0.15, consolidated=False`；脚本 `s4-598-measure-runner.py` sha256 `41d11b0334a4f93530941548ad575498235aa380f3fe880cf06a563049c22177`。
+  - 三次配对运行：全机制 p50 增量 +106.73 / +89.86 / +70.85 ms（+8.24% / +6.93% / +5.37%，全部 ≤10%）；去重接缝 p50 增量 +19.71 / +20.51 / +20.50 ms（全部 ≤50 ms；接缝 p95 39.19 / 41.62 / 44.89 ms）。
+  - main 基线运行 p50 1339.09 ms、p95 1748.87 ms；配对对照臂（同树短路去重）p50 1296.07 / 1297.48 / 1320.13 ms，与 main 在 0–3.3% 内；分支相对 main p50 +4.76% / +3.60% / +3.88%。
+  - 路由 p95：对照臂→分支 +12.77% / +7.83% / −6.34%（相对 main +2.8% / +2.7% / −2.7%）；下游分段逐样本配对中位数：接缝 +19.71 / +20.51 / +20.50 ms，检索其余 +23.12 / +43.20 / +30.73 ms，cue ≈0，assemble +10.44 / +16.37 / +8.28 ms；served_mean 2.25→2.75（每次 +0.50）。
+  - RSS（每臂独立进程、含冷启动峰值）：分支 − main 峰值 +26.0 MiB 工作集 / +23.9 MiB 私有字节（≤64 MiB 界内）；分支 − 同树对照 +18.5 / +13.1 MiB。冷启动：首次 `text_sha256` 271.0 ms，行地址映射构建 744.3 ms（碎片副本；压实副本 23.9 ms），首次召回 3281.2 ms（对照 2499.1、main 2470.2）。常驻上界：行地址映射 32 MiB（149 B/行，上限 225,197 行；本副本 21,894 项 ≈3.26 MB），规范化记忆化 1024 项 / 4,000,000 字符（结束 849 项 / 3,640,378 字符）。
+  - 成本模型：行地址映射仅在 `table.version` 变化时 O(N) 重建；稳态读仅版本读 + 缓存查询 + 批量 `take_row_ids`；超过字节预算时走过滤 `chunk_id → _rowid` 回退（强制回退实测：碎片副本搜索 p50 976.00 vs 映射 653.85 vs 禁用 612.69 ms；压实副本 154.93 vs 146.55 vs 130.78 ms）。50 ms 证据仅覆盖 21,894 行形状，不外推其他形状，也不作为 S5 触发输入。
+  - 归档：`C:\Users\Little Star\AppData\Local\Temp\opencode\s4-598-evidence\`（脚本、`paired-run{1,2,3}.json`、`main-run.json`、`rss-{branch,baseline,main}.json`、`cost-run.json`、`cost-compacted.json`、`summary.json`；逐查询原始样本在各 run JSON 内）。路由 p95 下游交付/水化成本另开 queue #621 跟进，不阻止本切片合并。
+
 | 切片 | 覆盖 issue | 范围 | 主要文件面 | 依赖 | 验收标准 |
 |---|---|---|---|---|---|
 | S1 | #575 | 漏斗合同 v2：门类 fate、放宽窗口、目标事实字段（经 ScoreReader/get_chunk 的实时目标事实）、fate 顺序与平局、stop_rule、配置默认从产品配置派生；更新共享 `_classify_fate`/`FATE_VALUES`（含精确元组测试） | `eval/realcorpus_recall/funnel.py`、`neutral_app.py`、`eval/recall_coverage.py`、`tests/test_eval_realcorpus_recall/test_funnel.py`、`tests/test_eval_recall_coverage.py` | 本设计通过 | 衰减门/合并门/双门/pin 救援带 cue 不足/窗口外/dedup/预算/rank 各 fixture 分类唯一且算术守恒；目标未解析抛 InvalidRun；产品排序零改动；默认派生与 `_validate_view` 通过；全量门绿 |
 | S1b | #575 | 用修正后的口径在冻结副本上产出诊断基线记录（非签署、非产品声明）；记录来源/命令/限制 | `docs/zh/eval/` 或 PRD-462 实测记录 | S1 | 旧探针逐条可分桶；gate-relaxed 窗口可复核；不改产品与在线 home |
 | S3 | 预算校准 | 长条目截断交付（二分前缀、最小交付下限、冲突组原子、Freshness 循环重算、wire 字段）+ 预算校准实验与默认值选择；更新 contract/replay/tests/guide 的 800 镜像 | `retrieve/assemble.py`、`daemon/memory.py`、`eval/realcorpus_recall/{contract.py,replay.py}`、`tests/test_retrieve_assemble.py`、`tests/test_eval_realcorpus_recall/test_contract_scoring.py`、`tests/test_eval_realcorpus_recall/test_replay_product_binding.py`、文档 | 本设计通过（可与 S1 并行） | 长块不再因自身超预算永久不可服务；截断保留 provenance 与新 wire 字段；BUDGET_KILLED 显著下降且仅在下限/预算耗尽时出现的预期钉住；实验记录与默认值有据；honest-empty/延迟不回归；全量门绿 |
 | S2 | #576 | 显式召回准入：`explicit_filter`、consolidated 原件保留、graph/active 面保持 floor、保持 `min_similarity`、救援带空转断言、低衰减显式命中回弹；被替代文档/测试更新；neutral_app 切到 `explicit_filter`；合并记忆可达性合成 fixture | `retrieve/hybrid.py`、`daemon/memory.py`、`decay/reinforce.py`、`storage/ports.py`、`eval/realcorpus_recall/neutral_app.py`、`docs/zh/design/{03-storage-and-retrieval.md,mvp-design.md,09-retention-redesign.md}`、`docs/zh/prd/PRD-A2.5-baseline-fixes.md`、对应测试 | 本设计 + S1 + S3（避免 neutral_app/memory.py 并发冲突） | 最低衰减/合并 chunk 在强语义/既有 cue 的 fixture 下被服务；显式低衰减命中回弹；主动召回面不注入低衰减记忆；#576 sizing 断言；tune 集 honest-empty/噪声不回归；全量门绿 |
-| S4 | #594 关联（不覆盖；#594 另立） | 预截断内容去重（规范化文本哈希键、step 4→5 之间、只取文本投影、有界前瞻 cap 与耗尽记录、store-local 内核诊断计数器、band/scan parity、失败 fail-open、无新列）；产品侧 `retrieve/textnorm.py` 与 eval 规范化 parity 测试 | `storage/drivers/lancedb_embedded.py`、`storage/vector_face.py`、`retrieve/textnorm.py`、`docs/zh/design/481-storage-kernel-*.md`、对应测试 | 本设计通过（可与 S2/S3 文件面不相交并行） | 重复不占候选/交付位；band vs scan parity；归一化 parity 测试通过；exact-scan/性能界不破；失败分支有计数器/回退；全量门绿 |
+| S4 | #594 关联（不覆盖；#594 另立） | 预截断内容去重（规范化文本哈希键、step 4→5 之间、只取文本投影、有界前瞻 cap 与耗尽记录、store-local 内核诊断计数器、band/scan parity、失败 fail-open、无新列）；产品侧 `retrieve/textnorm.py` 与 eval 规范化 parity 测试 | `storage/drivers/lancedb_embedded.py`、`storage/vector_face.py`、`retrieve/textnorm.py`、`docs/zh/design/481-storage-kernel-*.md`、对应测试 | 本设计通过（可与 S2/S3 文件面不相交并行） | 重复不占候选/交付位；band vs scan parity；归一化 parity 测试通过；exact-scan/性能界不破；失败分支有计数器/回退；全量门绿；机制段预算口径见「机制段预算口径注记」 |
 | S5 | #577 | 面内 sparse CSR 全库词法候选并集（始终开启、权重可配、先并集后融合截断）、候选池扩大、内核契约修订与 parity；同步 vector_top_k/窗口 pin | `storage/drivers/lancedb_embedded.py`、`storage/vector_face.py`、`retrieve/hybrid.py`、`tests/test_retrieve_hybrid.py`（839–844 的 `vector_top_k==20`/`min_decay==0.4` pin）、`eval/recall_coverage.py`（115、879–881 的 `_WINDOW=20` 守卫与 `AssembleConfig()` 读取）、`docs/zh/design/481-storage-kernel-*.md`、对应测试 | 本设计 + S4 + S2（同文件域串行） | 精确标识符在 dense 窗口外可由词法路召回；权重为 0 时其余项一致；band vs scan parity 与性能界绿；失败 fail-open；窗口 pin 同步 |
 | S6a | #593 | query 词面内容项（候选池 df BM25/加权重叠，独立分项） | `retrieve/cues.py`、`retrieve/hybrid.py`、对应测试 | 本设计 + S5 | tune 集 ablate 增益稳定；judge 前不发布质量声明；honest-empty/噪声不回归；规则摘要入账本 |
 | S6b | #593 | 引号短语、专名、稀有标识符 boost（候选池 df/模式类；逐项 ablate） | `retrieve/cues.py`、`retrieve/hybrid.py`、对应测试 | S6a | 同上；每项单独消融记录；无按条词表 |

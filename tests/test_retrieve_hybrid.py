@@ -136,6 +136,13 @@ def _write(stack: _Stack, stamp: ChunkStamp) -> None:
     seed_score(stack.scores, stamp)
 
 
+def _write_sharing_embedding(stack: _Stack, stamp: ChunkStamp, source_text: str) -> None:
+    """Write a chunk whose vector comes from `source_text`, not its own text."""
+    result = stack.embed.embed(source_text)
+    stack.vector.upsert_chunk(stamp, result.dense, result.sparse)
+    seed_score(stack.scores, stamp)
+
+
 def _props(node_type: NodeType) -> dict:
     if node_type is NodeType.PREFERENCE:
         return {
@@ -349,12 +356,12 @@ def test_prefilter_expresses_relax_pins_only_in_storage(stack) -> None:
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
-    _write(stack, _chunk("faded", "LanceDb loader", decay=0.3, entities=("LanceDb",)))
+    _write(stack, _chunk("faded", "LanceDb loader faded", decay=0.3, entities=("LanceDb",)))
     _write(
         stack,
-        _chunk("aged", "LanceDb loader", decay=0.3, entities=("LanceDb",), source=EXPLICIT_PIN_SOURCE),
+        _chunk("aged", "LanceDb loader aged", decay=0.3, entities=("LanceDb",), source=EXPLICIT_PIN_SOURCE),
     )
-    _write(stack, _chunk("healthy", "LanceDb loader", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("healthy", "LanceDb loader healthy", decay=0.9, entities=("LanceDb",)))
 
     result = stack.retrievers.build(config).recall(
         "lancedb loader",
@@ -531,11 +538,13 @@ def test_vector_track_flags_expired_window_from_chunk_text(stack) -> None:
 
 
 def test_expired_window_flag_ignores_ingested_at_and_decay(stack) -> None:
-    """D04 age negative: the verdict reads only text + now — identical texts at
-    different ages and decays carry the same flag."""
+    """D04 age negative: the verdict reads only text + now — the same expiry
+    marker at different ages and decays carries the same flag."""
     text = "use the shared ops runbook until 2026-09-08"
-    _write(stack, _chunk("c_old", text, decay=0.9, ingested_at=1.0, entities=("Ops",)))
-    _write(stack, _chunk("c_new", text, decay=0.5, ingested_at=_NOW - 86400, entities=("Ops",)))
+    _write(stack, _chunk("c_old", f"old copy. {text}", decay=0.9, ingested_at=1.0, entities=("Ops",)))
+    _write(
+        stack, _chunk("c_new", f"new copy. {text}", decay=0.5, ingested_at=_NOW - 86400, entities=("Ops",))
+    )
     result = _recall(stack, "ops runbook", _query_cues(("Ops",)), now=_NOW)
     flags = {c.id: c.expired_window for c in _chunk_candidates(result)}
     assert flags["c_old"] is True
@@ -590,7 +599,10 @@ def test_vector_track_scopes_to_profile(stack) -> None:
 
 def test_vector_track_caps_at_config_top_k(stack) -> None:
     for i in range(25):
-        _write(stack, _chunk(f"cap-{i:02d}", "LanceDb loader", decay=0.9, entities=("LanceDb",)))
+        _write(
+            stack,
+            _chunk(f"cap-{i:02d}", f"LanceDb loader {i:02d}", decay=0.9, entities=("LanceDb",)),
+        )
     result = _recall(stack, "lancedb loader", _query_cues(("LanceDb",)))
     assert len(_chunk_candidates(result)) == HybridConfig().vector_top_k
 
@@ -729,8 +741,16 @@ def test_cooccurrence_term_not_in_use_flag(stack) -> None:
 
 
 def test_situational_context_match_raises_cue_overlap_bounded(stack) -> None:
-    _write(stack, _chunk("c_none", "LanceDb loader config", decay=0.9, host="vim", entities=("LanceDb",)))
-    _write(stack, _chunk("c_match", "LanceDb loader config", decay=0.9, host="cursor", entities=("LanceDb",)))
+    _write_sharing_embedding(
+        stack,
+        _chunk("c_none", "LanceDb loader config vim", decay=0.9, host="vim", entities=("LanceDb",)),
+        "LanceDb loader config",
+    )
+    _write_sharing_embedding(
+        stack,
+        _chunk("c_match", "LanceDb loader config cursor", decay=0.9, host="cursor", entities=("LanceDb",)),
+        "LanceDb loader config",
+    )
     result = _recall(stack, "lancedb loader config", _query_cues(("LanceDb",), host="cursor"))
     match = next(c for c in _chunk_candidates(result) if c.id == "c_match")
     none = next(c for c in _chunk_candidates(result) if c.id == "c_none")
@@ -765,11 +785,16 @@ def test_tool_cue_overlap_activates_on_stored_tool_names(stack) -> None:
     """Option C repair: capture now fills chunk.cues.tools_used, so the stored
     side of the β_tool=0.25 overlap term is no longer always empty — a chunk
     carrying the queried tool name outranks an otherwise identical one."""
-    _write(
+    _write_sharing_embedding(
         stack,
-        _chunk("c_tool", "the LanceDb loader", decay=0.9, entities=("LanceDb",), tools=("bash",)),
+        _chunk("c_tool", "the LanceDb loader tool", decay=0.9, entities=("LanceDb",), tools=("bash",)),
+        "the LanceDb loader",
     )
-    _write(stack, _chunk("c_plain", "the LanceDb loader", decay=0.9, entities=("LanceDb",)))
+    _write_sharing_embedding(
+        stack,
+        _chunk("c_plain", "the LanceDb loader plain", decay=0.9, entities=("LanceDb",)),
+        "the LanceDb loader",
+    )
     result = _recall(stack, "lancedb loader", _query_cues(("LanceDb",), tools=("bash",)))
     tool_chunk = next(c for c in _chunk_candidates(result) if c.id == "c_tool")
     plain_chunk = next(c for c in _chunk_candidates(result) if c.id == "c_plain")
@@ -784,11 +809,16 @@ def test_tool_cue_overlap_fires_via_extract_cues_query_path(stack) -> None:
     query path — the tool name is extracted by extract_cues (not hand-built
     cues) — and proves the β_tool=0.25 overlap term fires on a matchable name
     (snake_case, backticked like a real query)."""
-    _write(
+    _write_sharing_embedding(
         stack,
-        _chunk("c_tool", "the LanceDb loader", decay=0.9, entities=("LanceDb",), tools=("run_tests",)),
+        _chunk("c_tool", "the LanceDb loader tool", decay=0.9, entities=("LanceDb",), tools=("run_tests",)),
+        "the LanceDb loader",
     )
-    _write(stack, _chunk("c_plain", "the LanceDb loader", decay=0.9, entities=("LanceDb",)))
+    _write_sharing_embedding(
+        stack,
+        _chunk("c_plain", "the LanceDb loader plain", decay=0.9, entities=("LanceDb",)),
+        "the LanceDb loader",
+    )
     query_text = "the `run_tests` loader for LanceDb"
     query = extract_cues(query_text)
     assert "run_tests" in query.cues.tools_used  # the real extractor sees the tool
@@ -825,8 +855,16 @@ def test_identical_inputs_identical_output(stack) -> None:
 
 
 def test_tie_break_by_stable_id(stack) -> None:
-    _write(stack, _chunk("chunk-b", "LanceDb loader", decay=0.9, entities=("LanceDb",)))
-    _write(stack, _chunk("chunk-a", "LanceDb loader", decay=0.9, entities=("LanceDb",)))
+    _write_sharing_embedding(
+        stack,
+        _chunk("chunk-b", "LanceDb loader b", decay=0.9, entities=("LanceDb",)),
+        "LanceDb loader",
+    )
+    _write_sharing_embedding(
+        stack,
+        _chunk("chunk-a", "LanceDb loader a", decay=0.9, entities=("LanceDb",)),
+        "LanceDb loader",
+    )
     result = _recall(stack, "lancedb loader", _query_cues(("LanceDb",)))
     ids = [c.id for c in _chunk_candidates(result)]
     assert ids[0] == "chunk-a"
