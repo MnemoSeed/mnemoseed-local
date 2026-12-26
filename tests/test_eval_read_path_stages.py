@@ -25,7 +25,7 @@ from mnemoseed_local.eval import read_path_stages as stages
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
 from mnemoseed_local.storage.factory import build_stores
-from mnemoseed_local.storage.ports import ChunkFilter
+from mnemoseed_local.storage.ports import ChunkFilter, SparseVector
 from mnemoseed_local.storage.score_store import ScoreUpdate
 
 _PROFILE = "default"  # the profile the record measures
@@ -143,6 +143,53 @@ def test_the_staged_pass_mirrors_the_dedup_step_with_duplicate_text(
     staged_ids = [hit.chunk.chunk_id for hit in staged.hits]
     assert "c_dup" not in measured_ids
     assert staged_ids == measured_ids
+    assert after == before
+
+
+def test_the_staged_pass_mirrors_the_sparse_union_beyond_the_dense_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lexical window union and its final fusion are part of the staged pass."""
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    entries: list[tuple[ChunkStamp, list[float], SparseVector | None]] = []
+    scores: list[ScoreUpdate] = []
+    for index in range(60):
+        cosine = 0.9 - index * 0.001
+        rest = max(0.0, 1.0 - cosine * cosine) ** 0.5
+        vector = [cosine, rest] + [0.0] * (_DIM - 2)
+        stamp = _stamp(f"sp{index:02d}")
+        entries.append((stamp, vector, SparseVector((9,), (1.0,))))
+        scores.append(ScoreUpdate(chunk_id=stamp.chunk_id, decay_weight=1.0, last_reinforced=1.0))
+    target = _stamp("z-target")
+    target_vector = [0.05, max(0.0, 1.0 - 0.05 * 0.05) ** 0.5] + [0.0] * (_DIM - 2)
+    entries.append((target, target_vector, SparseVector((7,), (1.0,))))
+    scores.append(ScoreUpdate(chunk_id="z-target", decay_weight=1.0, last_reinforced=1.0))
+    driver.upsert_chunks(entries)
+    driver._scores.record_new(scores)  # noqa: SLF001 - the weights the ranking joins
+    query_dense = [1.0] + [0.0] * (_DIM - 1)
+    query_sparse = SparseVector((7,), (1.0,))
+
+    measured = driver.search(query_dense, query_sparse, _filter(), 2)
+    before = (
+        driver_module.dedup_collapsed(),
+        driver_module.dedup_lookahead_exhausted(),
+        driver_module.sparse_union_added(),
+        driver_module.sparse_union_failures(),
+    )
+    staged = stages.staged_search(driver, query_dense, query_sparse, _filter(), 2)
+    after = (
+        driver_module.dedup_collapsed(),
+        driver_module.dedup_lookahead_exhausted(),
+        driver_module.sparse_union_added(),
+        driver_module.sparse_union_failures(),
+    )
+
+    assert measured[0].chunk.chunk_id == "z-target"
+    assert [(hit.chunk, hit.similarity) for hit in staged.hits] == [
+        (hit.chunk, hit.similarity) for hit in measured
+    ]
+    assert staged.counts["hits"] == 2
     assert after == before
 
 

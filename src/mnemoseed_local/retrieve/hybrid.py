@@ -67,6 +67,7 @@ from mnemoseed_local.storage.ports import (
     RecallSurface,
     VectorStore,
 )
+from mnemoseed_local.storage.vector_face import fusion_weights
 from mnemoseed_local.util.daemon_executor import DaemonExecutor
 
 # beta-internal component weights (FR-3.14: context stays a low-weight cue)
@@ -92,9 +93,17 @@ class HybridConfig:
     Defaults: alpha=1.0, beta=1.0, gamma=0.2, delta=0.5; candidate-pool decay
     floor 0.4 (design item 2: decay_weight < 0.4 never enters the pool);
     store-similarity floor 0.45 on ordinary vector hits (rescued pins bypass
-    it); per-track pools capped at 20; graph 1-hop degree centrality saturates
+    it); per-track pools capped at 24 unique candidates (at least 3x the
+    delivered top_k=8) and graph 20; graph 1-hop degree centrality saturates
     at 8 neighbors. The rescue band (design/09 §3.5) admits flashbulb pins
     below the main floor when the cue match is strong enough.
+
+    ``fusion_dense_weight`` and ``fusion_sparse_weight`` weight the store-level
+    dense and sparse similarity terms (the sparse term carries the lexical
+    signal; defaults 0.5/0.5 keep the frozen gated fusion). A zero sparse
+    weight disables the sparse term and leaves the dense-only answer
+    byte-identical; a zero dense weight removes the dense contribution and its
+    floor gate.
     """
 
     weight_semantic: float = 1.0
@@ -105,9 +114,11 @@ class HybridConfig:
     min_similarity: float = 0.45
     rescue_min_decay: float = DEFAULT_RECALL_RESCUE_FLOOR
     rescue_cue_min: float = DEFAULT_RECALL_RESCUE_CUE_MIN
-    vector_top_k: int = 20
+    vector_top_k: int = 24
     graph_top_k: int = 20
     centrality_saturation: int = 8
+    fusion_dense_weight: float = 0.5
+    fusion_sparse_weight: float = 0.5
 
 
 # ---------------------------------------------------------------- output types
@@ -291,27 +302,29 @@ class HybridRetriever:
     ) -> tuple[list[Candidate], int]:
         embedding = embedder.embed(query_text)
         explicit = surface is RecallSurface.EXPLICIT
-        hits = vector_store.search(
-            embedding.dense,
-            embedding.sparse,
-            self.explicit_filter(profile_id)
-            if explicit
-            else ChunkFilter(
-                profile_id=profile_id,
-                # Route (b) of design/09 §3.5: the two-band admission lives IN
-                # the storage prefilter via the additive pin-class flag —
-                # sub-floor rows must be explicit pins, so faded non-pin chunks
-                # never consume vector top-K slots. The joint pin-class +
-                # cue-match condition below stays as defense-in-depth.
-                min_decay=config.min_decay,
-                pin_min_decay=config.rescue_min_decay,
-                # Merged chunks are the fact's retained evidence scene, never
-                # fresh recall surface: the dream merge marks them consolidated
-                # (design/03 §4, same semantics as the Freshness Guard probe).
-                consolidated=False,
-            ),
-            config.vector_top_k,
-        )
+        sparse = embedding.sparse if config.fusion_sparse_weight > 0.0 else None
+        with fusion_weights(config.fusion_dense_weight, config.fusion_sparse_weight):
+            hits = vector_store.search(
+                embedding.dense,
+                sparse,
+                self.explicit_filter(profile_id)
+                if explicit
+                else ChunkFilter(
+                    profile_id=profile_id,
+                    # Route (b) of design/09 §3.5: the two-band admission lives IN
+                    # the storage prefilter via the additive pin-class flag —
+                    # sub-floor rows must be explicit pins, so faded non-pin chunks
+                    # never consume vector top-K slots. The joint pin-class +
+                    # cue-match condition below stays as defense-in-depth.
+                    min_decay=config.min_decay,
+                    pin_min_decay=config.rescue_min_decay,
+                    # Merged chunks are the fact's retained evidence scene, never
+                    # fresh recall surface: the dream merge marks them consolidated
+                    # (design/03 §4, same semantics as the Freshness Guard probe).
+                    consolidated=False,
+                ),
+                config.vector_top_k,
+            )
         candidates: list[Candidate] = []
         floor_dropped = 0
         for hit in hits:

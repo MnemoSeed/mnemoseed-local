@@ -1,9 +1,10 @@
-"""The recall read path: six ordered steps of the exact scan.
+"""The recall read path: the ordered steps of the exact scan.
 
 The order is the contract (storage kernel v2 §3.3, v3 R2): static admission on
 the vector table, exact cosine over that id set, a left join of the current
-scores, the dynamic gate over the FULL admission set, a DENSE truncation to the
-candidate window, then sparse fusion inside that window and a top-k slice.
+scores, the dynamic gate over the FULL admission set, content dedup into the
+dense candidate window, then the full-library sparse lexical window unioned
+with the dense window before fusion and the top-k slice.
 
 Each test below pins one of those steps through the public ``search`` surface.
 """
@@ -178,13 +179,13 @@ def test_a_rescued_pin_enters_through_the_band_and_a_plain_row_does_not(stack: _
 # ------------------------------------------------- truncation is by dense
 
 
-def test_truncation_uses_dense_similarity_not_the_fused_score(stack: _Stack) -> None:
-    """A sparse-heavy row outside the dense window never enters the result.
+def test_the_sparse_lexical_arm_recalls_rows_outside_the_dense_window(stack: _Stack) -> None:
+    """The lexical arm ranks the full admission set, not only the dense window.
 
-    Thirty rows carry a perfect sparse match (the fused score would lift them
-    above every dense-strong row) while ranking below the candidate window on
-    dense similarity. Truncating by the fused score instead of by dense would
-    surface them; a candidate window cut by dense similarity cannot.
+    Seventy rows carry higher dense similarity while ranking below the window on
+    the lexical leg; thirty rows carry a perfect sparse match but a tiny dense
+    similarity. The sparse window is unioned with the dense window before fusion,
+    so the lexical rows are served; without the sparse leg they stay absent.
     """
     query_sparse = SparseVector(indices=(7,), values=(1.0,))
     for index in range(70):
@@ -198,9 +199,11 @@ def test_truncation_uses_dense_similarity_not_the_fused_score(stack: _Stack) -> 
 
     stack.select()
     split = stack.search(top_k=5, sparse=query_sparse)
+    dense_only = stack.search(top_k=5, sparse=None)
 
-    assert not any(chunk_id.startswith("sparse") for chunk_id in _ids(split))
+    assert all(chunk_id.startswith("sparse") for chunk_id in _ids(split))
     assert len(_ids(split)) == 5
+    assert not any(chunk_id.startswith("sparse") for chunk_id in _ids(dense_only))
 
 
 # ------------------------------------------------------- the score join

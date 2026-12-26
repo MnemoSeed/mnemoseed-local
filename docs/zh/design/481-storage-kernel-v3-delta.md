@@ -27,10 +27,10 @@ CREATE TABLE score_meta (
 
 替换 v2 §3.3 的第 5、6 步：
 
-> 5. **按稠密相似度**截断到 `candidate_k = max(top_k*4, top_k+50)` 的**唯一内容候选**：先按 `mnemoseed-normalize/1` 的 `text_sha256` 折叠内容相同的拷贝，保留 dense 排序最前的代表；有界前瞻 `lookahead_cap = max(candidate_k * 4, 256)` 行，触顶且窗口未满时记录 `dedup_lookahead_exhausted`。文本只做 `chunk_id`+`text` 投影读取，失败 fail-open 回退到 dense 窗口。
-> 6. 只在这批唯一候选上做 sparse 融合，按融合分数排序，取 `top_k`（与今天的 `:370-377` 同序）。
+> 5. **内容去重与 dense 窗口**：先按 `mnemoseed-normalize/1` 的 `text_sha256` 折叠内容相同的拷贝（dense 排序最前的代表），再取 `candidate_k = max(top_k*4, top_k+50)` 个唯一内容候选；有界前瞻 `lookahead_cap = max(candidate_k * 4, 256)` 行，触顶且窗口未满时记录 `dedup_lookahead_exhausted`。文本只做 `chunk_id`+`text` 投影读取，失败 fail-open 回退到 dense 窗口。
+> 6. **稀疏词法窗口并集与融合（S5）**：查询 sparse 存在且稀疏权重 >0 时，用 face 的稀疏 CSR 视图（索引、数值、范数及由其派生的按 token 列倒排视图）对完整动态门准入集计算稀疏余弦，取稀疏唯一候选窗口（同 `candidate_k`、`text_sha256` 去重与有界前瞻 `max(candidate_k * 2, 192)`；与 dense 同内容的候选不占新槽并保留融合分更高代表），在融合/截断前与 step 5 的 dense 窗口并集；按 `HybridConfig.fusion_dense_weight` / `fusion_sparse_weight`（默认 0.5/0.5，复现原门控融合）排序取 `top_k`，只水化最终候选并以精确行 sparse 余弦重算相似度。稀疏权重 0 时其余项字节结果不变且与 sparse 禁用一致；sparse 计算/并集/稀疏去重失败时 fail-open 回退到前一版「dense 窗口内 sparse 融合」并记 `sparse_union_failures` 与 ERROR 日志；`sparse_union_added` 记成功新增候选。候选宽度默认 `HybridConfig.vector_top_k=24`（≥3× `top_k=8`）。
 
-v2 把融合放在截断之前是错的：那会让候选集与今天不同，AC-2 在构造上不可达。
+v2 把融合放在截断之前是错的：它会让候选集与今天不同，AC-2 在构造上不可达。S5 的修订只对**稀疏词法窗口**在截断前并集；dense 截断本身仍在融合之前，且 S5 明确保留「权重为 0 时该项贡献为 0 且其余项字节结果不变」与 band/scan 同算法同答案。
 
 ## R3（B2 残余）— 接缝放在端口读取层，不是调用点
 
@@ -74,9 +74,11 @@ v2 把融合放在截断之前是错的：那会让候选集与今天不同，AC
 
 替换 v2 §5 的「`face.version == table.version` 否则重建」：
 
-> 向量面以 **`(dataset_id, vector_epoch)`** 为身份。`vector_epoch` **只**由 `upsert_chunk(s)` / `delete_chunk` / `purge_range` 递增；`mark_consolidated`（`:250`）、`update_chunk_state`（`:346`）、`optimize`/cleanup **绝不**递增。用 `table.version` 相等的写法是错的：非向量写入每次都会加版本（导致每次 reconcile 都重建 89 MB–4.1 GB），而 S3 的覆盖式重建会让「版本 1」与新建实例的「版本 1」内容不同却相等。
+> **face 陈旧规则（实际实现，R8 更正）**：`_current_face` 以 probe 句柄读出的 **`(table.version, count_rows)`** 二元组为准：版本变（同计数原地改写）或计数变（增删行）即重建 face；这是进程内 face 的真实身份/刷新规则，**不**在每次读路径上比较 `dataset_id`/`vector_epoch`。`dataset_id` 用于启动时的数据集身份配对（`_pair_dataset_identity`）与行地址缓存键 `(dataset_id, table.version)`；`vector_epoch` 不是 face 的读路径失效字段。覆盖式重建通过重开表与版本变化触发重建；非向量写入（`mark_consolidated`、`update_chunk_state`）会使 `table.version` 递增，从而触发下一次读前重建（本实现接受这一成本，早期「绝不递增」的设想未落地）。
 >
-> **内容去重不引入新身份/失效面**：预截断内容去重不维护文本或持久缓存，每次读取直接对当前表做只取 `chunk_id`+`text` 的投影（`text_sha256` 另有一个按文本内容作键、上限 1024 条 / 4M 字符的纯函数记忆化，不持有数据集状态）。为按行地址取文本而保留的 `chunk_id -> _rowid` 行地址缓存以 **`(dataset_id, table.version)`** 为身份（`dataset_id` 每个表版本只读一次）：table.version 随每次写入/重写递增（失效频率不低于 `vector_epoch`，optimize/compaction 也会使旧行地址失效），键不一致即重建；缓存受 32 MiB 内存界约束（按实测约 149 B/行约 225k 行），超出上限或缺失 id 时改用过滤后的 `chunk_id -> _rowid` 查询再按行地址取 `chunk_id`+`text`；投影缺失 id 计入 `dedup_shortfalls` 并告警，缺行按唯一候选 fail-open。`eval` 的 staged pass 以 `count=False` 调同一 helper，不移动 store-local 去重计数器。去重结果随当前读取的表版本自然更新，无需新增 `(dataset_id, vector_epoch)` 校验。
+> **内容去重不引入新身份/失效面**：预截断内容去重不维护文本或持久缓存，每次读取直接对当前表做只取 `chunk_id`+`text` 的投影（`text_sha256` 另有一个按文本内容作键、上限 1024 条 / 4M 字符的纯函数记忆化，不持有数据集状态）。为按行地址取文本而保留的 `chunk_id -> _rowid` 行地址缓存以 **`(dataset_id, table.version)`** 为身份（`dataset_id` 每个表版本只读一次）：table.version 随每次写入/重写递增（optimize/compaction 也会使旧行地址失效），键不一致即重建；缓存受 32 MiB 内存界约束（按实测约 149 B/行约 225k 行），超出上限或缺失 id 时改用过滤后的 `chunk_id -> _rowid` 查询再按行地址取 `chunk_id`+`text`；投影缺失 id 计入 `dedup_shortfalls` 并告警，缺行按唯一候选 fail-open。`eval` 的 staged pass 以 `count=False` 调同一 helper，不移动 store-local 去重计数器。去重结果随当前读取的表版本自然更新，无需新增 `(dataset_id, vector_epoch)` 校验。
+>
+> **稀疏 CSR 视图的身份/失效（S5）**：稀疏词法候选由进程内 face 的 CSR 索引（`indptr`/`indices`/`data` 与每行范数）及其派生的按 token 列倒排视图（列偏移、行号、数值）回答，数据源是既有 `vector_sparse` 列，不新增列、不新增 `_indices/` 或任何持久化结构。派生视图没有独立身份：它随 CSR 在完整构建后建立，在增量写入非空稀疏行、删除后的压缩（`_compact_sparse` 标脏并清空派生数组，下一次稀疏读取前在 face 锁内重建）或覆盖式重建时标脏；该视图随 face 的完整构建与 `(table.version, count_rows)` 失配触发的重建一起重建；同进程写入在 `upsert_chunk(s)` 时追加 slot 并同步追加稀疏行、同 id 覆盖退役旧 slot、删除留 tombstone、压缩重建将存活 slot 的稀疏行一并重排。**快照绑定**：dense 排名（ids→slot）与全库稀疏分数向量由 `VectorFace.rank_with_slots_and_sparse` 在同一 face 锁快照内取得（`_split_search` 在并集路径只保存并使用该快照；`rank_with_slots`/`sparse_score_vector` 仍供其他调用方），因此并发 `_compact` 的 slot 重排不会发生在两者之间、不会把另一行的余弦归给旧 slot；快照阶段或并集阶段任一步失败都进入 `sparse_union_failures` + ERROR 日志的 dense 窗口 fail-open。查询 sparse 与索引均在内存中计算，结果确定性、无模型调用。
 
 ## R9（NV8）— 评分行删除契约
 

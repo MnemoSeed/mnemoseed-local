@@ -28,7 +28,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any
 
@@ -96,6 +96,7 @@ from mnemoseed_local.storage.vector_face import (
     FaceRow,
     VectorFace,
     band_covers,
+    current_fusion_weights,
     face_row_from_columns,
     rebuild_interval_s,
 )
@@ -250,6 +251,35 @@ def _fused_similarity(dense_sim: float, sparse_sim: float | None) -> float:
     return max(dense_sim, fused) if sparse_sim > 0.0 else fused
 
 
+def _weighted_similarity(
+    dense_sim: float, sparse_sim: float | None, dense_weight: float, sparse_weight: float
+) -> float:
+    """Weighted dense/sparse fusion with the dense floor gate.
+
+    For non-negative weights: ``fused = dense_weight*dense + sparse_weight*sparse``;
+    when ``sparse > 0`` and ``dense_weight > 0`` the dense floor gate returns
+    ``max(floor, fused)`` with ``floor = dense`` for ``dense_weight >= 0.5`` and
+    ``dense * (dense_weight / 0.5)`` below that; ``sparse <= 0`` returns
+    ``fused``. ``sparse is None`` or a zero sparse weight returns the dense-only
+    value (or 0.0 with a zero dense weight), keeping the answer byte-identical to
+    a disabled sparse term. The default (0.5, 0.5) is ``_fused_similarity``. A
+    zero dense weight removes the dense contribution and its floor gate while
+    the dense candidate window is still built and the sparse term keeps its own
+    bytes.
+    """
+    if sparse_sim is None or sparse_weight == 0.0:
+        return dense_sim if dense_weight > 0.0 else 0.0
+    fused = dense_weight * dense_sim + sparse_weight * sparse_sim
+    if sparse_sim > 0.0 and dense_weight > 0.0:
+        floor = (
+            dense_sim
+            if dense_weight >= _DENSE_FUSION_WEIGHT
+            else dense_sim * (dense_weight / _DENSE_FUSION_WEIGHT)
+        )
+        return max(floor, fused)
+    return fused
+
+
 _NEAR_DUP_PREFILTER_K = 50
 _NEAR_DUP_WIDEN_MARGIN = 0.05
 _NEAR_DUP_WIDEN_FACTOR = 4
@@ -268,6 +298,8 @@ def near_duplicate_widenings() -> int:
 #: factor, with a floor, so a duplicate-heavy head cannot scan the whole set.
 _DEDUP_LOOKAHEAD_FACTOR = 4
 _DEDUP_LOOKAHEAD_FLOOR = 256
+_SPARSE_DEDUP_LOOKAHEAD_FACTOR = 2
+_SPARSE_DEDUP_LOOKAHEAD_FLOOR = 192
 
 #: Row-address map memory bound: measured ~149 bytes per chunk_id entry
 #: (dict slot, key string, int), so 32 MiB holds about 225k rows. Larger
@@ -281,6 +313,24 @@ _dedup_lookahead_exhausted_count = 0
 _dedup_failure_count = 0
 _dedup_shortfall_count = 0
 _dedup_exhausted_warned = False
+_sparse_union_failure_count = 0
+_sparse_union_added_count = 0
+
+#: Sparse arm page size and the union switch. The switch is a measurement seam
+#: only (it prices the same-tree short-circuit baseline); it is not product
+#: configuration and the product read path always runs with the union enabled.
+_SPARSE_FACE_PAGE = 2048
+_SPARSE_UNION_ENABLED = True
+
+_TEXT_MISSING = object()
+
+
+@dataclass(frozen=True)
+class _UniqueWalk:
+    """One bounded content-dedup walk: its entries and the hashes it kept."""
+
+    unique: list[Any]
+    hashes_by_id: dict[str, str]
 
 
 def dedup_collapsed() -> int:
@@ -309,6 +359,20 @@ def dedup_shortfalls() -> int:
     missing row is kept as a unique candidate; approximate under concurrent
     reads (unlocked counter, diagnostics only)."""
     return _dedup_shortfall_count
+
+
+def sparse_union_failures() -> int:
+    """Total reads whose sparse lexical union failed and fell open to the
+    dense-window answer; approximate under concurrent reads (unlocked counter,
+    diagnostics only)."""
+    return _sparse_union_failure_count
+
+
+def sparse_union_added() -> int:
+    """Total sparse-arm candidates added beyond the dense window in successful
+    unions; approximate under concurrent reads (unlocked counter, diagnostics
+    only)."""
+    return _sparse_union_added_count
 
 
 def _escape(value: object) -> str:
@@ -1496,13 +1560,13 @@ class LanceDbEmbeddedStore:
         filter: ChunkFilter,
         top_k: int,
     ) -> list[SearchHit]:
-        """The read path: admit, score, join, gate, dedup, truncate, fuse.
+        """The read path: admit, score, join, gate, dedup, union, fuse.
 
         The order is the contract (storage kernel v2 §3.3, v3 R2): the dynamic
         gate applies to the FULL admission set before any truncation, so a
         sub-floor row never consumes a candidate slot; content duplicates are
-        then collapsed before the dense truncation, so no copy takes a window
-        slot from a unique row.
+        then collapsed before truncation; the full-library sparse lexical window
+        is unioned with the dense window before fusion.
         """
         scores = self._scores
         if scores is None:
@@ -1517,14 +1581,29 @@ class LanceDbEmbeddedStore:
         ids = self._admit_ids(face, admission)
         if not ids:
             return []
-        # 2. exact cosine over the admission set (the in-process face).
-        scored = face.rank(ids, numpy.asarray(dense, dtype=numpy.float32))
+        dense_weight, sparse_weight = current_fusion_weights()
+        if sparse is not None and sparse_weight <= 0.0:
+            sparse = None
+        dense_query = numpy.asarray(dense, dtype=numpy.float32)
+        sparse_full_scores: numpy.ndarray | None = None
+        sparse_snapshot_error: BaseException | None = None
+        # 2. exact cosine over the admission set (the in-process face), bound
+        #    to the same face snapshot as the sparse score vector when active.
+        if sparse is not None and _SPARSE_UNION_ENABLED:
+            try:
+                scored, sparse_full_scores = face.rank_with_slots_and_sparse(ids, dense_query, sparse)
+            except Exception as exc:
+                sparse_snapshot_error = exc
+                scored = face.rank_with_slots(ids, dense_query)
+        else:
+            scored = face.rank_with_slots(ids, dense_query)
         # 3. left join the current scores; a missing row resolves to its default.
         current: dict[str, ChunkScore] = dict(scores.get_many(ids))
         now = time.time()
-        admitted: list[tuple[FaceRow, float, ChunkScore]] = []
+        admitted: list[tuple[FaceRow, float, ChunkScore, int]] = []
+        admitted_slots: list[int] = []
         # 4. the dynamic gate over the FULL admission set, before truncation.
-        for row, similarity in scored:
+        for row, slot, similarity in scored:
             state = current.get(row.chunk_id) or default_score(
                 row.chunk_id,
                 confidence=row.confidence,
@@ -1535,36 +1614,408 @@ class LanceDbEmbeddedStore:
                 now=now,
             )
             if rank.admits(state.decay_weight, explicit_pin=row.explicit_pin):
-                admitted.append((row, similarity, state))
+                admitted.append((row, similarity, state, slot))
+                admitted_slots.append(slot)
+        if not admitted:
+            return []
+        window = max(top_k * 4, top_k + 50)
+        text_cache: dict[str, Any] = {}
+        text_hash_cache: dict[str, str] = {}
         # 5. collapse content-identical copies, then truncate by DENSE similarity
         #    to the candidate window.
-        candidates = self._dedup_candidates(admitted, max(top_k * 4, top_k + 50))
-        if not candidates:
+        dense_walk = self._dense_walk(
+            admitted, window, count=True, text_cache=text_cache, text_hash_cache=text_hash_cache
+        )
+        dense_candidates = dense_walk.unique
+        if not dense_candidates:
             return []
-        # 6. fuse sparse inside that window, order by the fused score.
-        rows = self._rows_by_ids([row.chunk_id for row, _, _ in candidates])
+        if sparse is None:
+            return self._dense_only_hits(dense_candidates, top_k, dense_weight)
+        if not _SPARSE_UNION_ENABLED:
+            return self._window_fusion_hits(dense_candidates, sparse, top_k, dense_weight, sparse_weight)
+        if sparse_snapshot_error is not None or sparse_full_scores is None:
+            return self._sparse_union_fallback(
+                dense_candidates,
+                sparse,
+                top_k,
+                dense_weight,
+                sparse_weight,
+                error=sparse_snapshot_error,
+            )
+        # 6. union the full-library sparse lexical window with the dense window
+        #    before fusion; a sparse failure falls open to the window answer.
+        try:
+            sparse_walk, sparse_scores, replacements = self._sparse_union_candidates(
+                admitted,
+                admitted_slots,
+                sparse_full_scores,
+                window,
+                dense_walk=dense_walk,
+                text_cache=text_cache,
+                text_hash_cache=text_hash_cache,
+                dense_weight=dense_weight,
+                sparse_weight=sparse_weight,
+            )
+            return self._union_hits(
+                dense_candidates,
+                dense_walk,
+                sparse_walk,
+                sparse_scores,
+                replacements,
+                sparse,
+                top_k,
+                dense_weight,
+                sparse_weight,
+            )
+        except Exception as exc:
+            return self._sparse_union_fallback(
+                dense_candidates,
+                sparse,
+                top_k,
+                dense_weight,
+                sparse_weight,
+                error=exc,
+            )
+
+    def _sparse_union_fallback(
+        self,
+        dense_candidates: list[Any],
+        sparse: SparseVector,
+        top_k: int,
+        dense_weight: float,
+        sparse_weight: float,
+        *,
+        error: BaseException | None = None,
+    ) -> list[SearchHit]:
+        global _sparse_union_failure_count
+        _sparse_union_failure_count += 1
+        logger.error(
+            "sparse lexical union failed; falling back to the dense window with in-window sparse fusion",
+            exc_info=(type(error), error, error.__traceback__) if error is not None else True,
+        )
+        return self._window_fusion_hits(dense_candidates, sparse, top_k, dense_weight, sparse_weight)
+
+    def _dense_only_hits(
+        self,
+        dense_candidates: list[Any],
+        top_k: int,
+        dense_weight: float,
+    ) -> list[SearchHit]:
+        ordered = sorted(
+            dense_candidates,
+            key=lambda entry: (-_weighted_similarity(entry[1], None, dense_weight, 0.0), entry[0].chunk_id),
+        )
+        selection = ordered[:top_k]
+        rows = self._rows_by_ids([entry[0].chunk_id for entry in selection])
         hits: list[SearchHit] = []
-        for row, similarity, state in candidates:
+        for row, similarity, state, _slot in selection:
             stored = rows.get(row.chunk_id)
             if stored is None:
                 continue
-            sparse_sim = self._sparse_similarity(sparse, stored) if sparse is not None else None
             hits.append(
                 SearchHit(
                     chunk=self._to_stamp(stored, score=state),
-                    similarity=float(_fused_similarity(similarity, sparse_sim)),
+                    similarity=float(_weighted_similarity(similarity, None, dense_weight, 0.0)),
                 )
             )
         hits.sort(key=_rank_key)
         return hits[:top_k]
 
+    def _window_fusion_hits(
+        self,
+        dense_candidates: list[Any],
+        sparse: SparseVector,
+        top_k: int,
+        dense_weight: float,
+        sparse_weight: float,
+    ) -> list[SearchHit]:
+        rows = self._rows_by_ids([entry[0].chunk_id for entry in dense_candidates])
+        hits: list[SearchHit] = []
+        for row, similarity, state, _slot in dense_candidates:
+            stored = rows.get(row.chunk_id)
+            if stored is None:
+                continue
+            sparse_sim = self._sparse_similarity(sparse, stored)
+            hits.append(
+                SearchHit(
+                    chunk=self._to_stamp(stored, score=state),
+                    similarity=float(
+                        _weighted_similarity(similarity, sparse_sim, dense_weight, sparse_weight)
+                    ),
+                )
+            )
+        hits.sort(key=_rank_key)
+        return hits[:top_k]
+
+    def _sparse_union_candidates(
+        self,
+        admitted: list[tuple[FaceRow, float, ChunkScore, int]],
+        admitted_slots: list[int],
+        full_scores: numpy.ndarray,
+        window: int,
+        *,
+        dense_walk: _UniqueWalk,
+        text_cache: dict[str, Any],
+        text_hash_cache: dict[str, str],
+        dense_weight: float,
+        sparse_weight: float,
+        count: bool = True,
+    ) -> tuple[_UniqueWalk, dict[str, float], dict[str, tuple[FaceRow, float, ChunkScore, float]]]:
+        slot_array = numpy.asarray(admitted_slots, dtype=numpy.int64)
+        scores_array = full_scores[slot_array] if slot_array.size else numpy.zeros(0, dtype=numpy.float64)
+        dense_by_id = {entry[0].chunk_id: entry for entry in dense_walk.unique}
+        scores: dict[str, float] = {}
+        for entry in dense_walk.unique:
+            chunk_id = entry[0].chunk_id
+            scores[chunk_id] = float(full_scores[entry[3]])
+        positive = numpy.flatnonzero(scores_array > 0.0)
+        if positive.size == 0:
+            return _UniqueWalk([], {}), scores, {}
+        cap = max(window * _SPARSE_DEDUP_LOOKAHEAD_FACTOR, _SPARSE_DEDUP_LOOKAHEAD_FLOOR)
+        if positive.size > cap:
+            values = scores_array[positive]
+            threshold = numpy.partition(values, values.size - cap)[values.size - cap]
+            chosen = positive[values >= threshold]
+        else:
+            chosen = positive
+        ordered: list[tuple[FaceRow, float, ChunkScore, float]] = [
+            (
+                admitted[int(index)][0],
+                admitted[int(index)][1],
+                admitted[int(index)][2],
+                float(scores_array[int(index)]),
+            )
+            for index in chosen.tolist()
+        ]
+        ordered.sort(key=lambda entry: (-entry[3], entry[0].chunk_id))
+        if len(ordered) > cap:
+            ordered = ordered[:cap]
+        dense_by_hash: dict[str, tuple[FaceRow, float, ChunkScore, float]] = {}
+        for chunk_id, content_hash in dense_walk.hashes_by_id.items():
+            entry = dense_by_id.get(chunk_id)
+            if entry is not None:
+                dense_by_hash[content_hash] = (
+                    entry[0],
+                    entry[1],
+                    entry[2],
+                    float(scores.get(chunk_id, 0.0)),
+                )
+        replacements: dict[str, tuple[FaceRow, float, ChunkScore, float]] = {}
+
+        def consider(entry: Any, content_hash: str) -> None:
+            dense_entry = dense_by_hash.get(content_hash)
+            if dense_entry is None:
+                return
+            current = replacements.get(content_hash, dense_entry)
+            candidate_fused = _weighted_similarity(entry[1], entry[3], dense_weight, sparse_weight)
+            current_fused = _weighted_similarity(current[1], current[3], dense_weight, sparse_weight)
+            if candidate_fused > current_fused:
+                replacements[content_hash] = entry
+
+        walked = self._walk_unique(
+            ordered,
+            window,
+            count=count,
+            skip_hashes=set(dense_walk.hashes_by_id.values()),
+            text_cache=text_cache,
+            text_hash_cache=text_hash_cache,
+            lookahead_cap=cap,
+            batch_size=cap,
+            total_ordered=int(positive.size),
+            on_duplicate=consider,
+        )
+        return walked, scores, replacements
+
+    def _union_hits(
+        self,
+        dense_candidates: list[Any],
+        dense_walk: _UniqueWalk,
+        sparse_walk: _UniqueWalk,
+        sparse_scores: dict[str, float],
+        replacements: dict[str, tuple[FaceRow, float, ChunkScore, float]],
+        sparse: SparseVector,
+        top_k: int,
+        dense_weight: float,
+        sparse_weight: float,
+        count: bool = True,
+    ) -> list[SearchHit]:
+        global _sparse_union_added_count
+        replacement_by_dense_id = {
+            chunk_id: replacements[content_hash]
+            for chunk_id, content_hash in dense_walk.hashes_by_id.items()
+            if content_hash in replacements
+        }
+        union: list[tuple[FaceRow, float, ChunkScore, float]] = []
+        seen_ids: set[str] = set()
+        for row, similarity, state, _slot in dense_candidates:
+            entry = replacement_by_dense_id.get(row.chunk_id)
+            if entry is None:
+                entry = (row, similarity, state, float(sparse_scores.get(row.chunk_id, 0.0)))
+            union.append(entry)
+            seen_ids.add(entry[0].chunk_id)
+        added = 0
+        for entry in sparse_walk.unique:
+            chunk_id = entry[0].chunk_id
+            if chunk_id in seen_ids:
+                continue
+            seen_ids.add(chunk_id)
+            union.append(entry)
+            added += 1
+        if count:
+            _sparse_union_added_count += added
+        ordered = sorted(
+            union,
+            key=lambda entry: (
+                -_weighted_similarity(entry[1], entry[3], dense_weight, sparse_weight),
+                entry[0].chunk_id,
+            ),
+        )
+        selection = ordered[:top_k]
+        rows = self._rows_by_ids([entry[0].chunk_id for entry in selection])
+        hits: list[SearchHit] = []
+        for row, similarity, state, _approx in selection:
+            stored = rows.get(row.chunk_id)
+            if stored is None:
+                continue
+            sparse_sim = self._sparse_similarity(sparse, stored)
+            hits.append(
+                SearchHit(
+                    chunk=self._to_stamp(stored, score=state),
+                    similarity=float(
+                        _weighted_similarity(similarity, sparse_sim, dense_weight, sparse_weight)
+                    ),
+                )
+            )
+        hits.sort(key=_rank_key)
+        return hits[:top_k]
+
+    def _dense_walk(
+        self,
+        admitted: list[Any],
+        window: int,
+        *,
+        count: bool,
+        text_cache: dict[str, Any] | None = None,
+        text_hash_cache: dict[str, str] | None = None,
+    ) -> _UniqueWalk:
+        global _dedup_failure_count
+        try:
+            return self._walk_unique(
+                admitted,
+                window,
+                count=count,
+                text_cache=text_cache,
+                text_hash_cache=text_hash_cache,
+            )
+        except Exception:
+            if count:
+                _dedup_failure_count += 1
+                logger.error("content dedup failed; falling back to the dense window", exc_info=True)
+            return _UniqueWalk(admitted[:window], {})
+
+    def _text_batch(self, chunk_ids: list[str], text_cache: dict[str, Any] | None) -> dict[str, str | None]:
+        if text_cache is None:
+            return self._text_projection(chunk_ids)
+        missing = [chunk_id for chunk_id in chunk_ids if chunk_id not in text_cache]
+        if missing:
+            fetched = self._text_projection(missing)
+            for chunk_id in missing:
+                text_cache[chunk_id] = fetched[chunk_id] if chunk_id in fetched else _TEXT_MISSING
+        texts: dict[str, str | None] = {}
+        for chunk_id in chunk_ids:
+            value = text_cache.get(chunk_id, _TEXT_MISSING)
+            if value is not _TEXT_MISSING:
+                texts[chunk_id] = value
+        return texts
+
+    def _walk_unique(
+        self,
+        ordered: list[Any],
+        window: int,
+        *,
+        count: bool,
+        skip_hashes: set[str] | None = None,
+        text_cache: dict[str, Any] | None = None,
+        text_hash_cache: dict[str, str] | None = None,
+        lookahead_cap: int | None = None,
+        batch_size: int | None = None,
+        total_ordered: int | None = None,
+        on_duplicate: Callable[[Any, str], None] | None = None,
+    ) -> _UniqueWalk:
+        global _dedup_collapsed_count, _dedup_lookahead_exhausted_count
+        global _dedup_exhausted_warned, _dedup_shortfall_count
+        if not ordered:
+            return _UniqueWalk([], {})
+        cap = (
+            lookahead_cap
+            if lookahead_cap is not None
+            else max(window * _DEDUP_LOOKAHEAD_FACTOR, _DEDUP_LOOKAHEAD_FLOOR)
+        )
+        limit = min(cap, len(ordered))
+        lookahead = ordered[:limit]
+        batch_size = batch_size if batch_size is not None else max(window * 2, 1)
+        unique: list[Any] = []
+        seen: set[str] = set(skip_hashes) if skip_hashes else set()
+        hashes_by_id: dict[str, str] = {}
+        text_hashes: dict[str, str] = text_hash_cache if text_hash_cache is not None else {}
+        collapsed = 0
+        scanned = 0
+        for start in range(0, limit, batch_size):
+            if len(unique) >= window:
+                break
+            batch = lookahead[start : min(limit, start + batch_size)]
+            batch_ids = [entry[0].chunk_id for entry in batch]
+            texts = self._text_batch(batch_ids, text_cache)
+            if count:
+                missing = [chunk_id for chunk_id in batch_ids if chunk_id not in texts]
+                if missing:
+                    _dedup_shortfall_count += 1
+                    logger.warning(
+                        "content dedup projection missed %d of %d rows; keeping them unique",
+                        len(missing),
+                        len(batch_ids),
+                    )
+            for entry in batch:
+                row = entry[0]
+                scanned += 1
+                text = texts.get(row.chunk_id)
+                if text is not None:
+                    key = text_hashes.get(text)
+                    if key is None:
+                        key = textnorm.text_sha256(text)
+                        text_hashes[text] = key
+                    if key in seen:
+                        collapsed += 1
+                        if on_duplicate is not None:
+                            on_duplicate(entry, key)
+                        continue
+                    seen.add(key)
+                    hashes_by_id[row.chunk_id] = key
+                unique.append(entry)
+                if len(unique) >= window:
+                    break
+        if count:
+            _dedup_collapsed_count += collapsed
+            ordered_total = len(ordered) if total_ordered is None else total_ordered
+            if ordered_total > cap and scanned >= cap and len(unique) < window:
+                _dedup_lookahead_exhausted_count += 1
+                if not _dedup_exhausted_warned:
+                    _dedup_exhausted_warned = True
+                    logger.warning(
+                        "content dedup lookahead exhausted: %d rows scanned, %d of %d unique candidates",
+                        scanned,
+                        len(unique),
+                        window,
+                    )
+        return _UniqueWalk(unique, hashes_by_id)
+
     def _dedup_candidates(
         self,
-        admitted: list[tuple[FaceRow, float, ChunkScore]],
+        admitted: list[Any],
         window: int,
         *,
         count: bool = True,
-    ) -> list[tuple[FaceRow, float, ChunkScore]]:
+    ) -> list[Any]:
         """Step 5: keep one representative per normalized-text hash, then window.
 
         The admitted rows are already in dense rank order, so the first row of
@@ -1576,68 +2027,7 @@ class LanceDbEmbeddedStore:
         walk; the only reused state is the row-address map for the current
         table version.
         """
-        global _dedup_collapsed_count, _dedup_failure_count, _dedup_lookahead_exhausted_count
-        global _dedup_exhausted_warned, _dedup_shortfall_count
-        if not admitted:
-            return []
-        cap = max(window * _DEDUP_LOOKAHEAD_FACTOR, _DEDUP_LOOKAHEAD_FLOOR)
-        limit = min(cap, len(admitted))
-        lookahead = admitted[:limit]
-        batch_size = max(window * 2, 1)
-        try:
-            unique: list[tuple[FaceRow, float, ChunkScore]] = []
-            seen: set[str] = set()
-            text_hashes: dict[str, str] = {}
-            collapsed = 0
-            scanned = 0
-            for start in range(0, limit, batch_size):
-                if len(unique) >= window:
-                    break
-                batch = lookahead[start : min(limit, start + batch_size)]
-                batch_ids = [row.chunk_id for row, _, _ in batch]
-                texts = self._text_projection(batch_ids)
-                if count:
-                    missing = [chunk_id for chunk_id in batch_ids if chunk_id not in texts]
-                    if missing:
-                        _dedup_shortfall_count += 1
-                        logger.warning(
-                            "content dedup projection missed %d of %d rows; keeping them unique",
-                            len(missing),
-                            len(batch_ids),
-                        )
-                for row, similarity, state in batch:
-                    scanned += 1
-                    text = texts.get(row.chunk_id)
-                    if text is not None:
-                        key = text_hashes.get(text)
-                        if key is None:
-                            key = textnorm.text_sha256(text)
-                            text_hashes[text] = key
-                        if key in seen:
-                            collapsed += 1
-                            continue
-                        seen.add(key)
-                    unique.append((row, similarity, state))
-                    if len(unique) >= window:
-                        break
-            if count:
-                _dedup_collapsed_count += collapsed
-                if len(admitted) > cap and scanned >= cap and len(unique) < window:
-                    _dedup_lookahead_exhausted_count += 1
-                    if not _dedup_exhausted_warned:
-                        _dedup_exhausted_warned = True
-                        logger.warning(
-                            "content dedup lookahead exhausted: %d rows scanned, %d of %d unique candidates",
-                            scanned,
-                            len(unique),
-                            window,
-                        )
-            return unique
-        except Exception:
-            if count:
-                _dedup_failure_count += 1
-                logger.error("content dedup failed; falling back to the dense window", exc_info=True)
-            return admitted[:window]
+        return self._dense_walk(admitted, window, count=count).unique
 
     def _row_ids(self) -> dict[str, int]:
         """Chunk-id to Lance row address for the current table version.
@@ -1844,7 +2234,81 @@ class LanceDbEmbeddedStore:
                 break
             cursor = str(ids[-1])
         face.load(entries)
+        self._build_face_sparse(face)
         return face
+
+    def _build_face_sparse(self, face: VectorFace) -> None:
+        """Stream every row's sparse vector into the face CSR in slot order."""
+        cursor: str | None = None
+        while True:
+            query = self._table.search()
+            if cursor is not None:
+                query = query.where(f"chunk_id > {_escape(cursor)}")
+            table = (
+                query.select(["chunk_id", "vector_sparse"])
+                .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+                .limit(_SPARSE_FACE_PAGE)
+                .to_arrow()
+            )
+            page = table.num_rows
+            if page == 0:
+                break
+            ids = table.column("chunk_id").to_pylist()
+            offsets, indices, values = self._sparse_page_arrays(table.column("vector_sparse"), page)
+            face.load_sparse_block(ids, offsets, indices, values)
+            if page < _SPARSE_FACE_PAGE:
+                break
+            cursor = str(ids[-1])
+        face.finish_sparse_load()
+
+    @staticmethod
+    def _sparse_page_arrays(column: Any, page: int) -> tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+        combined = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+        if isinstance(combined, pa.StructArray) and combined.null_count == 0:
+            indices_field = combined.field("indices")
+            values_field = combined.field("values")
+            if (
+                isinstance(indices_field, (pa.ListArray, pa.LargeListArray))
+                and isinstance(values_field, (pa.ListArray, pa.LargeListArray))
+                and indices_field.null_count == 0
+                and values_field.null_count == 0
+            ):
+                idx_offsets = numpy.asarray(
+                    indices_field.offsets.to_numpy(zero_copy_only=False), dtype=numpy.int64
+                )
+                val_offsets = numpy.asarray(
+                    values_field.offsets.to_numpy(zero_copy_only=False), dtype=numpy.int64
+                )
+                idx_values = numpy.asarray(
+                    indices_field.values.to_numpy(zero_copy_only=False), dtype=numpy.int32
+                )
+                val_values = numpy.asarray(
+                    values_field.values.to_numpy(zero_copy_only=False), dtype=numpy.float32
+                )
+                if (
+                    len(idx_offsets) == page + 1
+                    and len(val_offsets) == page + 1
+                    and int(idx_offsets[-1]) == len(idx_values)
+                    and int(val_offsets[-1]) == len(val_values)
+                    and numpy.array_equal(idx_offsets, val_offsets)
+                ):
+                    return idx_offsets, idx_values, val_values
+        rows = combined.to_pylist()
+        offsets = [0]
+        indices: list[int] = []
+        values: list[float] = []
+        for row in rows:
+            entry = row or {}
+            row_indices = entry.get("indices") or []
+            row_values = entry.get("values") or []
+            indices.extend(int(value) for value in row_indices)
+            values.extend(float(value) for value in row_values)
+            offsets.append(len(indices))
+        return (
+            numpy.asarray(offsets, dtype=numpy.int64),
+            numpy.asarray(indices, dtype=numpy.int32),
+            numpy.asarray(values, dtype=numpy.float32),
+        )
 
     def _note_face_version(self) -> None:
         """Record that the face is current for the version this write produced."""
@@ -1907,8 +2371,13 @@ class LanceDbEmbeddedStore:
         face = self._face
         if face is None or not rows:
             return
+        sparse: list[tuple[Sequence[int], Sequence[float]]] = []
+        for row in rows:
+            stored = row.get("vector_sparse") or {}
+            sparse.append((stored.get("indices") or [], stored.get("values") or []))
         face.add(
-            [(self._face_row(row), numpy.asarray(row["vector_dense"], dtype=numpy.float32)) for row in rows]
+            [(self._face_row(row), numpy.asarray(row["vector_dense"], dtype=numpy.float32)) for row in rows],
+            sparse=sparse,
         )
 
     def _face_dropped(self, chunk_ids: Sequence[str]) -> None:

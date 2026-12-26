@@ -48,6 +48,7 @@ from mnemoseed_local.eval.corpus_baseline import (
 )
 from mnemoseed_local.eval.recall_harness import _LOOPBACK_HOST, _spare_loopback_port
 from mnemoseed_local.retrieve.cues import extract_cues
+from mnemoseed_local.retrieve.hybrid import HybridConfig
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import ChunkFilter
 
@@ -65,8 +66,8 @@ _REPEATS = 5
 #: Warmup passes per probe before the measured repeats.
 _WARMUP_PASSES = 1
 
-#: The vector search window both search stages ask for.
-_VECTOR_TOP_K = 20
+#: The vector search window both search stages ask for: the hybrid's own width.
+_VECTOR_TOP_K = HybridConfig().vector_top_k
 
 #: The timed stages, in route order (``wire`` is the full route itself).
 _STAGES: tuple[str, ...] = ("cue_extract", "embed", "search_full", "search_dense", "wire")
