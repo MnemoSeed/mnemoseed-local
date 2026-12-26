@@ -44,6 +44,13 @@ below the floor without a recorded rejection is not attributed to the floor
 either; it falls through to the gate buckets, because the hybrid admits a
 rescued pin past the floor.
 
+Gate buckets read the target's live facts through the store's ScoreReader
+overlay before the wire recall: static admission for the consolidation gate,
+then the hybrid decay bands with the pin rescue cue for the decay gate, using
+the live retriever configuration. Gate-relaxed windows repeat the same depth
+measurements with a profile-only filter, separating a target excluded by a gate
+from one outside the ANN window.
+
 The probe plan is the baseline's own (same seed, 30 paraphrase + 30 exact from
 the stratified order); the disjoint family is planned for the invariant checks
 but never run. Pool membership comes from direct ANN searches with the query's
@@ -77,7 +84,12 @@ from typing import Any, cast
 
 from mnemoseed_local import daemon_state
 from mnemoseed_local.eval.bridge_harness import _MODEL_ARTIFACTS
-from mnemoseed_local.eval.bridge_sweep import SweepRig, _config_toml
+from mnemoseed_local.eval.bridge_sweep import (
+    _EXPECTED_HOME_ENTRIES,
+    SweepRig,
+    _boot_tolerated_entries,
+    _config_toml,
+)
 from mnemoseed_local.eval.corpus_baseline import (
     _FAMILIES,
     _PER_FAMILY,
@@ -96,13 +108,12 @@ from mnemoseed_local.eval.corpus_baseline import (
     _recall,
     _recency_cuts,
     _require_copy_home,
-    _require_manifest_root,
     _served_chunks,
     _stage_models,
 )
 from mnemoseed_local.eval.corpus_latency_profile import _clean_boot_artifacts
 from mnemoseed_local.eval.realcorpus_recall.corpus import default_temp_root
-from mnemoseed_local.eval.realcorpus_recall.manifest import _sha256_file
+from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun, _sha256_file
 from mnemoseed_local.eval.recall_harness import _LOOPBACK_HOST, _spare_loopback_port
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 from mnemoseed_local.retrieve.hybrid import HybridConfig
@@ -197,6 +208,10 @@ _DISCLOSURES: tuple[str, ...] = (
     "one token per character of CJK against one per four characters of English).",
     "the embedder identity is read before and after the run, because a downloaded cache is "
     "materialized at first embed; a cache that differs between the two reads is flagged.",
+    "target facts are read through the store's ScoreReader overlay before the wire recall and "
+    "the gate bands come from the live retriever configuration, not a default copy.",
+    "gate-relaxed window membership repeats the depth measurements with a profile-only filter, "
+    "separating a gate-excluded target from one truly outside the ANN window.",
 )
 
 # ---------------------------------------------------------------- records
@@ -211,6 +226,20 @@ class DepthMeasurement:
     returned: int
     present: bool
     edge_score: float | None
+    member_similarity: float | None = None
+
+
+@dataclass(frozen=True)
+class _GateFacts:
+    """The target's live gate facts, empty when the target did not resolve."""
+
+    target_decay_weight: float | None = None
+    target_consolidated: bool | None = None
+    target_explicit_pin: bool | None = None
+    target_tokens: int | None = None
+    consolidated_gated: bool = False
+    decay_gated: bool = False
+    gate_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -255,6 +284,16 @@ class FunnelResult:
     budget_tokens: int
     settled: bool
     coverage: dict[str, Any]
+    target_decay_weight: float | None = None
+    target_consolidated: bool | None = None
+    target_explicit_pin: bool | None = None
+    target_tokens: int | None = None
+    consolidated_gated: bool = False
+    decay_gated: bool = False
+    gate_detail: str | None = None
+    relaxed_depths: tuple[DepthMeasurement, ...] = ()
+    relaxed_first_depth: str | None = None
+    relaxed_present_at_window: bool = False
 
 
 # ---------------------------------------------------------------- home
@@ -265,6 +304,26 @@ def _require_directory(home: Path) -> None:
     it is read or removed."""
     if not home.is_dir():
         raise RuntimeError(f"corpus home {home} is not a directory")
+
+
+def _require_copy_root(home: Path) -> None:
+    """Require the copied store set, tolerating the score store and SQLite sidecars
+    a current-format home carries."""
+    present = {entry.name for entry in home.iterdir()}
+    sidecars = {
+        f"{store}{suffix}"
+        for store in ("meta.db", "isolated.db", "scores.db", "graph.db")
+        for suffix in ("-wal", "-shm", "-journal")
+    }
+    tolerated = set(_boot_tolerated_entries()) | {"scores.db"} | sidecars
+    unexpected = present - set(_EXPECTED_HOME_ENTRIES) - tolerated
+    missing = set(_EXPECTED_HOME_ENTRIES) - present
+    if unexpected or missing:
+        raise RuntimeError(
+            f"corpus home {home} does not match the copy manifest: missing={missing} unexpected={unexpected}"
+        )
+    if not (home / "models" / "bge-m3").is_dir():
+        raise RuntimeError(f"corpus home {home} carries no embedder cache under models/bge-m3")
 
 
 def _copy_state_marker(home: Path, *, marker_root: Path | None = None) -> Path:
@@ -318,7 +377,7 @@ def _require_unwritten_copy(home: Path, *, marker_root: Path | None = None) -> d
         )
     recorded = baseline is None
     if recorded:
-        _require_manifest_root(home)
+        _require_copy_root(home)
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(
             json.dumps({"home": str(home), "digest": digest, "entries": entries}, indent=2),
@@ -437,17 +496,91 @@ def _staging_after_run(staging: Mapping[str, Any], home: Path) -> dict[str, Any]
 
 def _store_filter(config: HybridConfig) -> ChunkFilter:
     """The store filter the hybrid's vector track passes to the ANN search."""
-    return ChunkFilter(
-        profile_id=_PROFILE_ID,
-        min_decay=config.min_decay,
-        pin_min_decay=config.rescue_min_decay,
-        consolidated=False,
-    )
+    from mnemoseed_local.eval.realcorpus_recall.neutral_app import _product_filter
+
+    return _product_filter(_PROFILE_ID, config)
 
 
 def _probe_window(config: HybridConfig) -> int:
     """The operative ANN candidate window: the hybrid vector track's own width."""
     return config.vector_top_k
+
+
+def _live_hybrid_config(rig: SweepRig) -> HybridConfig:
+    """The booted retriever's own config; a rig without one is refused."""
+    memory = getattr(getattr(rig, "state", None), "memory", None)
+    retriever = getattr(memory, "retriever", None)
+    config = getattr(retriever, "config", None)
+    if not isinstance(config, HybridConfig):
+        raise InvalidRun("legacy funnel: the booted retriever exposes no config")
+    return config
+
+
+def _live_assembler_config(rig: SweepRig) -> AssembleConfig:
+    """The booted assembler's own config; a rig without one is refused."""
+    memory = getattr(getattr(rig, "state", None), "memory", None)
+    assembler = getattr(memory, "_assembler", None)
+    config = getattr(assembler, "config", None)
+    if not isinstance(config, AssembleConfig):
+        raise InvalidRun("legacy funnel: the booted assembler exposes no config")
+    return config
+
+
+def _target_gate_facts(rig: SweepRig, config: HybridConfig, probe: Probe, source_id: str) -> _GateFacts:
+    """The target's live gate facts, reusing the shared admission semantics."""
+    from mnemoseed_local.eval.realcorpus_recall.neutral_app import _target_gate
+
+    resolved = _target_gate(
+        memory=rig.state.memory,
+        stores=rig.state.stores,
+        hybrid=config,
+        profile_id=_PROFILE_ID,
+        query=probe.query,
+        family_ids=(source_id,),
+    )
+    return _GateFacts(
+        target_decay_weight=resolved.target_decay_weight,
+        target_consolidated=resolved.target_consolidated,
+        target_explicit_pin=resolved.target_explicit_pin,
+        target_tokens=resolved.target_tokens,
+        consolidated_gated=resolved.consolidated_gated,
+        decay_gated=resolved.decay_gated,
+        gate_detail=resolved.gate_detail,
+    )
+
+
+def _measure_depths(
+    store: LanceDbEmbeddedStore,
+    embedding: Any,
+    store_filter: ChunkFilter,
+    source_id: str,
+    window: int,
+) -> tuple[tuple[DepthMeasurement, ...], float | None]:
+    """The source's presence at each depth under one store filter."""
+    depths: list[DepthMeasurement] = []
+    source_score: float | None = None
+    for label, step in zip(_DEPTH_LABELS, _DEPTH_STEPS, strict=True):
+        hits = _search_hits(store, embedding, store_filter, window * step)
+        present = False
+        member_similarity: float | None = None
+        for hit in hits:
+            if hit.chunk.chunk_id == source_id:
+                present = True
+                member_similarity = float(hit.similarity)
+                if source_score is None:
+                    source_score = member_similarity
+                break
+        depths.append(
+            DepthMeasurement(
+                label=label,
+                depth=window * step,
+                returned=len(hits),
+                present=present,
+                edge_score=float(hits[-1].similarity) if hits else None,
+                member_similarity=member_similarity,
+            )
+        )
+    return tuple(depths), source_score
 
 
 def _window_checks(results: Sequence[FunnelResult], config: HybridConfig) -> dict[str, Any]:
@@ -626,49 +759,36 @@ def _require_gate_counters(memory: Mapping[str, Any]) -> None:
     _require_evidence(memory, _GATE_COUNTERS, "wire recall")
 
 
-def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLog) -> FunnelResult:
+def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
     """One probe's wire recall plus its source's fate at every measured window."""
     source_id = probe.source_chunk_id
     if source_id is None:
         raise RuntimeError(f"probe {probe.probe_id} carries no source chunk")
+    live_config = _live_hybrid_config(rig)
+    assembler = _live_assembler_config(rig)
+    gate = _target_gate_facts(rig, live_config, probe, source_id)
     memory = _recall(rig, probe.query)
     served = _served_chunks(memory)
     coverage = dict(memory["coverage"])
     _require_coverage_counters(coverage)
     _require_gate_counters(memory)
     settled = settle.settle(rig)
-    window = _probe_window(config)
+    window = _probe_window(live_config)
     store = cast(LanceDbEmbeddedStore, rig.state.stores.vector)
     embedding = rig.state.stores.embed.embed(probe.query)
-    store_filter = _store_filter(config)
+    store_filter = _store_filter(live_config)
+    relaxed_filter = ChunkFilter(profile_id=_PROFILE_ID)
 
-    depths: list[DepthMeasurement] = []
-    source_score: float | None = None
-    for label, step in zip(_DEPTH_LABELS, _DEPTH_STEPS, strict=True):
-        hits = _search_hits(store, embedding, store_filter, window * step)
-        present = False
-        for hit in hits:
-            if hit.chunk.chunk_id == source_id:
-                present = True
-                if source_score is None:
-                    source_score = float(hit.similarity)
-                break
-        depths.append(
-            DepthMeasurement(
-                label=label,
-                depth=window * step,
-                returned=len(hits),
-                present=present,
-                edge_score=float(hits[-1].similarity) if hits else None,
-            )
-        )
+    depths, source_score = _measure_depths(store, embedding, store_filter, source_id, window)
+    relaxed_depths, _relaxed_score = _measure_depths(store, embedding, relaxed_filter, source_id, window)
 
     served_rank = next((entry.rank for entry in served if entry.chunk_id == source_id), None)
     served_entries = len(memory["entries"])
-    top_k = AssembleConfig().top_k
+    top_k = assembler.top_k
     cap_full_at_end = _cap_full_at_end(served_entries, top_k)
     first_depth = next((measure.label for measure in depths if measure.present), None)
-    above_floor = _above_floor(source_score, config.min_similarity)
+    relaxed_first_depth = next((measure.label for measure in relaxed_depths if measure.present), None)
+    above_floor = _above_floor(source_score, live_config.min_similarity)
     fate, reason = _classify_fate(
         served_rank=served_rank,
         present_at_window=depths[0].present,
@@ -678,6 +798,9 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
         dropped_count=int(memory["dropped_count"]),
         served_entries=served_entries,
         top_k=top_k,
+        consolidated_gated=gate.consolidated_gated,
+        decay_gated=gate.decay_gated,
+        gate_detail=gate.gate_detail,
     )
     return FunnelResult(
         probe_id=probe.probe_id,
@@ -690,10 +813,10 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
         content_token_hits=probe.content_token_hits,
         window=window,
         wire_pool_size=int(coverage["pool_size"]),
-        depths=tuple(depths),
+        depths=depths,
         first_depth=first_depth,
         source_score=source_score,
-        floor=config.min_similarity,
+        floor=live_config.min_similarity,
         above_floor=above_floor,
         present_at_window=depths[0].present,
         fate=fate,
@@ -711,6 +834,16 @@ def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLo
         budget_tokens=int(memory["budget_tokens"]),
         settled=settled,
         coverage=coverage,
+        target_decay_weight=gate.target_decay_weight,
+        target_consolidated=gate.target_consolidated,
+        target_explicit_pin=gate.target_explicit_pin,
+        target_tokens=gate.target_tokens,
+        consolidated_gated=gate.consolidated_gated,
+        decay_gated=gate.decay_gated,
+        gate_detail=gate.gate_detail,
+        relaxed_depths=relaxed_depths,
+        relaxed_first_depth=relaxed_first_depth,
+        relaxed_present_at_window=relaxed_depths[0].present,
     )
 
 
@@ -755,13 +888,14 @@ def _pool_edge_bounds(results: Sequence[FunnelResult], fate: str) -> list[float]
     return bounds
 
 
-def _depth_at(result: FunnelResult, index: int) -> DepthMeasurement | None:
+def _depth_at(result: FunnelResult, index: int, *, relaxed: bool = False) -> DepthMeasurement | None:
     """One probe's measurement at a window index, or None when the record
     carries fewer windows than the label set."""
-    return result.depths[index] if index < len(result.depths) else None
+    depths = result.relaxed_depths if relaxed else result.depths
+    return depths[index] if index < len(depths) else None
 
 
-def _depth_curve(results: Sequence[FunnelResult]) -> dict[str, Any]:
+def _depth_curve(results: Sequence[FunnelResult], *, relaxed: bool = False) -> dict[str, Any]:
     """Pool membership per window width: the ANN-depth sensitivity curve."""
     curve: dict[str, Any] = {}
     for index, label in enumerate(_DEPTH_LABELS):
@@ -769,7 +903,7 @@ def _depth_curve(results: Sequence[FunnelResult]) -> dict[str, Any]:
         examined = 0
         widths: list[float] = []
         for result in results:
-            measure = _depth_at(result, index)
+            measure = _depth_at(result, index, relaxed=relaxed)
             if measure is None:
                 continue
             examined += 1
@@ -784,20 +918,47 @@ def _depth_curve(results: Sequence[FunnelResult]) -> dict[str, Any]:
     return curve
 
 
-def _depth_recovery(results: Sequence[FunnelResult]) -> dict[str, int]:
+def _depth_recovery(results: Sequence[FunnelResult], *, relaxed: bool = False) -> dict[str, int]:
     """Sources the operative window misses and a deeper window recovers, each
     attributed to the shallowest window that recovers it."""
     recovered = dict.fromkeys(_DEPTH_LABELS[1:], 0)
     for result in results:
-        operative = _depth_at(result, 0)
+        operative = _depth_at(result, 0, relaxed=relaxed)
         if operative is None or operative.present:
             continue
         for index, label in enumerate(_DEPTH_LABELS[1:], start=1):
-            deeper = _depth_at(result, index)
+            deeper = _depth_at(result, index, relaxed=relaxed)
             if deeper is not None and deeper.present:
                 recovered[label] += 1
                 break
     return recovered
+
+
+def _gated(result: FunnelResult) -> bool:
+    return result.consolidated_gated or result.decay_gated
+
+
+def _relaxed_present_at_window(result: FunnelResult) -> bool:
+    measure = _depth_at(result, 0, relaxed=True)
+    return bool(measure.present) if measure is not None else False
+
+
+def _gate_relaxed_metrics(results: Sequence[FunnelResult]) -> dict[str, Any]:
+    """Gate-excluded targets that return in the gate-relaxed window, by fate."""
+    relaxed_k_by_fate: dict[str, int] = dict.fromkeys(_FATES, 0)
+    for result in results:
+        if _relaxed_present_at_window(result):
+            relaxed_k_by_fate[result.fate] += 1
+    return {
+        "gated_probes": sum(1 for result in results if _gated(result)),
+        "gated_in_relaxed_k": sum(
+            1 for result in results if _gated(result) and _relaxed_present_at_window(result)
+        ),
+        "relaxed_present_at_window": sum(1 for result in results if _relaxed_present_at_window(result)),
+        "relaxed_k_by_fate": relaxed_k_by_fate,
+        "relaxed_depth_curve": _depth_curve(results, relaxed=True),
+        "relaxed_depth_recovery": _depth_recovery(results, relaxed=True),
+    }
 
 
 def _served_in_window(results: Sequence[FunnelResult]) -> int:
@@ -834,6 +995,7 @@ def _family_metrics(family: str, results: Sequence[FunnelResult]) -> dict[str, A
         "median_tokens_used": _median([float(result.tokens_used) for result in results]),
         "ann_depth_curve": _depth_curve(results),
         "ann_depth_recovery": _depth_recovery(results),
+        "gate_relaxed": _gate_relaxed_metrics(results),
         "source_similarity": {
             "served": _score_summary(_fate_scores(results, "SERVED")),
             "floor_killed": _score_summary(_fate_scores(results, "FLOOR_KILLED")),
@@ -864,6 +1026,11 @@ def _aggregate_metrics(families: Mapping[str, Mapping[str, Any]]) -> dict[str, A
     by_family: dict[str, Any] = {}
     for family in _SOURCE_FAMILIES:
         by_family[family] = families[family]["verdict"]["dominant_loss"]
+    relaxed_k_by_fate: dict[str, int] = dict.fromkeys(_FATES, 0)
+    for fate in _FATES:
+        relaxed_k_by_fate[fate] = sum(
+            int(families[family]["gate_relaxed"]["relaxed_k_by_fate"][fate]) for family in _SOURCE_FAMILIES
+        )
     return {
         "probes": probes,
         "fates": fates,
@@ -872,6 +1039,19 @@ def _aggregate_metrics(families: Mapping[str, Mapping[str, Any]]) -> dict[str, A
         "hit_rate_at_8": _hit_rate(served_in_window, probes),
         "dominant_loss": dominant,
         "dominant_loss_by_family": by_family,
+        "gate_relaxed": {
+            "gated_probes": sum(
+                int(families[family]["gate_relaxed"]["gated_probes"]) for family in _SOURCE_FAMILIES
+            ),
+            "gated_in_relaxed_k": sum(
+                int(families[family]["gate_relaxed"]["gated_in_relaxed_k"]) for family in _SOURCE_FAMILIES
+            ),
+            "relaxed_present_at_window": sum(
+                int(families[family]["gate_relaxed"]["relaxed_present_at_window"])
+                for family in _SOURCE_FAMILIES
+            ),
+            "relaxed_k_by_fate": relaxed_k_by_fate,
+        },
     }
 
 
@@ -903,9 +1083,13 @@ def _instrument_contract(config: HybridConfig) -> dict[str, Any]:
         "assemble_top_k": assemble.top_k,
         "budget_tokens": assemble.budget_tokens,
         "window": window,
+        "window_source": "HybridConfig.vector_top_k",
         "vector_top_k": config.vector_top_k,
         "graph_top_k": config.graph_top_k,
         "min_similarity": config.min_similarity,
+        "min_decay": config.min_decay,
+        "rescue_min_decay": config.rescue_min_decay,
+        "rescue_cue_min": config.rescue_cue_min,
     }
 
 
@@ -933,9 +1117,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
         home, names=(daemon_state.DAEMON_LOG_NAME, daemon_state.DAEMON_LOG_ARCHIVE_NAME)
     )
     copy_state = _require_unwritten_copy(home)
-    _require_manifest_root(home)
-    config = HybridConfig()
-    contract = _instrument_contract(config)
+    _require_copy_root(home)
     staging = _staging_record(home, _stage_models(home))
     (home / "config.toml").write_text(
         _config_toml(home, f"http://{_LOOPBACK_HOST}:{_spare_loopback_port()}"),
@@ -944,6 +1126,8 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
     rng = random.Random(seed)
     settle = _SettleLog()
     with _home_scope(home), SweepRig(home) as rig:
+        config = _live_hybrid_config(rig)
+        contract = _instrument_contract(config)
         store = cast(LanceDbEmbeddedStore, rig.state.stores.vector)
         chunks = _page_all(store)
         epochs = [_chunk_epoch(chunk) for chunk in chunks]
@@ -951,7 +1135,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
         corpus = _corpus_totals(chunks, epochs, cuts)
         plan = _plan_probes(chunks, rng, cuts, probes=_PLAN_PROBES)
         probes = [probe for probe in plan.probes if probe.family in _SOURCE_FAMILIES]
-        results = [_funnel(rig, probe, config, settle) for probe in probes]
+        results = [_funnel(rig, probe, settle) for probe in probes]
         settle.settle(rig)
     settle_record = settle.record()
     _require_settled(settle_record)
@@ -977,6 +1161,9 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
             "candidate_window": "HybridConfig.vector_top_k (the hybrid vector track's ann width)",
             "window": windows["window"],
             "window_source": windows["window_source"],
+            "relaxed_window": "profile-only filter at the same depth multipliers",
+            "gate_facts": "ScoreReader target facts read before recall; live retriever gate bands",
+            "config_source": "live retriever and assembler config",
             "wire_pool": "per-probe wire_pool_size (the post-floor fused pool, not the ann width)",
             "floor": config.min_similarity,
             "fates": list(_FATES),
@@ -1074,6 +1261,7 @@ def _render_markdown(record: Mapping[str, Any]) -> str:
         append(f"- hit-rate@8: {metrics['hit_rate_at_8']}, ranks: {metrics['served_ranks']}")
         append(f"- ANN depth curve: {metrics['ann_depth_curve']}")
         append(f"- ANN depth recovery: {metrics['ann_depth_recovery']}")
+        append(f"- gate-relaxed: {metrics['gate_relaxed']}")
         append(f"- source similarity: {metrics['source_similarity']}")
         append(f"- median served: {metrics['median_served_count']}")
         append(f"- verdict: dominant loss = {verdict['dominant_loss']} {verdict['loss_rates']}")

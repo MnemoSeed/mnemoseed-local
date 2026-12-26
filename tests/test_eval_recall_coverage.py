@@ -50,6 +50,7 @@ from mnemoseed_local.eval.recall_coverage import (
     _staging_record,
     _window_checks,
 )
+from mnemoseed_local.retrieve.assemble import AssembleConfig
 from mnemoseed_local.retrieve.hybrid import HybridConfig
 
 _TOP_K = 8
@@ -431,6 +432,8 @@ class _StubMemory:
     def __init__(self, drained: bool = True) -> None:
         self.calls: list[float] = []
         self.drained = drained
+        self.retriever = SimpleNamespace(config=HybridConfig())
+        self._assembler = SimpleNamespace(config=AssembleConfig())
 
     def _flush_reinforcement(self, timeout: float = 15.0) -> bool:
         self.calls.append(timeout)
@@ -520,6 +523,9 @@ class _StubVectorStore:
         self._hits = [_StubHit(chunk_id, similarity) for chunk_id in chunk_ids]
         self.depths: list[int] = []
 
+    def get_chunk(self, chunk_id: str) -> None:
+        return None
+
     def search(self, dense: object, sparse: object, store_filter: object, depth: int) -> list[_StubHit]:
         self.depths.append(depth)
         return self._hits[:depth]
@@ -600,7 +606,7 @@ def test_funnel_measures_one_probe_on_a_stub_rig() -> None:
     ANN searches on the query's own embedding, and the ladder over both."""
     rig = _stub_rig(_wire_memory(["c1", "c2"]), [f"c{index}" for index in range(1, 31)], _StubMemory())
     log = coverage._SettleLog()
-    result = coverage._funnel(rig, _source_probe("c25"), HybridConfig(), log)
+    result = coverage._funnel(rig, _source_probe("c25"), log)
 
     assert rig.client.calls == [("/memory/recall", {"profile_id": "default", "query": "q"})]
     assert result.window == 20
@@ -624,7 +630,7 @@ def test_funnel_counts_every_slot_kind_against_the_top_k_cap() -> None:
         [f"c{index}" for index in range(1, 31)],
         _StubMemory(),
     )
-    result = coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+    result = coverage._funnel(rig, _source_probe("c5"), coverage._SettleLog())
     assert result.served_count == 2
     assert result.served_entries == 8
     assert result.cap_full_at_end is True
@@ -635,7 +641,7 @@ def test_funnel_records_an_open_cap_at_the_end_of_the_gate() -> None:
     """A gate that left slots free cannot have refused the source at the cap,
     and the record says so instead of leaving the reader to infer it."""
     rig = _stub_rig(_wire_memory(["c1", "c2"]), [f"c{index}" for index in range(1, 31)], _StubMemory())
-    result = coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+    result = coverage._funnel(rig, _source_probe("c5"), coverage._SettleLog())
     assert result.served_entries == 2
     assert result.cap_full_at_end is False
     assert result.fate == "BUDGET_KILLED"
@@ -645,7 +651,7 @@ def test_funnel_refuses_a_probe_without_a_source_chunk() -> None:
     rig = _stub_rig(_wire_memory([]), [], _StubMemory())
     log = coverage._SettleLog()
     with pytest.raises(RuntimeError, match="no source chunk"):
-        coverage._funnel(rig, _source_probe(None), HybridConfig(), log)
+        coverage._funnel(rig, _source_probe(None), log)
     assert log.record()["flushes"] == 0
 
 
@@ -681,7 +687,7 @@ def test_funnel_refuses_a_wire_that_drops_a_gate_counter() -> None:
     del memory["budget_tokens"]
     rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
     with pytest.raises(RuntimeError, match="budget_tokens"):
-        coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+        coverage._funnel(rig, _source_probe("c5"), coverage._SettleLog())
 
 
 # ---------------------------------------------------------------- depth curve
@@ -1078,6 +1084,39 @@ def test_a_written_copy_is_refused_and_an_unwritten_one_accepted(tmp_path: Path)
     (home / "meta.db").write_bytes(b"state written by a recall")
     with pytest.raises(RuntimeError, match="already been written"):
         _require_unwritten_copy(home, marker_root=markers)
+
+
+def test_copy_root_tolerates_the_score_store_and_sqlite_sidecars(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    (home / "models" / "bge-m3").mkdir(parents=True)
+    names = (
+        "chunks.lance",
+        "meta.db",
+        "graph.db",
+        "isolated.db",
+        "scores.db",
+        "meta.db-wal",
+        "graph.db-shm",
+        "graph.db-wal",
+        "scores.db-shm",
+        "scores.db-wal",
+    )
+    for name in names:
+        (home / name).write_bytes(b"state")
+    coverage._require_copy_root(home)
+
+    (home / "foreign.db").write_bytes(b"foreign")
+    with pytest.raises(RuntimeError, match="does not match the copy manifest"):
+        coverage._require_copy_root(home)
+
+
+def test_copy_root_refuses_a_missing_store(tmp_path: Path) -> None:
+    home = tmp_path / "corpus"
+    (home / "models" / "bge-m3").mkdir(parents=True)
+    for name in ("chunks.lance", "meta.db", "isolated.db", "scores.db"):
+        (home / name).write_bytes(b"state")
+    with pytest.raises(RuntimeError, match=r"missing=\{.*'graph\.db'"):
+        coverage._require_copy_root(home)
 
 
 def test_copy_state_marker_is_keyed_by_the_home_path(tmp_path: Path) -> None:
