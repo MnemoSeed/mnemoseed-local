@@ -12,7 +12,7 @@ from mnemoseed_local.eval.realcorpus_recall import neutral_app
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.eval.realcorpus_recall.neutral_app import explain_view_from
 from mnemoseed_local.retrieve.assemble import AssembleConfig
-from mnemoseed_local.retrieve.hybrid import HybridConfig
+from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRetriever
 from mnemoseed_local.schema.stamp import (
     EXPLICIT_PIN_SOURCE,
     ChunkStamp,
@@ -101,7 +101,7 @@ class _CueExtractor:
 
 class _Memory:
     def __init__(self, *, hybrid: HybridConfig, assemble: AssembleConfig, query_cues: Cues) -> None:
-        self.retriever = SimpleNamespace(config=hybrid)
+        self.retriever = SimpleNamespace(config=hybrid, explicit_filter=HybridRetriever.explicit_filter)
         self._assembler = SimpleNamespace(config=assemble)
         self._cues = _CueExtractor(query_cues)
 
@@ -155,8 +155,8 @@ def test_explain_view_reads_gate_facts_from_live_target() -> None:
     assert view.target_explicit_pin is False
     assert view.target_tokens == estimate_tokens("alpha beta gamma delta")
     assert view.consolidated_gated is False
-    assert view.decay_gated is True
-    assert view.gate_detail == "decay_below_floor"
+    assert view.decay_gated is False
+    assert view.gate_detail is None
     assert view.top_k == 5
     assert view.budget_tokens == 900
     assert view.min_decay == 0.4
@@ -172,32 +172,32 @@ def test_gate_facts_use_live_retriever_config_not_defaults() -> None:
     assert view.gate_detail is None
 
 
-def test_target_consolidated_gate_uses_static_admission_semantics() -> None:
+def test_explicit_product_filter_does_not_gate_consolidated_target() -> None:
     view, _vector, _memory = _view(_chunk(consolidated=True))
-    assert view.consolidated_gated is True
+    assert view.consolidated_gated is False
     assert view.decay_gated is False
-    assert view.gate_detail == "consolidated"
+    assert view.gate_detail is None
     assert view.target_consolidated is True
 
 
-def test_both_gates_take_consolidated_with_both_facts_recorded() -> None:
+def test_explicit_product_filter_records_both_facts_without_gating() -> None:
     view, _vector, _memory = _view(_chunk(decay=0.05, consolidated=True))
-    assert view.consolidated_gated is True
-    assert view.decay_gated is True
-    assert view.gate_detail == "consolidated+decay_below_floor"
+    assert view.consolidated_gated is False
+    assert view.decay_gated is False
+    assert view.gate_detail is None
     assert view.target_consolidated is True
     assert view.target_decay_weight == 0.05
 
 
-def test_pin_below_main_floor_fails_rescue_cue_is_distinct_gate_detail() -> None:
+def test_pin_below_main_floor_is_not_gated_on_explicit_product_filter() -> None:
     view, _vector, _memory = _view(
         _chunk(decay=0.2, pin=True, entities=()),
         hybrid=HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2),
         query_cues=Cues(entities=["alpha"]),
     )
     assert view.target_explicit_pin is True
-    assert view.decay_gated is True
-    assert view.gate_detail == "rescue_cue_below_min"
+    assert view.decay_gated is False
+    assert view.gate_detail is None
 
 
 def test_pin_below_main_floor_with_sufficient_cue_is_not_gated() -> None:
@@ -210,14 +210,41 @@ def test_pin_below_main_floor_with_sufficient_cue_is_not_gated() -> None:
     assert view.gate_detail is None
 
 
-def test_pin_below_rescue_floor_is_decay_below_floor() -> None:
+def test_pin_below_rescue_floor_is_not_gated_on_explicit_product_filter() -> None:
     view, _vector, _memory = _view(
         _chunk(decay=0.1, pin=True, entities=("alpha",)),
         hybrid=HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2),
         query_cues=Cues(entities=["alpha"]),
     )
-    assert view.decay_gated is True
-    assert view.gate_detail == "decay_below_floor"
+    assert view.decay_gated is False
+    assert view.gate_detail is None
+
+
+def test_decay_gate_detail_keeps_band_semantics_for_guarded_filters() -> None:
+    rank = DynamicRank(min_decay=0.4, pin_min_decay=0.15)
+    hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2)
+    plain = _chunk(decay=0.05)
+    pin = _chunk(decay=0.2, pin=True, entities=())
+    pin_with_cue = _chunk(decay=0.2, pin=True, entities=("alpha",))
+    cues = Cues(entities=["alpha"])
+    assert (
+        neutral_app._decay_gate_detail(
+            rank, weight=0.05, explicit_pin=False, cues=cues, target=plain, hybrid=hybrid
+        )
+        == "decay_below_floor"
+    )
+    assert (
+        neutral_app._decay_gate_detail(
+            rank, weight=0.2, explicit_pin=True, cues=cues, target=pin, hybrid=hybrid
+        )
+        == "rescue_cue_below_min"
+    )
+    assert (
+        neutral_app._decay_gate_detail(
+            rank, weight=0.2, explicit_pin=True, cues=cues, target=pin_with_cue, hybrid=hybrid
+        )
+        is None
+    )
 
 
 def test_unresolved_target_leaves_target_facts_empty() -> None:
@@ -260,7 +287,7 @@ def test_internal_estimate_tokens_error_propagates(monkeypatch: pytest.MonkeyPat
 
 
 def test_internal_config_mapping_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
-    def explode(_profile_id: str, _hybrid: Any) -> ChunkFilter:
+    def explode(_profile_id: str, _retriever: Any) -> ChunkFilter:
         raise ValueError("filter config failed")
 
     monkeypatch.setattr(neutral_app, "_product_filter", explode)
@@ -268,26 +295,58 @@ def test_internal_config_mapping_error_propagates(monkeypatch: pytest.MonkeyPatc
         _view(_chunk())
 
 
-def test_relaxed_windows_separate_gate_exclusion_from_window_miss() -> None:
+def test_product_filter_uses_the_live_explicit_filter_factory() -> None:
+    calls: list[str] = []
+
+    def factory(profile_id: str) -> ChunkFilter:
+        calls.append(profile_id)
+        return HybridRetriever.explicit_filter(profile_id)
+
+    hybrid = HybridConfig()
+    memory = _Memory(hybrid=hybrid, assemble=AssembleConfig(), query_cues=Cues(entities=["alpha"]))
+    memory.retriever = SimpleNamespace(config=hybrid, explicit_filter=factory)
+    stores = SimpleNamespace(vector=_VectorStore(_chunk()), embed=_Embed())
+    explain_view_from(_explain(), memory=memory, stores=stores, family_ids=("c1",))
+    assert calls and set(calls) == {"default"}
+    assert neutral_app._product_filter("default", memory.retriever) == HybridRetriever.explicit_filter(
+        "default"
+    )
+    assert neutral_app._product_filter("default", memory.retriever) == ChunkFilter(
+        profile_id="default", consolidated=None
+    )
+
+
+def test_product_filter_refuses_retriever_without_explicit_filter() -> None:
+    with pytest.raises(InvalidRun, match="explicit filter"):
+        neutral_app._product_filter("default", SimpleNamespace())
+    with pytest.raises(InvalidRun, match="explicit filter"):
+        neutral_app._product_filter("default", SimpleNamespace(explicit_filter=object()))
+
+
+def test_explain_view_refuses_memory_retriever_without_explicit_filter() -> None:
+    hybrid = HybridConfig()
+    memory = _Memory(hybrid=hybrid, assemble=AssembleConfig(), query_cues=Cues(entities=["alpha"]))
+    memory.retriever = SimpleNamespace(config=hybrid)
+    stores = SimpleNamespace(vector=_VectorStore(_chunk()), embed=_Embed())
+    with pytest.raises(InvalidRun, match="explicit filter"):
+        explain_view_from(_explain(), memory=memory, stores=stores, family_ids=("c1",))
+
+
+def test_relaxed_windows_match_product_window_on_explicit_filter() -> None:
     hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2, vector_top_k=20)
     view, vector, _memory = _view(
         _chunk(decay=0.05),
         hybrid=hybrid,
         window_multiples=(1, 2, 4),
     )
-    assert all(window.present is False for window in view.windows)
+    assert all(window.present is True for window in view.windows)
     assert [window.label for window in view.relaxed_windows] == ["k", "2k", "4k"]
     assert [window.depth for window in view.relaxed_windows] == [20, 40, 80]
     assert [window.depth for window in view.windows] == [20, 40, 80]
     assert all(window.present is True for window in view.relaxed_windows)
     assert all(window.member_similarity == 0.8 for window in view.relaxed_windows)
-    assert view.decay_gated is True
-    product_filter = ChunkFilter(
-        profile_id="default",
-        min_decay=0.4,
-        pin_min_decay=0.15,
-        consolidated=False,
-    )
+    assert view.decay_gated is False
+    product_filter = ChunkFilter(profile_id="default", consolidated=None)
     relaxed_filter = ChunkFilter(profile_id="default")
     filters = [event[1] for event in vector.events if event[0] == "search"]
     assert filters == [product_filter] * 3 + [relaxed_filter] * 3

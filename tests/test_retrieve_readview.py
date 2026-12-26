@@ -321,16 +321,15 @@ def service_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tup
     asyncio.run(stores.close())
 
 
-def test_service_recall_wiring_rescues_shadow_only_pin(
-    service_rig: tuple[MemoryService, Stores], monkeypatch: pytest.MonkeyPatch
+def test_service_recall_wiring_uses_shadow_enriched_view_for_cue_score(
+    no_similarity_floor: None,
+    service_rig: tuple[MemoryService, Stores],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Service-level oracle for the recall wiring (PRD-448 §8.2.3): recall must
-    read the vector store through the lexical-shadow view. A below-floor
-    explicit pin whose only cue-bearing token is lowercase English — invisible
-    to the capture-path extractor — is rescued only through the enriched view;
-    a recall wired to the raw store must miss it. The raw-store leg runs
-    first: a served rescue rebinds the pin's decay over the floor, which would
-    erase the rescue-band discrimination on the second leg."""
+    """Service-level oracle for the recall wiring: recall reads the vector store
+    through the lexical-shadow view. A pin whose only cue-bearing token is
+    lowercase English — invisible to the capture-path extractor — carries a
+    higher cue-overlap score only through the enriched view."""
     service, stores = service_rig
     pin = _chunk("pin", _SERVICE_PIN_TEXT, decay=0.3, source=EXPLICIT_PIN_SOURCE)
     _upsert(stores.vector, stores.embed, pin)
@@ -340,11 +339,13 @@ def test_service_recall_wiring_rescues_shadow_only_pin(
 
     wired_view = service._recall_view
     monkeypatch.setattr(service, "_recall_view", stores.vector)
-    missed = service.recall(profile_id=_PROFILE, query=_SERVICE_QUERY)
-    assert all(entry["id"] != "pin" for entry in missed["memory"]["entries"])
+    raw = service.recall(profile_id=_PROFILE, query=_SERVICE_QUERY)
+    raw_entries = {entry["id"]: entry for entry in raw["memory"]["entries"]}
 
     monkeypatch.setattr(service, "_recall_view", wired_view)
     served = service.recall(profile_id=_PROFILE, query=_SERVICE_QUERY)
-    rescued = [entry for entry in served["memory"]["entries"] if entry["id"] == "pin"]
-    assert len(rescued) == 1
-    assert "rescued" in rescued[0]["flags"]
+    wired_entries = {entry["id"]: entry for entry in served["memory"]["entries"]}
+
+    assert "pin" in raw_entries and "pin" in wired_entries
+    assert wired_entries["pin"]["score"] > raw_entries["pin"]["score"]
+    assert "rescued" not in wired_entries["pin"]["flags"]

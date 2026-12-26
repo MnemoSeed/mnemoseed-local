@@ -118,6 +118,7 @@ from mnemoseed_local.storage.ports import (
     NodeFilter,
     Page,
     RecallRule,
+    RecallSurface,
     RulesBudgetBlock,
     SnapshotPinLost,
     VectorStore,
@@ -960,6 +961,7 @@ class MemoryService:
             # The reading instant feeds the temporal applicability tier on every
             # recall; short-term activation keeps its own session gate below.
             now=self._clock(),
+            surface=RecallSurface.EXPLICIT,
         )
         assembler = self._assembler
         if top_k is not None or budget is not None:
@@ -982,12 +984,15 @@ class MemoryService:
             vector_store=self._stores.vector,
             graph_store=assemble_graph,
         )
-        stamps = {
-            candidate.id: candidate.item
-            for candidate in getattr(recall_result, "candidates", [])
-            if candidate.kind == "chunk"
-        }
-        self._record_hits(context, stamps=stamps)
+        stamps: dict[str, Any] = {}
+        if not self._neutral:
+            stamps = {
+                candidate.id: candidate.item
+                for candidate in getattr(recall_result, "candidates", [])
+                if candidate.kind == "chunk"
+            }
+        del recall_result
+        self._record_hits(context, stamps=stamps, surface=RecallSurface.EXPLICIT)
         if session_id is not None:
             self._refresh_activation(context, profile_id=profile_id, session_id=session_id)
         serve_id = self._next_serve_id(profile_id, session_id)
@@ -1031,6 +1036,7 @@ class MemoryService:
             activation_snapshot=None,
             session_id=None,
             now=self._clock(),
+            surface=RecallSurface.EXPLICIT,
         )
         candidates = tuple(
             RecallExplainCandidate(
@@ -1065,7 +1071,13 @@ class MemoryService:
         except Exception:
             logger.warning("activation refresh failed; recall proceeds", exc_info=True)
 
-    def _record_hits(self, context: AssembledContext, stamps: dict[str, Any] | None = None) -> None:
+    def _record_hits(
+        self,
+        context: AssembledContext,
+        stamps: dict[str, Any] | None = None,
+        *,
+        surface: RecallSurface = RecallSurface.ACTIVE,
+    ) -> None:
         """FR-3.7 usage events + FR-4.2 reinforcement: fire-and-forget — the
         write is enqueued onto the background reinforcement worker so the
         recall wire never waits on storage (the synchronous write measured
@@ -1077,9 +1089,10 @@ class MemoryService:
         are logged, and close() flushes the remainder. The Reinforcer
         additionally refreshes ``last_reinforced`` and rebounds ``decay_weight``
         (bounded at 1.0) for every above-floor hit — and for rescue-admitted
-        pins (design/09 §3.2), whose hits are real consumption events despite
-        sitting below the main floor. ``stamps`` carries the recall-time
-        ChunkStamps so the worker skips per-id point reads.
+        pins (design/09 §3.2) and explicit-surface hits, whose hits are real
+        consumption events despite sitting below the main floor. ``stamps``
+        carries the recall-time ChunkStamps so the worker skips per-id point
+        reads.
         """
         if self._neutral:
             return
@@ -1092,7 +1105,7 @@ class MemoryService:
         ]
         if not chunk_ids and not node_ids:
             return
-        self._enqueue_reinforce(chunk_ids, node_ids, rescued, stamps or {})
+        self._enqueue_reinforce(chunk_ids, node_ids, rescued, stamps or {}, surface)
 
     def _enqueue_reinforce(
         self,
@@ -1100,6 +1113,7 @@ class MemoryService:
         node_ids: Sequence[str],
         rescued: Sequence[str],
         stamps: dict[str, Any],
+        surface: RecallSurface = RecallSurface.ACTIVE,
     ) -> None:
         if self._reinforce_closing:
             with self._reinforce_state_lock:
@@ -1111,6 +1125,7 @@ class MemoryService:
             "node_ids": list(node_ids),
             "rescued": list(rescued),
             "stamps": stamps,
+            "surface": surface,
         }
         try:
             self._reinforce_queue.put_nowait(item)
@@ -1161,6 +1176,7 @@ class MemoryService:
                         item["node_ids"],
                         rescued_chunk_ids=item["rescued"],
                         stamps=item.get("stamps"),
+                        surface=item.get("surface", RecallSurface.ACTIVE),
                     )
                 except Exception:  # pragma: no cover - usage accounting must not fail recall
                     logger.warning("reinforcement write failed; dropped", exc_info=True)

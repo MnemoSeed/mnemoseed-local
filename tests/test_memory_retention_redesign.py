@@ -428,28 +428,30 @@ class TestIndexResidue:
 # ------------------------------------------------- rescue -> normal reinforcement
 
 
-class TestRescueReboundPath:
-    def test_rescued_pin_is_served_flagged_and_rebounds(self, service) -> None:
-        """End-to-end contract: a rescue-band pin enters the pool on a strong
-        cue, is served below the normal candidates, flagged rescued, and the
-        hit routes through the normal reinforcement path (+0.1 rebound)."""
+class TestExplicitSurfaceReboundPath:
+    def test_explicit_recall_serves_low_decay_pin_unflagged_and_rebounds(self, service) -> None:
+        """On the explicit recall surface the rescue band is vacuous: a
+        low-decay pin enters as a normal candidate (no rescued flag) when the
+        query matches, and the explicit hit rebounds by +0.1."""
         svc, stores, _config = service
+        text = "AtlasDb keeps the staging cluster warm overnight"
         _seed_chunk(
             stores,
             "aged-pin",
-            "AtlasDb keeps the staging cluster warm overnight",
-            dense=_dense("AtlasDb keeps the staging cluster warm overnight"),
+            text,
+            dense=_dense(text),
             decay_weight=0.3,
             entities=("AtlasDb",),
         )
 
-        result = svc.recall(profile_id=_PROFILE, query="what happened with AtlasDb")
+        result = svc.recall(profile_id=_PROFILE, query=text)
         svc._flush_reinforcement()
 
         entries = result["memory"]["entries"]
-        rescued = [entry for entry in entries if entry["id"] == "aged-pin"]
-        assert len(rescued) == 1
-        assert "rescued" in rescued[0]["flags"]
+        served = [entry for entry in entries if entry["id"] == "aged-pin"]
+        assert len(served) == 1
+        assert "rescued" not in served[0]["flags"]
         stored = stores.vector.get_chunk("aged-pin")
         assert stored.decay_weight == pytest.approx(0.4)
         assert stored.last_reinforced is not None
+        assert stored.last_reinforced > 1_700_000_000.0

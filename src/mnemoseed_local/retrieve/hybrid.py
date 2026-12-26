@@ -3,8 +3,11 @@
 Two independent retrieval tracks produce one ranked candidate pool:
 
 - Vector track (FR-3.3): semantic neighbors from the store, embedded through
-  the ``Embedder`` port, floored at ``min_decay`` and ``min_similarity``.
-  Extracted entities feed the beta cue-overlap score, never a hard exclusion.
+  the ``Embedder`` port and floored at ``min_similarity``. The active surface
+  also floors the candidate pool at ``min_decay`` and admits only unconsolidated
+  chunks; the explicit surface uses ``explicit_filter`` so decay only ranks and
+  consolidated originals stay admissible. Extracted entities feed the beta
+  cue-overlap score, never a hard exclusion.
 - Graph track (FR-3.3): entity-subgraph 2-hop traversal seeded from every node
   carrying any query cue entity; the pool is decay-floored at the candidate
   boundary and the track caps at ``graph_top_k`` decay-weighted entries. Seeds
@@ -61,6 +64,7 @@ from mnemoseed_local.storage.ports import (
     GraphStore,
     NodeFilter,
     Page,
+    RecallSurface,
     VectorStore,
 )
 from mnemoseed_local.util.daemon_executor import DaemonExecutor
@@ -180,6 +184,12 @@ class HybridRetriever:
     def config(self) -> HybridConfig:
         return self._config
 
+    @staticmethod
+    def explicit_filter(profile_id: str) -> ChunkFilter:
+        """Admission filter for the explicit recall surface: profile scope
+        only — no decay floor and no consolidation admission filter."""
+        return ChunkFilter(profile_id=profile_id, consolidated=None)
+
     def close(self) -> None:
         """Release the track executor.
 
@@ -204,6 +214,7 @@ class HybridRetriever:
         activation_snapshot: ActivationSnapshot | None = None,
         session_id: str | None = None,
         now: float | None = None,
+        surface: RecallSurface = RecallSurface.ACTIVE,
     ) -> HybridRecall:
         """Rank the merged vector+graph pool; the two tracks run concurrently."""
         config = self._config
@@ -217,6 +228,7 @@ class HybridRetriever:
             embedder,
             config,
             now,
+            surface,
         )
         graph_future = self._executor.submit(
             self._graph_track,
@@ -247,6 +259,7 @@ class HybridRetriever:
         graph_store: GraphStore,
         embedder: Embedder,
         now: float | None = None,
+        surface: RecallSurface = RecallSurface.ACTIVE,
     ) -> HybridRecall:
         """Reference path: both tracks on the calling thread (T2 semantics).
 
@@ -258,7 +271,7 @@ class HybridRetriever:
         config = self._config
         query = cues.cues
         vector_candidates, floor_dropped = self._vector_track(
-            query_text, query, profile_id, vector_store, embedder, config, now
+            query_text, query, profile_id, vector_store, embedder, config, now, surface
         )
         graph_candidates = self._graph_track(query, profile_id, graph_store, config)
         return _merge(vector_candidates, graph_candidates, config=config, floor_dropped=floor_dropped)
@@ -274,12 +287,16 @@ class HybridRetriever:
         embedder: Embedder,
         config: HybridConfig,
         now: float | None = None,
+        surface: RecallSurface = RecallSurface.ACTIVE,
     ) -> tuple[list[Candidate], int]:
         embedding = embedder.embed(query_text)
+        explicit = surface is RecallSurface.EXPLICIT
         hits = vector_store.search(
             embedding.dense,
             embedding.sparse,
-            ChunkFilter(
+            self.explicit_filter(profile_id)
+            if explicit
+            else ChunkFilter(
                 profile_id=profile_id,
                 # Route (b) of design/09 §3.5: the two-band admission lives IN
                 # the storage prefilter via the additive pin-class flag —
@@ -300,7 +317,7 @@ class HybridRetriever:
         for hit in hits:
             chunk = hit.chunk
             rescued = False
-            if chunk.decay_weight < config.min_decay:
+            if not explicit and chunk.decay_weight < config.min_decay:
                 # Two-band admission (design/09 §3.5): below the main floor
                 # only a flashbulb pin whose cue match clears the rescue
                 # minimum enters the pool — encoding specificity (R4): strong

@@ -13,7 +13,7 @@ from mnemoseed_local.eval.corpus_baseline import Probe
 from mnemoseed_local.eval.realcorpus_recall import neutral_app
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.retrieve.assemble import AssembleConfig
-from mnemoseed_local.retrieve.hybrid import HybridConfig
+from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRetriever
 from mnemoseed_local.schema.stamp import (
     EXPLICIT_PIN_SOURCE,
     ChunkStamp,
@@ -117,7 +117,7 @@ class _GateMemory:
         assemble: AssembleConfig | None = None,
         cues: Cues | None = None,
     ) -> None:
-        self.retriever = SimpleNamespace(config=hybrid)
+        self.retriever = SimpleNamespace(config=hybrid, explicit_filter=HybridRetriever.explicit_filter)
         self._assembler = SimpleNamespace(config=assemble or AssembleConfig())
         self._cues = _CueExtractor(cues or Cues())
         self.flushes: list[float] = []
@@ -199,7 +199,7 @@ def _rig(
     )
 
 
-def test_funnel_reads_live_target_facts_before_recall_and_classifies_decay_gate() -> None:
+def test_funnel_reads_live_target_facts_before_recall_and_records_them_without_gating() -> None:
     hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2)
     rig = _rig(_chunk(decay=0.05, text="alpha beta gamma delta"), hybrid=hybrid)
     result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
@@ -211,67 +211,58 @@ def test_funnel_reads_live_target_facts_before_recall_and_classifies_decay_gate(
     assert result.target_explicit_pin is False
     assert result.target_tokens == estimate_tokens("alpha beta gamma delta")
     assert result.consolidated_gated is False
-    assert result.decay_gated is True
-    assert result.gate_detail == "decay_below_floor"
-    assert result.fate == "DECAY_GATED"
-    assert result.reason == "decay-below-floor"
-    assert result.present_at_window is False
+    assert result.decay_gated is False
+    assert result.gate_detail is None
+    assert result.present_at_window is True
     assert result.relaxed_present_at_window is True
     assert result.relaxed_first_depth == "k"
     assert result.relaxed_depths[0].member_similarity == pytest.approx(0.8)
+    assert result.fate == "BUDGET_KILLED"
 
 
-def test_funnel_classifies_consolidated_gate_and_measures_relaxed_window_membership() -> None:
+def test_funnel_records_consolidated_facts_without_gating_on_explicit_filter() -> None:
     hybrid = HybridConfig()
     rig = _rig(_chunk(consolidated=True), hybrid=hybrid)
     result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     assert result.target_consolidated is True
-    assert result.consolidated_gated is True
+    assert result.consolidated_gated is False
     assert result.decay_gated is False
-    assert result.gate_detail == "consolidated"
-    assert result.fate == "CONSOLIDATED_GATED"
-    assert result.reason == "consolidated-gated"
-    assert result.present_at_window is False
+    assert result.gate_detail is None
+    assert result.present_at_window is True
     assert result.relaxed_present_at_window is True
 
 
-def test_funnel_both_gates_take_consolidated_and_record_both_facts() -> None:
+def test_funnel_records_both_facts_without_gating_on_explicit_filter() -> None:
     hybrid = HybridConfig()
     rig = _rig(_chunk(decay=0.05, consolidated=True), hybrid=hybrid)
     result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
-    assert result.consolidated_gated is True
-    assert result.decay_gated is True
-    assert result.gate_detail == "consolidated+decay_below_floor"
+    assert result.consolidated_gated is False
+    assert result.decay_gated is False
+    assert result.gate_detail is None
     assert result.target_decay_weight == pytest.approx(0.05)
     assert result.target_consolidated is True
-    assert result.fate == "CONSOLIDATED_GATED"
+    assert result.present_at_window is True
 
 
-def test_funnel_pin_rescue_cue_failure_is_a_decay_gate_with_distinct_detail() -> None:
+def test_funnel_pin_rescue_band_is_vacuous_on_explicit_filter() -> None:
     hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2)
     rig = _rig(_chunk(decay=0.2, pin=True, entities=()), hybrid=hybrid)
     result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     assert result.target_explicit_pin is True
-    assert result.decay_gated is True
-    assert result.gate_detail == "rescue_cue_below_min"
-    assert result.fate == "DECAY_GATED"
-    assert result.reason == "rescue-cue-below-min"
+    assert result.decay_gated is False
+    assert result.gate_detail is None
+    assert result.present_at_window is True
 
 
-def test_funnel_product_and_relaxed_window_filters_differ_only_by_gates() -> None:
+def test_funnel_product_and_relaxed_window_filters_match_on_explicit_filter() -> None:
     hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2, vector_top_k=20)
     rig = _rig(_chunk(decay=0.05), hybrid=hybrid)
     coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
-    product = ChunkFilter(
-        profile_id="default",
-        min_decay=0.4,
-        pin_min_decay=0.15,
-        consolidated=False,
-    )
+    product = ChunkFilter(profile_id="default", consolidated=None)
     relaxed = ChunkFilter(profile_id="default")
     searches = [event for event in rig.events if event[0] == "search"]
     assert [event[1] for event in searches] == [product] * 3 + [relaxed] * 3
@@ -279,7 +270,7 @@ def test_funnel_product_and_relaxed_window_filters_differ_only_by_gates() -> Non
 
 
 def test_funnel_uses_live_retriever_config_not_defaults() -> None:
-    live = HybridConfig(min_decay=0.1, rescue_min_decay=0.05, rescue_cue_min=0.2)
+    live = HybridConfig(min_decay=0.1, rescue_min_decay=0.05, rescue_cue_min=0.2, vector_top_k=7)
     rig = _rig(_chunk(decay=0.2), hybrid=live)
     result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
@@ -287,14 +278,11 @@ def test_funnel_uses_live_retriever_config_not_defaults() -> None:
     assert result.decay_gated is False
     assert result.gate_detail is None
     assert result.present_at_window is True
-    product = ChunkFilter(
-        profile_id="default",
-        min_decay=0.1,
-        pin_min_decay=0.05,
-        consolidated=False,
-    )
-    searches = [event[1] for event in rig.events if event[0] == "search"]
-    assert searches[:3] == [product] * 3
+    assert result.window == 7
+    product = ChunkFilter(profile_id="default", consolidated=None)
+    searches = [event for event in rig.events if event[0] == "search"]
+    assert [event[1] for event in searches][:3] == [product] * 3
+    assert [event[2] for event in searches][:3] == [7, 14, 28]
 
 
 def test_funnel_uses_live_assembler_top_k() -> None:
@@ -311,6 +299,13 @@ def test_funnel_refuses_a_rig_without_live_retriever_config() -> None:
         coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
 
+def test_funnel_refuses_a_rig_without_live_retriever_explicit_filter() -> None:
+    rig = _rig(_chunk(), hybrid=HybridConfig())
+    rig.state.memory.retriever = SimpleNamespace(config=HybridConfig())
+    with pytest.raises(InvalidRun, match="retriever"):
+        coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
+
+
 def test_funnel_refuses_a_rig_without_live_assembler_config() -> None:
     rig = _rig(_chunk(), hybrid=HybridConfig())
     rig.state.memory._assembler = SimpleNamespace()
@@ -319,8 +314,17 @@ def test_funnel_refuses_a_rig_without_live_assembler_config() -> None:
 
 
 def test_store_filter_delegates_to_the_shared_product_filter() -> None:
+    calls: list[str] = []
     config = HybridConfig(min_decay=0.3, rescue_min_decay=0.1)
-    assert coverage._store_filter(config) == neutral_app._product_filter("default", config)
+
+    def factory(profile_id: str) -> ChunkFilter:
+        calls.append(profile_id)
+        return HybridRetriever.explicit_filter(profile_id)
+
+    retriever = SimpleNamespace(config=config, explicit_filter=factory)
+    assert coverage._store_filter(retriever) == neutral_app._product_filter("default", retriever)
+    assert coverage._store_filter(retriever) == ChunkFilter(profile_id="default", consolidated=None)
+    assert calls and set(calls) == {"default"}
 
 
 def test_funnel_refuses_a_verified_target_it_cannot_parse() -> None:
@@ -346,9 +350,18 @@ def test_funnel_unresolved_target_leaves_gate_fields_empty() -> None:
     assert result.fate != "DECAY_GATED"
 
 
+def _guarded_explicit_filter(profile_id: str) -> ChunkFilter:
+    return ChunkFilter(profile_id=profile_id, min_decay=0.4, pin_min_decay=0.15, consolidated=False)
+
+
 def test_family_metrics_records_gate_relaxed_recovery() -> None:
+    """A guarded filter stub keeps the funnel's gate-reporting bookkeeping
+    covered; the product explicit filter itself carries no bands."""
     hybrid = HybridConfig()
     gated_rig = _rig(_chunk(decay=0.05), hybrid=hybrid)
+    gated_rig.state.memory.retriever = SimpleNamespace(
+        config=hybrid, explicit_filter=_guarded_explicit_filter
+    )
     gated = coverage._funnel(gated_rig, _probe("c1"), coverage._SettleLog())
     plain_rig = _rig(_chunk("c2"), hybrid=hybrid)
     plain = coverage._funnel(plain_rig, _probe("c2"), coverage._SettleLog())

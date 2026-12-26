@@ -27,7 +27,7 @@
 | storage | VectorStore / GraphStore / MetaStore / Embedder 四接口 + sqlite（meta/graph） + lancedb_embedded 默认 + bge-m3 ONNX + synthetic（测试用）；**isolated graph 实例为必需件**（init 模板默认写入，启动/doctor 硬检查） | 去 PG 驱动与 openai-compatible embedder |
 | schema | Stamp（情绪/动机/线索/生命周期）、GraphNode/Edge（双时态 + provenance 版本链） | 保留全部 |
 | capture | stripper → scorer（S = 情绪 × 新颖 × 因果 三组件）→ stamper → ScorePool | 保留全部 |
-| retrieve | cues + hybrid（双轨 + 融合 rerank）+ budget/assemble + Freshness Guard（**主检索轨与 probe 均过滤 `consolidated=false`**，合并后 chunk 退出搜索面，仅可按 provenance 追溯取回） | 保留全部 |
+| retrieve | cues + hybrid（双轨 + 融合 rerank）+ budget/assemble + Freshness Guard（**主动召回面的主检索轨与 probe 过滤 `consolidated=false`；显式召回面经 `explicit_filter` 保留合并原件，双表示不做跨 kind 去重**） | 保留全部 |
 | dream | snapshot（原子落盘）→ delta（动态预算分包）→ reflect（三分流 core/isolated/salvage + 幂等 resume；**可选 ensemble 校验层**：单快照双 reflect 相位 + 确定性 combiner，分歧 → isolated）→ merge（写回 graph nodes）+ ledger（**纯 token 记录，无 budget**） | 保留全部；**深化：源 chunk 一律 mark_consolidated（不删除）** |
 | decay | sweep + reinforce + consolidated ×3 λ | 保留全部 |
 | llm driver | `ollama`（默认，localhost:11434）+ `openai_compatible`（Phase B 后 BYOK 预留）+ `stub`（测试）；**驱动转发 params→options（num_ctx 等）** | 去 anthropic/oauth |
@@ -53,7 +53,7 @@
    - `dream.hard_deadline_sec`（默认 `86400`）：自最老 pending chunk 入池计时，满 24h 不论下限是否到达都强制做梦一次；**池内无 pending 则完全不跑**。daemon 构造 ScorePool 时直接绑定上述 config 值；触发即 drain（同批分数永不重复触发）。
    - **失败退避**：reflect 失败 / LLMUnavailable 时重置触发指纹并按指数退避重发（带上限 + 审计），杜绝"池已 drain、指纹不变、pending 永久积压"的死锁。
    - ScorePool 的防溢出强制触发上限曾硬编码 `forced_cap=50`：注册表化为 `dream.pool_forced_cap`（默认 `50.0`，须 ≥ floor，校验拦截）。
-4. **Verbatim 直达**（已写入 MVP spec）：每个 turn 原文逐字进 chunk（stripper 只剥机械噪声；reasoning 根本不进 daemon（宿主端已过滤），tool use 在 stamp 组装时排除、不进 chunk 文本——工具名单独作为 `cues.tools_used` 落库；**F2 durability 判定只作元数据注解、绝不过滤落库**，scorer 的 S 仅供积分池积累——v1.4 起代码与契约对齐，此点前实现曾误把 DISPOSABLE turn 丢弃）；合并前即可检索（Freshness Guard 探测 `consolidated=false`），dream merge 后退出搜索面（`consolidated=true`，原文保留为证据链、可按 provenance 追溯取回但不进向量召回）。**主检索轨（hybrid vector track）同样过滤 `consolidated=false`**，杜绝 chunk+node 双表示重复命中。检索面 = 合并产物 graph nodes + 未合并 verbatim chunks——MVP 阶段记忆一定可找回。
+4. **Verbatim 直达**（已写入 MVP spec）：每个 turn 原文逐字进 chunk（stripper 只剥机械噪声；reasoning 根本不进 daemon（宿主端已过滤），tool use 在 stamp 组装时排除、不进 chunk 文本——工具名单独作为 `cues.tools_used` 落库；**F2 durability 判定只作元数据注解、绝不过滤落库**，scorer 的 S 仅供积分池积累——v1.4 起代码与契约对齐，此点前实现曾误把 DISPOSABLE turn 丢弃）；合并前即可检索（Freshness Guard 探测 `consolidated=false`），dream merge 后打 `consolidated=true`（原文保留为证据链，仍可经显式召回与 provenance 追溯取回）。**显式召回面经 `HybridRetriever.explicit_filter` 不以 `consolidated` 或衰减为准入条件**（衰减仅作融合排序项，保留 `min_similarity` 底线），合并事实节点与其 verbatim 原件可在显式召回面同时被服务，不做跨 kind 去重（PRD-593 D2）；**主动召回面（默认 vector track）同样过滤 `consolidated=false`**，合并后的 chunk 不主动注入。检索面 = 合并产物 graph nodes + verbatim chunks——MVP 阶段记忆一定可找回。
 5. **摄取主通道**（优先级已拍板）：
    - ① **宿主 hook**：**OpenCode 为开发/测试默认宿主、首发适配**；Claude Code 与 Codex 第二优先级；Cursor 类 IDE 第三优先级。**hook 适配必须映射宿主会话生命周期**：消息事件 → `/ingest`；空闲/出错 → `/flush`（关闭在飞 turn 并 drain，会话保持可摄入）；仅真正的会话终止 → `/session/end`；pre-compact → `/flush`。只推 `/ingest` 会永不 drain；把"空闲"当"终止"会把会话在第一轮问答后就封口（2026-08-19 dogfood：opencode 的 `session.idle` 每答完一轮即 fire，旧映射令后续摄取全部 409 静默丢失，仅 `session.deleted` 才是终止信号）。
    - ② 宿主方言文件观察（jsonl/sqlite 文件 watch，闲时约 30s 级轮询校验）：备胎第一位；
@@ -94,8 +94,8 @@ hooks（OpenCode 首发，映射 /ingest + /flush（空闲/出错）
         isolated 实例必需，缺失即报错）               →
   merge（写回 graph nodes）                          →
   mark_consolidated(chunk)                           →
-  recall：graph nodes（长期）+ 未合并 chunks（新近；
-        主检索轨过滤 consolidated=false）
+  recall：graph nodes（长期）+ verbatim chunks（显式召回面保留合并原件；
+        主动召回面主检索轨过滤 consolidated=false）
   ++ decay sweep（按 decay.sweep_interval_s，consolidated ×3 λ）
   ++ ledger（纯 token 记录，无 budget）
   ++ audit（全程，actor 归因）
@@ -108,7 +108,7 @@ hooks（OpenCode 首发，映射 /ingest + /flush（空闲/出错）
 - **Phase A2.5（基线修正包，先于 A3）**——盲审 MUST 的代码侧处置：
   1. 基线 commit `a5adff9` 全量重跑测试复验留档；
   2. dream 链（snapshot→reflect→merge）移出事件循环（`asyncio.to_thread` 或专用 worker；relay/trigger 只投递 job）；
-  3. 主检索轨补 `consolidated=False` 过滤；
+  3. 主动召回面的主检索轨补 `consolidated=False` 过滤（显式召回面已被 PRD-593 D2 改为保留合并原件，见 03/09 修订注）；
   4. 调度器失败退避（指纹重置 + 指数退避 + 审计）；
   5. 五键注册表化与消费端热读 seam：`dream.ensemble` / `dream.core_confidence_floor` / `dream.delta_budget_ceiling_tokens` / `dream.hardware_tier` / `dream.pool_forced_cap`（含取值校验：floor∈[0,1]、ceiling≥5000 且 ≤ ctx−余量、cap ≥ floor），逐键回归测试；
   6. `dream.token_budget_usd` 移除（含 deprecation 报错）与账本纯 token 化（移除 USD 估算）；

@@ -29,7 +29,7 @@ from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Proven
 from mnemoseed_local.storage.drivers import lancedb_embedded, sqlite_graph, sqlite_meta
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
 from mnemoseed_local.storage.factory import build_stores
-from mnemoseed_local.storage.ports import StoredProfile
+from mnemoseed_local.storage.ports import RecallSurface, StoredProfile
 from mnemoseed_local.storage.registry import (
     EMBED_DRIVERS,
     GRAPH_DRIVERS,
@@ -216,6 +216,52 @@ def test_below_floor_chunk_hit_counts_but_never_rebounds(
     assert stored.decay_weight == pytest.approx(0.2)
     assert stored.last_reinforced == pytest.approx(_NOW - 10 * _DAY)
     assert _score_row(stores, "c3")["hit_count"] == 1
+
+
+def test_explicit_surface_below_floor_hit_rebounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit-surface hit on a below-floor chunk is a real consumption
+    event: the baseline refreshes and the weight steps up by the bonus."""
+    config, stores = _stack(tmp_path, monkeypatch)
+    _seed_profile(stores)
+    _seed_chunk(
+        stores,
+        _chunk(
+            "low",
+            ingested_at=_NOW - 10 * _DAY,
+            last_reinforced=_NOW - 10 * _DAY,
+            decay_weight=0.05,
+        ),
+    )
+
+    _reinforcer(stores).record_hits(["low"], [], surface=RecallSurface.EXPLICIT)
+
+    stored = stores.vector.get_chunk("low")
+    assert stored.decay_weight == pytest.approx(0.15)
+    assert stored.last_reinforced == pytest.approx(_NOW)
+    assert _score_row(stores, "low")["hit_count"] == 1
+
+
+def test_active_surface_below_floor_hit_keeps_the_floor_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, stores = _stack(tmp_path, monkeypatch)
+    _seed_profile(stores)
+    _seed_chunk(
+        stores,
+        _chunk(
+            "sunk",
+            ingested_at=_NOW - 10 * _DAY,
+            last_reinforced=_NOW - 10 * _DAY,
+            decay_weight=0.2,
+        ),
+    )
+
+    _reinforcer(stores).record_hits(["sunk"], [], surface=RecallSurface.ACTIVE)
+
+    stored = stores.vector.get_chunk("sunk")
+    assert stored.decay_weight == pytest.approx(0.2)
+    assert stored.last_reinforced == pytest.approx(_NOW - 10 * _DAY)
+    assert _score_row(stores, "sunk")["hit_count"] == 1
 
 
 def test_rescued_below_floor_hit_gets_the_normal_rebound(

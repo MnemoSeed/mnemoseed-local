@@ -24,7 +24,7 @@ from mnemoseed_local.daemon.memory import _RESIDUE_SCAN_LIMIT, MemoryService
 from mnemoseed_local.storage.drivers import lancedb_embedded, sqlite_graph, sqlite_meta
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
 from mnemoseed_local.storage.factory import build_stores
-from mnemoseed_local.storage.ports import StoredProfile
+from mnemoseed_local.storage.ports import RecallSurface, StoredProfile
 from mnemoseed_local.storage.registry import (
     EMBED_DRIVERS,
     GRAPH_DRIVERS,
@@ -60,7 +60,9 @@ class SpyReinforcer:
         self.lock = threading.Lock()
         self.calls: list[dict[str, Any]] = []
 
-    def record_hits(self, chunk_ids, node_ids, *, rescued_chunk_ids=(), stamps=None) -> None:
+    def record_hits(
+        self, chunk_ids, node_ids, *, rescued_chunk_ids=(), stamps=None, surface=RecallSurface.ACTIVE
+    ) -> None:
         started = time.perf_counter()
         with self.lock:
             raise_now = self.raise_first and not self._raised
@@ -74,6 +76,7 @@ class SpyReinforcer:
                 {
                     "chunk_ids": list(chunk_ids),
                     "node_ids": list(node_ids),
+                    "surface": surface,
                     "started_at": started,
                     "finished_at": time.perf_counter(),
                 }
@@ -112,6 +115,7 @@ def test_recall_returns_before_reinforcement_lands(service: MemoryService) -> No
     assert elapsed < 0.75, f"recall blocked on reinforcement for {elapsed:.2f}s"
     service._flush_reinforcement()
     assert len(spy.calls) == 1
+    assert spy.calls[0]["surface"] is RecallSurface.EXPLICIT
 
 
 def test_close_flushes_queued_hits(service: MemoryService) -> None:

@@ -106,6 +106,18 @@ class WeightUpdate:
     reinforce_count: int | None = None
 
 
+class RecallSurface(StrEnum):
+    """The recall surface a read or hit belongs to.
+
+    ``ACTIVE`` is the restrained surface (candidate-pool floors keep faded
+    memories out); ``EXPLICIT`` is the user-requested surface where decay only
+    ranks and every stored chunk of the profile is admissible.
+    """
+
+    ACTIVE = "active"
+    EXPLICIT = "explicit"
+
+
 @dataclass(frozen=True)
 class ChunkFilter:
     """Metadata filter for vector reads. profile_id is always explicit.

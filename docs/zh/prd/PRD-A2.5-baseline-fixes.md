@@ -20,6 +20,8 @@
 
 ## 任务 T2 · 主检索轨 consolidated 过滤
 
+> **已被 PRD-593 D2 替代（2026-12-26）**：`consolidated` 不再是显式召回面的准入条件——显式召回经 `explicit_filter` 保留合并原件可召回，合并事实节点与其 verbatim 原件可在显式召回面同时被服务，不做跨 kind 去重，`consolidated` 不参与排名或 tie-break。本任务记录的 `consolidated=False` 过滤只保留在主动召回面（默认 vector track）与 Freshness Guard。下文为历史记录。
+
 - 设计依据：设计稿 §4.4。
 - 范围：hybrid vector track 的 `ChunkFilter` 传 `consolidated=False`（`retrieve/hybrid.py:224-233`）；合并后 chunk 不进向量召回；Freshness Guard 行为保持；证据场景仅 provenance 追溯。
 - AC：合并后 chunk 不出现在 recall；合并前出现（现状保持）；新增"双表示（chunk+node）不重复命中"测试；既有 retrieve 测试全绿。

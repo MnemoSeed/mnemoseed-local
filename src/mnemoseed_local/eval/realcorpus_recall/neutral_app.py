@@ -55,26 +55,29 @@ def create() -> FastAPI:
     return app
 
 
-def _hybrid_config(memory: Any) -> Any:
+def _retriever(memory: Any) -> Any:
     retriever = getattr(memory, "retriever", None)
-    config = getattr(retriever, "config", None)
+    if retriever is None:
+        raise InvalidRun("neutral surface: the memory exposes no retriever")
+    if not callable(getattr(retriever, "explicit_filter", None)):
+        raise InvalidRun("neutral surface: the retriever exposes no explicit filter")
+    return retriever
+
+
+def _hybrid_config(memory: Any) -> Any:
+    config = getattr(_retriever(memory), "config", None)
     if config is None:
         raise InvalidRun("neutral surface: the retriever exposes no config")
     return config
 
 
-def _product_filter(profile_id: str, hybrid: Any) -> ChunkFilter:
-    """The vector track's admission filter: the current explicit recall shape.
-
-    The product window keeps this manual shape until a product-side explicit
-    filter factory replaces it, so the two share one definition from then on.
-    """
-    return ChunkFilter(
-        profile_id=profile_id,
-        min_decay=hybrid.min_decay,
-        pin_min_decay=hybrid.rescue_min_decay,
-        consolidated=False,
-    )
+def _product_filter(profile_id: str, retriever: Any) -> ChunkFilter:
+    """The vector track's admission filter: the product-side explicit recall
+    surface factory."""
+    factory = getattr(retriever, "explicit_filter", None)
+    if not callable(factory):
+        raise InvalidRun("neutral surface: the retriever exposes no explicit filter")
+    return cast(ChunkFilter, factory(profile_id))
 
 
 def _scan_windows(
@@ -109,6 +112,7 @@ def _window_hits(
     *,
     stores: Any,
     hybrid: Any,
+    retriever: Any,
     profile_id: str,
     query: str,
     family_ids: Sequence[str],
@@ -119,7 +123,7 @@ def _window_hits(
     product = _scan_windows(
         stores=stores,
         embedding=embedding,
-        chunk_filter=_product_filter(profile_id, hybrid),
+        chunk_filter=_product_filter(profile_id, retriever),
         families=families,
         window_multiples=window_multiples,
         vector_top_k=hybrid.vector_top_k,
@@ -188,6 +192,7 @@ def _target_gate(
     memory: Any,
     stores: Any,
     hybrid: Any,
+    retriever: Any,
     profile_id: str,
     query: str,
     family_ids: Sequence[str],
@@ -196,7 +201,7 @@ def _target_gate(
     if target is None:
         return _TargetGate()
     weight, target_consolidated, explicit_pin, text = _target_stamp_facts(target, family_ids)
-    product_filter = _product_filter(profile_id, hybrid)
+    product_filter = _product_filter(profile_id, retriever)
     admission = StaticAdmission.from_filter(product_filter)
     rank = DynamicRank.from_filter(product_filter)
     consolidated = admission.consolidated is not None and target_consolidated != admission.consolidated
@@ -236,6 +241,7 @@ def explain_view_from(
     window_multiples: tuple[int, ...] = (1, 2, 4),
 ) -> ExplainView:
     hybrid = _hybrid_config(memory)
+    retriever = _retriever(memory)
     assembler_config = memory._assembler.config
     profile_id = str(explain.profile_id)
     query = str(explain.query)
@@ -243,6 +249,7 @@ def explain_view_from(
         memory=memory,
         stores=stores,
         hybrid=hybrid,
+        retriever=retriever,
         profile_id=profile_id,
         query=query,
         family_ids=family_ids,
@@ -263,6 +270,7 @@ def explain_view_from(
     windows, relaxed_windows = _window_hits(
         stores=stores,
         hybrid=hybrid,
+        retriever=retriever,
         profile_id=profile_id,
         query=query,
         family_ids=family_ids,

@@ -51,7 +51,7 @@ from mnemoseed_local.eval.recall_coverage import (
     _window_checks,
 )
 from mnemoseed_local.retrieve.assemble import AssembleConfig
-from mnemoseed_local.retrieve.hybrid import HybridConfig
+from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRetriever
 
 _TOP_K = 8
 
@@ -432,7 +432,9 @@ class _StubMemory:
     def __init__(self, drained: bool = True) -> None:
         self.calls: list[float] = []
         self.drained = drained
-        self.retriever = SimpleNamespace(config=HybridConfig())
+        self.retriever = SimpleNamespace(
+            config=HybridConfig(), explicit_filter=HybridRetriever.explicit_filter
+        )
         self._assembler = SimpleNamespace(config=AssembleConfig())
 
     def _flush_reinforcement(self, timeout: float = 15.0) -> bool:
