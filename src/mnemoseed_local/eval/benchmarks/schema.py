@@ -187,7 +187,11 @@ def _metric_keys_for(document: Mapping[str, Any]) -> tuple[str, ...]:
         top_k = params.get("top_k") if isinstance(params, dict) else None
         if not _is_int(top_k) or top_k < 1:
             _fail("locomo retrieval_params.top_k must be a positive integer")
-        return (evidence_metric_name(top_k),)
+        expected = evidence_metric_name(top_k)
+        metric = params.get("metric") if isinstance(params, dict) else None
+        if not isinstance(metric, dict) or metric.get("name") != expected:
+            _fail("locomo retrieval_params.metric.name must equal the evidence metric for top_k")
+        return (expected,)
     return DEFAULT_METRICS
 
 

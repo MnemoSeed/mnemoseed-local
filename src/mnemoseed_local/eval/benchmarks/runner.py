@@ -306,6 +306,7 @@ def _double_pass_digest(
     embedder: Any,
     request: RunRequest,
 ) -> str:
+    """Recompute pending retrievals directly on the provider embedder and compare digests."""
     second_items: list[dict[str, Any]] = []
     for question in questions:
         retrieval = adapter.retrieve(question, embedder, request)
@@ -433,7 +434,7 @@ def run_retrieval_with_adapter(
                         },
                     )
                 if adapter.verify_double_pass and pending_questions:
-                    _double_pass_digest(adapter, pending_questions, pending_items, cache, request)
+                    _double_pass_digest(adapter, pending_questions, pending_items, raw_embedder, request)
             except Exception as exc:
                 failure = exc
             status = "partial" if failure is not None else "complete"

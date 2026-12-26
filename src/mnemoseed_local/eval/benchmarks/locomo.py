@@ -393,11 +393,17 @@ def reference_headline() -> dict[str, Any]:
     }
 
 
+NON_HEADLINE_SEMANTICS = (
+    "non_headline: R1 flags top_k!=10; R2 flags only r2-matched-k with matched_k!=10 "
+    "(r2-default is the R2 headline arm; reference_top_k_aligned records top_k==10)"
+)
+
+
 def split_caveat() -> str:
     return (
         "LoCoMo: no reference dev/held-out split exists; the split is the project-defined split file; "
         "n<10 cells support no delta claim; compound evidence strings stay atomic for dialog ids and "
-        "map by the first D<n>: prefix for session ids"
+        "map by the first D<n>: prefix for session ids; " + NON_HEADLINE_SEMANTICS
     )
 
 

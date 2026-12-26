@@ -81,10 +81,10 @@ def _resolve_provenance(
 ) -> tuple[bool, str | None]:
     if not isinstance(raw_session_id, str) or not raw_session_id:
         return False, None
-    if raw_session_id.startswith(prefix):
-        candidate = raw_session_id[len(prefix) :]
-        return True, candidate if candidate in session_ids else None
-    return True, raw_session_id if raw_session_id in session_ids else None
+    if not raw_session_id.startswith(prefix):
+        return True, None
+    candidate = raw_session_id[len(prefix) :]
+    return True, candidate if candidate in session_ids else None
 
 
 def map_served(
@@ -179,7 +179,9 @@ class LocomoProductAdapter:
         if request.cache_dir is not None:
             raise BenchmarkError("R2 product arm does not use the evaluation embedding cache")
         if request.top_k is not None:
-            raise BenchmarkError("top_k override applies to LoCoMo arms only")
+            raise BenchmarkError(
+                "top_k override is not accepted on R2 arms; pin k via --matched-k on r2-matched-k"
+            )
         requested_granularity(request)
         product_arm._matched_k_value(request)
 
@@ -276,11 +278,13 @@ class LocomoProductAdapter:
                 "kinds": ["chunk"],
                 "noise_kinds": ["graph"],
                 "provenance_source": "chunk_provenance_session_id",
+                "provenance_accepts": "namespaced_session_id_only",
                 "fallback": "normalized_text_sha256",
                 "duplicates": "first_rank_kept_later_ranks_marked_noise",
                 "session_id_namespace": "per_conversation_profile_prefix",
                 "noise_prefix": product_arm.NOISE_PREFIX,
                 "dialog_mapping": "single_dialog_text_hash",
+                "non_headline_semantics": locomo.NON_HEADLINE_SEMANTICS,
             },
             "ingest": {"adapter_version": INGEST_ADAPTER_VERSION},
         }

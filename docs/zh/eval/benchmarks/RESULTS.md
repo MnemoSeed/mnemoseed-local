@@ -31,7 +31,9 @@
 
 LoCoMo 参数钉定（PRD-604 第 34–39 行）：
 
-- headline 必须显式 `top_k=10`；MemPalace CLI 默认 top-k 是 50，不是 headline。我们所有 `top_k != 10` 的运行都在 `retrieval_params.non_headline=true`（R1）或 `reference_top_k_aligned=false`（R2）标注，不混入 headline 行。
+- headline 必须显式 `top_k=10`；MemPalace CLI 默认 top-k 是 50，不是 headline。
+- **`non_headline` 按臂语义**（结果 `retrieval_params.non_headline_semantics` 与 `split_caveat` 同步记录）：R1 在 `top_k != 10` 时 `non_headline=true`；R2 仅在 `r2-matched-k` 且 `matched_k != 10`（即 `matched_k=50`）时 `non_headline=true`；`r2-default`（`top_k=8, budget=800`）是声明的 R2 headline 臂，其 `non_headline=false` 但 `reference_top_k_aligned=false`（`reference_top_k_aligned` 统一表示 `top_k == 10`，`r2-matched-k` 的 `matched_k=10` 为 true）。非 headline 参数行不与 headline 行合并。
+- R2 命中映射只接受带 profile 命名空间前缀的 provenance（`<profile_id>/<session_id>`）；裸 session id 或外来前缀一律记 `noise::unmapped`，不回退文本哈希。
 - 空 evidence 题记 1.0，并单独披露题数（`retrieval_params.empty_evidence`，含 qid 列表）。
 - `evidence_fraction` 是证据 id 被找到的比例（部分计分），不是“命中任一即 1”；与 LongMemEval 的 recall-any 不同列。
 - 复合 evidence 字符串 `D8:6; D9:17` 按参考实现语义：dialog 粒度视为单个原子 id（永不匹配任何 `dia_id`）；session 粒度按正则 `^D(\d+):` 只取第一个前缀（`session_8`）。这是参考实现行为，我们复刻并在结果中记录。
@@ -53,7 +55,7 @@ LoCoMo 参数钉定（PRD-604 第 34–39 行）：
 ### 表 C — 我方配置与参考行的结构差异（每次记录随行注明）
 
 - **嵌入不同**：我方 R1 使用产品 bge-m3（`bge_m3_onnx`，截断 1024，CLS pooling）；参考行是 Chroma 默认 all-MiniLM-L6-v2。R1 结果中 `reference_embedder` 记录参考身份，`embedding_identity` 记录我方身份。
-- **R2 子臂分列**：`r2-default`（`top_k=8, budget=800`，产品默认，R2 headline 主列）与 `r2-matched-k`（`top_k=10` 对齐参考 headline；`top_k=50` 为非 headline 参数，`budget=100000` 非约束）永不合并成一列。`min_similarity=0.45` 底线保留，报告 `empty_response_rate`、`floor_dropped`、tokens、返回条数。
+- **R2 子臂分列**：`r2-default`（`top_k=8, budget=800`，产品默认，R2 headline 主列）与 `r2-matched-k`（`top_k=10` 对齐参考 headline；`top_k=50` 为非 headline 参数，`budget=100000` 非约束）永不合并成一列。`min_similarity=0.45` 底线保留，报告 `empty_response_rate`、`floor_dropped`、tokens、返回条数。逐臂 `non_headline` 语义：R1 为 `top_k != 10`；R2 仅 `r2-matched-k` 且 `matched_k != 10`；`r2-default` 是 R2 headline 臂（`non_headline=false`，`reference_top_k_aligned=false`）。
 - **R2 已接受偏离（B2a 合入版）**：隔离 temp home 中 `decay.enabled=false`（关闭衰减）；命中映射的 session 来源是 chunk 时间戳 provenance（`chunk_provenance_session_id`），而非 PRD Mode R 段落的 MetaStore 措辞；ingest session id 带 per-profile 命名空间前缀（`<profile>/<session_id>`）。LoCoMo R2 隔离单元是**每段对话一个 profile**，`now` 无题目日期时使用声明的固定运行时钟并在 `now_basis` 记录（真实 LoCoMo 无 `question_date` → `fixed_run_clock`）。
 - **R2 不变量**：每臂两次快照恢复得到相同 determinism digest；中性面（`create_app(neutral=True)`）执行 recall 且不改写 home；跨 profile 无泄漏；不接触 live home 与端口 7788；R2 v1 不走嵌入缓存。
 - **LoCoMo 分裂**：LoCoMo 没有参考 dev/held-out split；打包的 `splits/locomo-smoke.json` 是项目自定义：`dev` = 第一段对话 `conv-26` 的全部 199 题，`held-out` = 其余 9 段对话 1,787 题（总计 1,986）。split 元数据由参考结果文件的 sample 顺序与每题数推导（未读数据集正文），数据集获取后必须重新核对。`clean-held-out` 仅适用于 LongMemEval，LoCoMo 分支显式拒绝。
@@ -83,12 +85,12 @@ LoCoMo 参数钉定（PRD-604 第 34–39 行）：
 
 | 臂 | granularity | n | split | evidence fraction | empty_response_rate | floor_dropped | tokens | 平均返回 | wall (s) | RSS (MB) | R2 ingest 成本行 (ms) | determinism digest（截断） |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| r1 | session | 4 | dev（合成） | `evidence_fraction@10` = 0.875 | 0.0 | 0 | null | 3.0 | 0.089 | 124.7 | not_measured | `bbae838b6a79…` |
-| r1 | dialog | 4 | dev（合成） | `evidence_fraction@10` = 0.625 | 0.0 | 0 | null | 5.0 | 0.081 | 124.7 | not_measured | `4d4a64254dd4…` |
-| r2-default | session | 4 | dev（合成） | `evidence_fraction@8` = 0.75 | 0.0 | 4 | 108 | 3.0 | 2.081 | 168.3 | 675.0 | `39befc2ec907…` |
-| r2-matched-k (10) | session | 4 | dev（合成） | `evidence_fraction@10` = 0.75 | 0.0 | 4 | 108 | 3.0 | 1.753 | 172.9 | 492.9 | `a99927a50753…` |
+| r1 | session | 4 | dev（合成） | `evidence_fraction@10` = 0.875 | 0.0 | 0 | null | 3.0 | 0.069 | 124.5 | not_measured | `bbae838b6a79…` |
+| r1 | dialog | 4 | dev（合成） | `evidence_fraction@10` = 0.625 | 0.0 | 0 | null | 5.0 | 0.080 | 124.6 | not_measured | `4d4a64254dd4…` |
+| r2-default | session | 4 | dev（合成） | `evidence_fraction@8` = 0.75 | 0.0 | 4 | 108 | 3.0 | 2.309 | 167.4 | 644.1 | `39befc2ec907…` |
+| r2-matched-k (10) | session | 4 | dev（合成） | `evidence_fraction@10` = 0.75 | 0.0 | 4 | 108 | 3.0 | 1.705 | 172.3 | 468.7 | `a99927a50753…` |
 
-- 四臂合计 wall 4.004 s，全部预算检查 `within_budget=true`、`all_within_budget=true`。sample digest：R1 两臂 `1f604d2fb15e…`，R2 两臂 `41778bd91480…`。
+- 四臂合计 wall 4.163 s，全部预算检查 `within_budget=true`、`all_within_budget=true`。sample digest：R1 两臂 `1f604d2fb15e…`，R2 两臂 `41778bd91480…`。（2026-12-26 QA 跟进后复跑：R1 双跑校验在第二次通过 provider embedder 无缓存重算，determinism digest 与首轮一致。）
 - 记录：结果路径为临时目录（已清理），不写真实数据工件；`claimable=false`、`non_claimable=false` 仅表示未加 `--limit`（合成 fixture 本身不可宣称，见首行）。
 - 成本模型三行（每臂）：R1 臂 cold_cache_build 与 warm_r1 measured、R2 ingest not_measured；R2 臂前两行 skipped、R2 ingest measured（fake embedder，非真实 bge-m3 计时）。
 - 这些数字仅验证协议/管线、确定性与预算结构，**不是** LoCoMo 结果；真实 dev baseline 见 E2。

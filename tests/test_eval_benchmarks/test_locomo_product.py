@@ -134,6 +134,17 @@ def test_map_served_marks_graph_duplicate_unmapped_and_uses_hash_fallback() -> N
     )
     assert foreign_with_matching_text.served_ids == ("noise::unmapped::1",)
 
+    bare_with_matching_text = locomo_product.map_served(
+        sample,
+        [product_arm.ProductEntry(kind="chunk", id="x4", text=chunk_beta)],
+        profile_id=profile_id,
+        granularity="session",
+        provenance_lookup=lambda chunk_id: "session_2",
+    )
+    assert bare_with_matching_text.served_ids == ("noise::unmapped::1",)
+    assert bare_with_matching_text.fallback_matches == 0
+    assert bare_with_matching_text.noise_entries == 1
+
     dialog = locomo_product.map_served(
         sample,
         [
@@ -199,9 +210,12 @@ def test_r2_default_end_to_end_reports_ingest_mapping_metrics_and_restores(tmp_p
     assert hit_mapping["noise_kinds"] == ["graph"]
     assert hit_mapping["provenance_source"] == "chunk_provenance_session_id"
     assert hit_mapping["fallback"] == "normalized_text_sha256"
+    assert hit_mapping["provenance_accepts"] == "namespaced_session_id_only"
     assert hit_mapping["session_id_namespace"] == "per_conversation_profile_prefix"
     assert hit_mapping["noise_prefix"] == "noise::"
     assert hit_mapping["dialog_mapping"] == "single_dialog_text_hash"
+    assert "R2 flags only r2-matched-k" in hit_mapping["non_headline_semantics"]
+    assert "R2 flags only r2-matched-k" in params["split_caveat"]
 
     ingest = params["ingest"]
     assert ingest["adapter_version"] == locomo_product.INGEST_ADAPTER_VERSION
@@ -574,6 +588,8 @@ def test_r2_refuses_unsupported_requests_tamper_and_protects_live_home(tmp_path:
         with pytest.raises(BenchmarkError):
             run_locomo_product_fake(tmp_path / f"case-{index}", out_path=out, **case)
         assert not out.exists()
+    with pytest.raises(BenchmarkError, match="--matched-k"):
+        run_locomo_product_fake(tmp_path / "topk-message", arm="r2-default", top_k=10)
 
     base = tmp_path / "tamper"
     model_cache = write_model_cache(base / "model-cache")
@@ -842,6 +858,8 @@ def test_locomo_schema_rejects_locomo_product_mutations(tmp_path: Path) -> None:
     result = run_locomo_product_fake(tmp_path, split="dev", arm="r2-default", code_revision="rev-s").result
     mutations: list[Any] = [
         lambda doc: doc["retrieval_params"].__setitem__("top_k", 10),
+        lambda doc: doc["retrieval_params"]["metric"].__setitem__("name", "evidence_fraction@10"),
+        lambda doc: doc["retrieval_params"].__setitem__("metric", {"formula": "tampered"}),
         lambda doc: doc["items"][0].__setitem__("granularity", "rooms"),
         lambda doc: doc["items"][0].__setitem__("category", 9),
         lambda doc: doc["items"][0]["metrics"].__setitem__("evidence_fraction@8", -0.1),

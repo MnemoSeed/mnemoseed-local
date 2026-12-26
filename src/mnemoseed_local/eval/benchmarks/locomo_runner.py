@@ -123,7 +123,8 @@ class LocomoR1Adapter:
             "reference_headline": locomo.reference_headline(),
             "split_caveat": locomo.split_caveat(),
             "empty_evidence": locomo.empty_evidence_disclosure([question.native for question in questions]),
-            "determinism_double_pass": True,
+            "determinism_double_pass": self.verify_double_pass,
+            "non_headline_semantics": locomo.NON_HEADLINE_SEMANTICS,
         }
 
     def per_category_of(self) -> Callable[[Mapping[str, Any]], str] | None:

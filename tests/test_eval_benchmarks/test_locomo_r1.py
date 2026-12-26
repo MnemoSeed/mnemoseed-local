@@ -203,6 +203,8 @@ def test_r1_session_end_to_end_reports_fraction_categories_caveats_and_schema(tm
     assert params["similarity"] == "cosine_exact"
     assert params["determinism_double_pass"] is True
     assert params["metric"]["name"] == "evidence_fraction@10"
+    assert "R2 flags only r2-matched-k" in params["non_headline_semantics"]
+    assert "R2 flags only r2-matched-k" in params["split_caveat"]
     assert params["reference_headline"] == {
         "metric": "evidence_fraction@10",
         "granularity": "session",
@@ -433,6 +435,72 @@ def test_r1_rejects_unknown_split_and_missing_split_ids(tmp_path: Path) -> None:
         run_locomo_r1_fake(tmp_path / "empty", split="dev", split_doc=empty_split)
 
 
+class SecondPassPerturbingEmbedder(FakeEmbedder):
+    def __init__(
+        self,
+        vectors: dict[str, list[float]],
+        *,
+        trigger_text: str,
+        perturbed: list[float],
+    ) -> None:
+        super().__init__(vectors, strict_vectors=True)
+        self._trigger_text = trigger_text
+        self._perturbed = perturbed
+        self.trigger_calls = 0
+
+    def _vector(self, text: str) -> list[float]:
+        if text == self._trigger_text:
+            self.trigger_calls += 1
+            if self.trigger_calls >= 2:
+                return list(self._perturbed)
+        return super()._vector(text)
+
+
+def test_r1_double_pass_detects_second_pass_score_drift(tmp_path: Path) -> None:
+    from mnemoseed_local.eval.benchmarks import locomo_runner, runner
+
+    base = tmp_path / "drift"
+    model_cache = write_model_cache(base / "model-cache")
+    fixture = write_manifest(
+        base / "workspace",
+        dataset_id="locomo",
+        entries=[locomo_r1_sample()],
+        split=locomo_r1_split(),
+    )
+    out = base / "out.jsonl"
+    embedder = SecondPassPerturbingEmbedder(
+        locomo_r1_vectors(),
+        trigger_text="find alpha",
+        perturbed=[0.0, 1.0, 0.0],
+    )
+    request = runner.RunRequest(
+        dataset_path=fixture.dataset_path,
+        out_path=out,
+        manifest_path=fixture.manifest_path,
+        temp_root=base / "temp",
+        model_cache_dir=model_cache,
+        cache_dir=base / "cache",
+        benchmark="locomo",
+        split="dev",
+        code_revision="rev-dp",
+    )
+    with pytest.raises(BenchmarkError, match="R1 double-pass digest mismatch"):
+        locomo_runner.run_locomo_retrieval(request, embedder_provider=make_provider(embedder))
+    assert embedder.trigger_calls == 2
+    assert embedder.texts_seen().count("find alpha") == 2
+    assert len(embedder.calls) == 13
+    assert len(embedder.texts_seen()) == 23
+    partial = read_jsonl(out)[-1]
+    schema.validate_result(partial)
+    assert partial["status"] == "partial"
+    assert partial["non_claimable"] is True
+    assert partial["n"] == 4
+
+    clean = run_locomo_r1_fake(base / "clean", split="dev", code_revision="rev-dp").result
+    assert clean["retrieval_params"]["determinism_double_pass"] is True
+    assert clean["status"] == "complete"
+
+
 def test_packaged_locomo_manifest_is_refused_and_split_is_pinned() -> None:
     manifest = datasets.load_manifest()
     pin = manifest.pin("locomo")
@@ -478,6 +546,9 @@ def test_locomo_schema_rejects_invalid_documents(tmp_path: Path) -> None:
         lambda doc: doc["items"][0]["metrics"].__setitem__("evidence_fraction@10", 1.5),
         lambda doc: doc["items"][0].__setitem__("metrics", {"evidence_fraction@8": 1.0}),
         lambda doc: doc["retrieval_params"].__setitem__("top_k", 50),
+        lambda doc: doc["retrieval_params"]["metric"].__setitem__("name", "evidence_fraction@50"),
+        lambda doc: doc["retrieval_params"].pop("metric"),
+        lambda doc: doc["retrieval_params"].__setitem__("metric", "evidence_fraction@10"),
         lambda doc: doc["items"][0].__setitem__("category", 0),
         lambda doc: doc["items"][0].__setitem__("category", 6),
         lambda doc: doc["items"][0].__setitem__("category", True),
