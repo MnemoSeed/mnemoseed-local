@@ -3,10 +3,11 @@
 The stage profile times the recall wire against cue extraction, embedding and
 the fused vector search; what those legs leave over is produced by the route's
 own remaining stages. This drilldown times those stages directly on the live
-daemon service over a copied corpus home: the wire round trip, the hybrid
-retriever call, the assembler pass, the reinforcement write, the served-ledger
-append and the residue scan — each in isolation, one round at a time, so the
-residual decomposes into named stages instead of an unexplained remainder.
+daemon service's explicit recall surface over a copied corpus home: the wire
+round trip, the hybrid retriever call, the assembler pass, the reinforcement
+write, the served-ledger append and the residue scan — each in isolation, one
+round at a time, so the residual decomposes into named stages instead of an
+unexplained remainder.
 
 Measurement mutates the medium it measures: the retriever and assembler legs run
 against the copy's real stores, and the reinforcement and served-ledger legs
@@ -56,7 +57,7 @@ from mnemoseed_local.eval.corpus_latency_profile import (
 )
 from mnemoseed_local.eval.recall_harness import _LOOPBACK_HOST, _spare_loopback_port
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
-from mnemoseed_local.storage.ports import ConsumptionEvidenceKind
+from mnemoseed_local.storage.ports import ConsumptionEvidenceKind, RecallSurface
 
 # ---------------------------------------------------------------- constants
 
@@ -94,8 +95,10 @@ _DISCLOSURES: tuple[str, ...] = (
     "/memory/recall and the staged replica both reinforce what they serve and append served "
     "rows on the copy, so decay weights, last_reinforced stamps and the consumption ledger "
     "drift while the drilldown runs.",
-    "the retriever and assembler legs run on the copy's real stores through the service's own "
-    "collaborators; only the wire sample carries the HTTP round trip and the response parse.",
+    "the wire and the staged retriever leg profile the explicit recall surface "
+    "(``RecallSurface.EXPLICIT``); the assembler, reinforcement and ledger legs use the "
+    "service's own collaborators. Only the wire sample carries the HTTP round trip and the "
+    "response parse.",
     "residual is a subtraction (wire minus the five staged calls): it carries the payload "
     "build, the serve-id mint, transport and request parsing, and turns negative when the "
     "staged calls run dearer than the route that contains them.",
@@ -186,8 +189,8 @@ def _recall_stages(service: Any) -> RecallStages:
 
 
 def _retrieve(stages: RecallStages, query: str, profile_id: str) -> Any:
-    """One retrieval stage exactly as the route issues it with no session:
-    cue extraction, then the fused hybrid search over the recall view."""
+    """One explicit-surface retrieval stage exactly as the route issues it with
+    no session: cue extraction, then the fused hybrid search over the recall view."""
     return stages.retriever.recall(
         query,
         stages.cues.extract(query),
@@ -198,6 +201,7 @@ def _retrieve(stages: RecallStages, query: str, profile_id: str) -> Any:
         activation_snapshot=None,
         session_id=None,
         now=stages.clock(),
+        surface=RecallSurface.EXPLICIT,
     )
 
 
@@ -286,7 +290,7 @@ def _measure_round(
     stage_ms["retriever_only"] = elapsed
     elapsed, context = _timed(lambda: _assemble(stages, recall_result, profile_id))
     stage_ms["assemble_only"] = elapsed
-    elapsed, _ = _timed(lambda: stages.record_hits(context))
+    elapsed, _ = _timed(lambda: stages.record_hits(context, surface=RecallSurface.EXPLICIT))
     stage_ms["record_hits_only"] = elapsed
     pairs = _served_pairs(context)
     serve_id = stages.next_serve_id(profile_id, None)
@@ -436,9 +440,12 @@ def _stage_notes(drills: Sequence[ProbeDrill]) -> dict[str, str]:
     rows = _mean_count(drills, "residue_rows")
     truncated = _any_count(drills, "residue_window_truncated")
     return {
-        "wire": "the full POST /memory/recall round trip, sampled first in each round",
+        "wire": (
+            "the full POST /memory/recall round trip on the explicit recall surface, "
+            "sampled first in each round"
+        ),
         "retriever_only": (
-            "cue extraction plus the fused hybrid retrieval on the live service; "
+            "cue extraction plus the fused hybrid retrieval on the live service's explicit recall surface; "
             "session_id=None, so no activation snapshot and no activation refresh"
         ),
         "assemble_only": (
@@ -446,8 +453,8 @@ def _stage_notes(drills: Sequence[ProbeDrill]) -> dict[str, str]:
             f"{entries:.1f} assembled entries per call"
         ),
         "record_hits_only": (
-            f"Reinforcer.record_hits: one chunk read per served chunk id plus one weight "
-            f"batch; {chunks:.1f} chunk and {nodes:.1f} node ids per call"
+            f"Reinforcer.record_hits on the explicit recall surface: one chunk read per served chunk "
+            f"id plus one weight batch; {chunks:.1f} chunk and {nodes:.1f} node ids per call"
         ),
         "record_served_only": (f"one served-ledger append per assembled item: {pairs:.1f} rows per call"),
         "index_residue_only": (

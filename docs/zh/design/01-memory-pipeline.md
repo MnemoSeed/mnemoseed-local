@@ -13,7 +13,7 @@ capture 是管线第一段，也是唯一直接接触宿主原始对话的段。
 ```mermaid
 flowchart LR
     C["capture<br/>（本篇）"] -->|"verbatim chunk + S 积分"| D["consolidate（dream）<br/>细节在 02"]
-    D -->|"graph 节点（长期）<br/>+ 未合并 chunks（新近）"| R["retrieve<br/>细节在 03"]
+    D -->|"graph 节点（长期）<br/>+ verbatim chunks（新近；显式面含合并原件）"| R["retrieve<br/>细节在 03"]
     R -.->|"命中强化"| D
     Dec["decay<br/>细节在 03 §衰减"] -.-> R
     Dec -.-> C
@@ -25,7 +25,7 @@ flowchart LR
 ```
 
 - **capture → dream**：每 turn 的 S 重要性累入 profile 的 ScorePool，池达门槛（floor+idle）或最老 pending chunk 达硬期限即触发 dream（触发与调度的完整机制见 02 §调度；本篇只讲积分池的入池与 drain 语义）。
-- **capture → retrieve**：verbatim chunk 在合并前**即可被检索**（Freshness Guard 探测 `consolidated=false`）；dream 合并后 chunk 标记退出搜索面，仅可按 provenance 追溯取回——freshness/降权语义一律指针到 03 §Freshness Guard。
+- **capture → retrieve**：verbatim chunk 在合并前**即可被检索**（Freshness Guard 探测 `consolidated=false`）；dream 合并后 chunk 打 `consolidated=true`，主动召回面与 Freshness 探针不再主动取回，原文保留为证据链且仍可在显式召回面被召回（PRD-593 D2）——freshness/降权语义一律指针到 03 §Freshness Guard 与 §4.1。
 - **capture → decay**：chunk 与 graph 节点同受衰减治理（λ 分层见 03 §衰减）；捕获侧近重复命中即回弹（Hebbian 编码时强化，见 §1.4）。
 - **capture → 06**：会话起始回放、中段 auto-recall、消费证据守卫的注入面全部消费 capture 落库的 chunk 与 session 结构（06 负责）。
 - **capture → 07**：capture 写出的 provenance 与审计记录是 durability 与审计面的事实源（07 负责）。
@@ -96,7 +96,7 @@ flowchart LR
 
 - **每 turn 全量逐字入库**：任何对话 turn 都进 chunk，**F2 durability 判定只作元数据注解、绝不过滤落库**（mvp-design.md v1.4 修正注记；`scorer.py` docstring；`pipeline.py` ScoringStats："durability counters are ANNOTATION telemetry, never drop counters"）。v1.4 之前曾有实现误把 DISPOSABLE turn 丢弃，已修正。
 - **stripper 只剥噪声单元**：F1 只处理机械形状与宿主注入脚手架（会话压缩摘要包裹、`<task-notification>` 块、包管理器输出等），**不剥散文**；纯散文 turn 原样通过，`strip_turn` 返回副本、输入 Turn 永不改动（原始 provenance 副本始终可用）。
-- **合并前即可检索；合并后退出搜索面**：chunk 被 dream 合并（`mark_consolidated`）前，vector 检索轨与 Freshness 探针都对 `consolidated=false` 的 chunk 开放；合并后 chunk 标记退出搜索面，仅按 provenance 追溯取回（原文保留为证据链，不删除）。此处的新旧两态只是"合并与否"的检索面差异；freshness 探测、pending 降权、证据片段拼接等语义一律指针到 03 §Freshness Guard。
+- **合并前即可检索；合并后原件保留可召回**：chunk 被 dream 合并（`mark_consolidated`）前，主动召回面的 vector 检索轨与 Freshness 探针都对 `consolidated=false` 的 chunk 开放；合并后打 `consolidated=true`，主动召回面仍过滤 `consolidated=false`、不再主动注入，但显式召回面经 `explicit_filter` 无衰减地板也无 `consolidated` 准入门（衰减只作融合排序项），合并事实节点与 verbatim 原件可同时被服务、不做跨 kind 去重（PRD-593 D2）；原文保留为证据链，不删除。freshness 探测、pending 降权、证据片段拼接等语义一律指针到 03 §Freshness Guard。
 - **近重复的编码时强化**：写库前做近重复探测（`reinforce_threshold=0.9`）：一致命中 → 原地强化（`last_reinforced` 刷新 + `decay_weight` 回弹 0.1，Hebbian 编码时强化，不等 dream）；冲突带命中（`conflict_threshold=0.85` 且规则判定 CONFLICT）→ 标记 `needs_reconcile` + 池加预测误差分；全新内容才 upsert 新 chunk（`stamper.py` FR-1.8）。
 
 ### 1.5 turn/session 生命周期
@@ -117,7 +117,7 @@ flowchart LR
 
 - 来源：Brainerd & Reyna（1990），Fuzzy-trace theory（主仓 R13 ✅）。
 - 已验证规律：人类以 verbatim 与 gist 两条并行编码线存储经验；**提取 gist 不抹除原文**——两条线独立存活。
-- → 设计规则：给双存储架构定名——**verbatim 通道 = chunk 向量库原始文本**，任何有损操作（摘要/蒸馏）永不发生在这一层；**gist 通道 = graph 节点（triple）**，可蒸馏、可衰减、可重写，但永远可经 provenance 指回 verbatim 证据场。本仓的 `stamper` 逐字落库与 dream 的 `mark_consolidated`（合并后原文保留、仅退出搜索面）正是这条规则的落实。
+- → 设计规则：给双存储架构定名——**verbatim 通道 = chunk 向量库原始文本**，任何有损操作（摘要/蒸馏）永不发生在这一层；**gist 通道 = graph 节点（triple）**，可蒸馏、可衰减、可重写，但永远可经 provenance 指回 verbatim 证据场。本仓的 `stamper` 逐字落库与 dream 的 `mark_consolidated`（合并后原文保留；主动召回面不再主动注入，仍可经显式召回与 provenance 追溯取回）正是这条规则的落实。
 
 ### 2.2 ACT-R base-level learning（排序动力学的同源锚，本篇一句话）
 
@@ -208,7 +208,7 @@ ScorePool 构造函数自带默认 `dream_threshold=10.0 / forced_cap=50.0 / idl
 ### 4.3 verbatim 契约红线
 
 - 每个 turn 原文逐字入库，F2 判定只注解、绝不过滤（§1.4）；任何有损操作（摘要/蒸馏）永不发生在 verbatim 通道。
-- 合并后 chunk 不删除、只退出搜索面，仅按 provenance 追溯取回；`forget_this` 的物理删除是唯一例外（显式 GDPR 路径，见 07）。
+- 合并后 chunk 不删除；主动召回面不再主动注入，原件仍可按 provenance 追溯并可在显式召回面被召回；`forget_this` 的物理删除是唯一例外（显式 GDPR 路径，见 07）。
 - 去重单元 `host_id + session_id + turn_range` 精确匹配；跨通道 turn_range 不一致时兜底是"宁可重复摄入由近重复检测吸收，也不丢"（mvp-design.md §4.5）。
 
 ### 4.4 机制层常量（非理论，如实标注）

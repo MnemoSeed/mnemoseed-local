@@ -14,7 +14,7 @@ from mnemoseed_local.eval.bridge_harness import BridgeRig, cue_entities, stage_m
 from mnemoseed_local.eval.bridge_materials import PROBE_ZH_NATURAL, bridge_corpus, bridge_probes
 from mnemoseed_local.eval.rig_freshness import RigRootNotFresh
 from mnemoseed_local.retrieve.cues import extract_cues
-from mnemoseed_local.retrieve.hybrid import HybridConfig
+from mnemoseed_local.retrieve.hybrid import HybridConfig, HybridRetriever
 
 # test_registry.py clears the driver registries wholesale; any daemon-booting
 # module ordered after it must defensively re-register (test_recall_pending
@@ -26,6 +26,7 @@ from mnemoseed_local.storage.drivers import (
     sqlite_meta,
     synthetic_embedder,
 )
+from mnemoseed_local.storage.ports import ChunkFilter
 from mnemoseed_local.storage.registry import (
     EMBED_DRIVERS,
     GRAPH_DRIVERS,
@@ -33,6 +34,7 @@ from mnemoseed_local.storage.registry import (
     VECTOR_DRIVERS,
     register,
 )
+from mnemoseed_local.storage.score_store import ScoreUpdate
 
 _DRIVERS = (
     (VECTOR_DRIVERS, lancedb_embedded.LanceDbEmbeddedStore),
@@ -77,6 +79,37 @@ def test_measure_probe_reports_consistent_per_candidate_similarities(tmp_path: P
             recovered = 2.0 * candidate.fused_similarity - candidate.dense_similarity
             assert abs(candidate.sparse_similarity - recovered) < 1e-6
             assert candidate.above_floor == (candidate.fused_similarity >= floor)
+
+
+def test_measure_probe_admits_low_decay_consolidated_chunks(tmp_path: Path) -> None:
+    with _synthetic_rig(tmp_path / "rig") as rig:
+        labels = rig.seed_corpus()
+        stores = rig._state.stores
+        target = labels["target_fact"]
+        stores.scores.apply(
+            [ScoreUpdate(chunk_id=target, decay_weight=0.05, last_reinforced=1_700_000_000.0)]
+        )
+        stores.vector.mark_consolidated([target])
+
+        measurement = rig.measure_probe(PROBE_ZH_NATURAL)
+
+        assert target in {candidate.chunk_id for candidate in measurement.candidates}
+
+
+def test_measure_probe_uses_the_live_explicit_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _synthetic_rig(tmp_path / "rig") as rig:
+        rig.seed_corpus()
+        retriever = rig._state.memory.retriever
+        assert retriever.explicit_filter(rig.profile_id) == HybridRetriever.explicit_filter(rig.profile_id)
+        monkeypatch.setattr(
+            retriever,
+            "explicit_filter",
+            lambda profile_id: ChunkFilter(profile_id=profile_id, consolidated=True),
+        )
+
+        measurement = rig.measure_probe(PROBE_ZH_NATURAL)
+
+        assert measurement.candidates == ()
 
 
 def test_wire_recall_serves_shape_and_budget_metrics(tmp_path: Path) -> None:

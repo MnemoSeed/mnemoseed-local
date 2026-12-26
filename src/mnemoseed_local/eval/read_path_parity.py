@@ -5,8 +5,10 @@ table's own columns, an exact cosine over the in-process vector face, a join of
 the score store's current weights. This harness measures what a real corpus
 costs on that path — the numbers S5's trigger reads:
 
-- the end-to-end recall p50 over one query set;
-- the store-level search p50 and its per-row cost;
+- the end-to-end recall p50 over one query set (``MemoryService.recall``, the explicit
+  recall surface);
+- the store-level search p50 and its per-row cost under the fixed active-shape admission
+  (decay floor, rescue band, unconsolidated only);
 - the exact-scan matmul itself, so the ranking arithmetic is separable from
   everything around it;
 - the face's build time and resident vectors.
@@ -76,7 +78,7 @@ path = "{path}"
 #: The candidate window the store-level comparison asks for.
 _TOP_K = 20
 
-#: Fusion floor used by the recall path (the retriever's shipped defaults).
+#: Decay floors of the fixed active-shape admission the store-level probe prices.
 _MIN_DECAY = 0.4
 _PIN_MIN_DECAY = 0.15
 

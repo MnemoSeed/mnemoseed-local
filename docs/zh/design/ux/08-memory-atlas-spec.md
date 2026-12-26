@@ -180,7 +180,7 @@ Memory（现有）
 | **Z** | 衰减深度（越深越淡） | `decay_weight` 反向：`z = 1 - decay_weight` | 直接可视化遗忘深度，`config.py:188-208` + `decay/model.py:69-101` |
 | **颜色** | 类别 | `node_type`（11 色，色盲友好调色板，见 §8）；chunks 用 `explicit_pin ? pin色 : chunk色` + `cognitive_tier` 明度分级 | 一眼区分事实/偏好/情节/意图等 |
 | **大小** | 重要度/热度 | `score`（chunks）或 `hit_count`+`reinforce_count` 归一；救援带内（`0.15≤w<0.4`）统一缩小 30% | 大而亮=常用且新鲜 |
-| **透明度** | 可及性 | `decay_weight` 线性：`opacity = 0.35 + 0.65·w`；`consolidated==true` 的 chunks 不进点云（已退出搜索面，见 `docs/zh/design/03` §4.1）但可通过"Show consolidated"开关以空心描边显示 | 淡=将遗忘 |
+| **透明度** | 可及性 | `decay_weight` 线性：`opacity = 0.35 + 0.65·w`；`consolidated==true` 的 chunks 不进点云（主动召回面不再主动注入，显式召回面仍可被召回，见 `docs/zh/design/03` §4.1）但可通过"Show consolidated"开关以空心描边显示 | 淡=将遗忘 |
 | **描边/光晕** | 冲突与待合并 | `conflict_flag==true` → 橙色描边 + 脉冲环；`pending_consolidation==true` → 紫色虚线环；二者叠加为双环 | 来自 `GraphNode.conflict_flag/pending_consolidation` |
 | **连线** | 关系 | `list_edges` 的 `RELATION` 实线 / `COOCCURRENCE` 点线，权重映射线宽；仅在选中节点或"Show edges"开关时绘制，避免全量连线成毛线球 | `EdgeEntry` 真实关系（`ports.py:152-194`） |
 | **分组晕染** | 同冲突组 | `conflict_group` 相同者外围共用半透明 hull（2D 凸包投影） | 来自 `GraphNode.conflict_group` |
