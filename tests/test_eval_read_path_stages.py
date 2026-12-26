@@ -108,6 +108,30 @@ def _filter() -> ChunkFilter:
     return ChunkFilter(profile_id=_PROFILE, min_decay=0.4, pin_min_decay=0.15, consolidated=False)
 
 
+def test_the_staged_pass_mirrors_the_dedup_step_with_duplicate_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Duplicate content collapses before truncation in both the real and staged pass."""
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    duplicate = _stamp("c_dup").model_copy(update={"text": "body of c0"})
+    vector = [0.0] * _DIM
+    vector[0] = 1.0
+    driver.upsert_chunk(duplicate, vector, None)
+    driver._scores.record_new(  # noqa: SLF001 - the weights the ranking joins
+        [ScoreUpdate(chunk_id="c_dup", decay_weight=1.0, last_reinforced=1.0)]
+    )
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+
+    measured_ids = [hit.chunk.chunk_id for hit in measured]
+    staged_ids = [hit.chunk.chunk_id for hit in staged.hits]
+    assert "c_dup" not in measured_ids
+    assert staged_ids == measured_ids
+
+
 def test_the_stages_name_every_step_and_sum_to_the_measured_total(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

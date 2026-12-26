@@ -136,10 +136,16 @@ def test_search_profile_isolation_and_metadata_filters(stack) -> None:
 def test_search_ingestion_and_consolidation_filters(stack) -> None:
     points = stack.embed.embed("olde text")
     # ingestion filters are inclusive bounds (ingested_at >= after, <= before)
-    stack.vector.upsert_chunk(make_stamp("old", "olde text", ingested_at=10.0), points.dense, points.sparse)
-    stack.vector.upsert_chunk(make_stamp("mid", "olde text", ingested_at=150.0), points.dense, points.sparse)
     stack.vector.upsert_chunk(
-        make_stamp("new", "olde text", ingested_at=250.0, consolidated=True), points.dense, points.sparse
+        make_stamp("old", "olde text old", ingested_at=10.0), points.dense, points.sparse
+    )
+    stack.vector.upsert_chunk(
+        make_stamp("mid", "olde text mid", ingested_at=150.0), points.dense, points.sparse
+    )
+    stack.vector.upsert_chunk(
+        make_stamp("new", "olde text new", ingested_at=250.0, consolidated=True),
+        points.dense,
+        points.sparse,
     )
 
     future = stack.vector.search(
@@ -165,9 +171,13 @@ def test_search_ingestion_and_consolidation_filters(stack) -> None:
 
 def test_search_session_and_turn_window_filters(stack) -> None:
     a = stack.embed.embed("turn scoped")
-    stack.vector.upsert_chunk(make_stamp("plain", "turn scoped"), a.dense, a.sparse)
-    write_turn_chunk(stack, "t1", "turn scoped", "conv-7", start=130, end=170)
-    write_turn_chunk(stack, "t2", "turn scoped", "conv-7", start=300, end=400)
+    stack.vector.upsert_chunk(make_stamp("plain", "turn scoped plain"), a.dense, a.sparse)
+    write_turn_chunk(
+        stack, "t1", "turn scoped one", "conv-7", start=130, end=170, dense=a.dense, sparse=a.sparse
+    )
+    write_turn_chunk(
+        stack, "t2", "turn scoped two", "conv-7", start=300, end=400, dense=a.dense, sparse=a.sparse
+    )
 
     session = stack.vector.search(a.dense, a.sparse, ChunkFilter(profile_id=PROFILE, session_id="conv-7"), 5)
     assert {hit.chunk.chunk_id for hit in session} == {"t1", "t2"}
