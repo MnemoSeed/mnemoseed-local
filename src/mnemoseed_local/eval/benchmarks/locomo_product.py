@@ -151,12 +151,8 @@ def question_recall_clock(question: locomo.LocomoQuestion) -> tuple[float, str]:
 
 
 def now_basis_for(questions: Sequence[locomo.LocomoQuestion]) -> str:
-    bases = {question_recall_clock(question)[1] for question in questions}
-    if bases == {"fixed_run_clock"}:
-        return "fixed_run_clock"
-    if "fixed_run_clock" in bases:
-        return "question_date_or_fixed_run_clock"
-    return "question_date"
+    bases = [question_recall_clock(question)[1] for question in questions]
+    return product_arm._combine_clock_basis(bases, dated="question_date")
 
 
 class LocomoProductAdapter:

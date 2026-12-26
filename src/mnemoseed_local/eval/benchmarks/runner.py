@@ -289,6 +289,7 @@ def _item_from_retrieval(
         "metrics": dict(scores),
         "corpus_size": retrieval.corpus_size,
         "dropped_sessions": retrieval.dropped_sessions,
+        "fallback_matches": 0,
         "latency_ms": latency_ms,
         "judge": None,
         "tokens_used": None,

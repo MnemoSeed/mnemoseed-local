@@ -24,9 +24,11 @@ from bench_support import (
 from mnemoseed_local.eval.benchmarks import cli, locomo, locomo_product, product_arm, runner, schema
 from mnemoseed_local.eval.benchmarks.errors import (
     BenchmarkError,
+    DatasetError,
     DatasetRefused,
     DatasetVerificationError,
     ResultSchemaError,
+    UnsupportedBenchmarkError,
 )
 
 
@@ -242,6 +244,7 @@ def test_r2_default_end_to_end_reports_ingest_mapping_metrics_and_restores(tmp_p
     assert alpha["corpus_size"] == 4
     assert alpha["floor_dropped"] == 1
     assert alpha["returned_count"] == 3
+    assert alpha["fallback_matches"] == 0
     assert alpha["tokens_used"] is not None and alpha["tokens_used"] > 0
     assert alpha["judge"] is None
     beta = items["conv-p1:q1"]
@@ -262,6 +265,7 @@ def test_r2_default_end_to_end_reports_ingest_mapping_metrics_and_restores(tmp_p
     assert overall["evidence_fraction@8"] == pytest.approx(0.75)
     assert overall["empty_response_rate"] == 0.0
     assert overall["floor_dropped"] == 4
+    assert overall["fallback_matches"] == 0
     assert overall["tokens_used"] == sum(int(item["tokens_used"]) for item in result["items"])
     assert overall["returned_count_mean"] == pytest.approx(3.0)
     per_category = result["aggregates"]["per_category"]
@@ -573,19 +577,23 @@ def test_r2_resume_config_mismatch_and_double_run_determinism(tmp_path: Path) ->
 
 
 def test_r2_refuses_unsupported_requests_tamper_and_protects_live_home(tmp_path: Path) -> None:
-    cases: list[dict[str, Any]] = [
-        {"arm": "r2-unknown"},
-        {"arm": "r2-default", "split": "bogus"},
-        {"arm": "r2-default", "split": "clean-held-out"},
-        {"arm": "r2-default", "granularity": "rooms"},
-        {"arm": "r2-default", "limit": 0},
-        {"arm": "r2-default", "code_revision": "   "},
-        {"arm": "r2-default", "cache_dir": tmp_path / "cache"},
-        {"arm": "r2-default", "top_k": 10},
+    cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+        ({"arm": "r2-unknown"}, UnsupportedBenchmarkError, "unsupported arm"),
+        ({"arm": "r2-default", "split": "bogus"}, DatasetError, "unknown split"),
+        ({"arm": "r2-default", "split": "clean-held-out"}, DatasetError, "clean-held-out"),
+        ({"arm": "r2-default", "granularity": "rooms"}, DatasetError, "granularity"),
+        ({"arm": "r2-default", "limit": 0}, BenchmarkError, "limit must be a positive integer"),
+        ({"arm": "r2-default", "code_revision": "   "}, BenchmarkError, "code_revision"),
+        (
+            {"arm": "r2-default", "cache_dir": tmp_path / "cache"},
+            BenchmarkError,
+            "evaluation embedding cache",
+        ),
+        ({"arm": "r2-default", "top_k": 10}, BenchmarkError, "--matched-k"),
     ]
-    for index, case in enumerate(cases):
+    for index, (case, expected, match) in enumerate(cases):
         out = tmp_path / f"case-{index}" / "out.jsonl"
-        with pytest.raises(BenchmarkError):
+        with pytest.raises(expected, match=match):
             run_locomo_product_fake(tmp_path / f"case-{index}", out_path=out, **case)
         assert not out.exists()
     with pytest.raises(BenchmarkError, match="--matched-k"):
@@ -852,6 +860,7 @@ def test_r2_question_date_clock_override_and_now_basis() -> None:
     )
     assert locomo_product.now_basis_for([question, undated]) == "question_date_or_fixed_run_clock"
     assert locomo_product.now_basis_for([undated]) == "fixed_run_clock"
+    assert locomo_product.now_basis_for([]) == "fixed_run_clock"
 
 
 def test_locomo_schema_rejects_locomo_product_mutations(tmp_path: Path) -> None:

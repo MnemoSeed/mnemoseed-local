@@ -402,6 +402,10 @@ def ensure_product_fake_registered() -> None:
         EMBED_DRIVERS.add(FakeProductEmbedder)
 
 
+def release_product_fake() -> None:
+    EMBED_DRIVERS._drivers.pop(PRODUCT_EMBEDDER_NAME, None)
+
+
 def product_embed_override(
     vectors: dict[str, list[float]] | None = None,
     *,

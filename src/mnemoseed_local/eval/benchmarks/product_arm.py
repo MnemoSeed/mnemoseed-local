@@ -36,6 +36,7 @@ from mnemoseed_local.eval.benchmarks.isolation import (
     allocate_bench_port,
     assert_bench_port,
     default_live_home,
+    pin_bench_config,
     validate_bench_output,
     validate_bench_temp_root,
 )
@@ -51,7 +52,6 @@ from mnemoseed_local.eval.benchmarks.models import (
     seed_model_files,
 )
 from mnemoseed_local.eval.benchmarks.runner import RunRequest, default_temp_root, resolve_model_cache
-from mnemoseed_local.eval.realcorpus_recall.isolation import pin_home_in_config
 from mnemoseed_local.eval.realcorpus_recall.manifest import tested_code_revision
 from mnemoseed_local.eval.realcorpus_recall.neutral import writable_state_digest
 from mnemoseed_local.eval.realcorpus_recall.neutral_app import restore_work_home
@@ -116,6 +116,9 @@ class MappedServed:
 class _EntryIngest:
     chunk_count: int
     dropped_sessions: int
+    events: int = 0
+    sessions: int = 0
+    skipped_turns: int = 0
 
 
 @dataclass(frozen=True)
@@ -205,13 +208,17 @@ def ingest_session_id(profile_id: str, session_id: str) -> str:
     return f"{profile_id}/{session_id}"
 
 
-def _combine_basis(bases: Sequence[str]) -> str:
+def _combine_clock_basis(bases: Sequence[str], *, dated: str) -> str:
     values = set(bases)
-    if not values or values == {"session_date"}:
-        return "session_date"
-    if values == {"fixed_run_clock"}:
+    if not values or values == {"fixed_run_clock"}:
         return "fixed_run_clock"
-    return "session_date_or_fixed_run_clock"
+    if values == {dated}:
+        return dated
+    return f"{dated}_or_fixed_run_clock"
+
+
+def _combine_basis(bases: Sequence[str]) -> str:
+    return _combine_clock_basis(bases, dated="session_date")
 
 
 def ingest_payloads(entry: longmemeval.LongMemEvalEntry, profile_id: str) -> IngestPayloads:
@@ -270,12 +277,8 @@ def entry_recall_clock(entry: longmemeval.LongMemEvalEntry) -> tuple[float, str]
 
 
 def now_basis_for(entries: Sequence[longmemeval.LongMemEvalEntry]) -> str:
-    bases = {entry_recall_clock(entry)[1] for entry in entries}
-    if bases == {"fixed_run_clock"}:
-        return "fixed_run_clock"
-    if "fixed_run_clock" in bases:
-        return "question_date_or_fixed_run_clock"
-    return "question_date"
+    bases = [entry_recall_clock(entry)[1] for entry in entries]
+    return _combine_clock_basis(bases, dated="question_date")
 
 
 def recall_payload(
@@ -399,13 +402,13 @@ def _resolve_provenance_session(
     raw_session_id: str | None,
     entry_sessions: frozenset[str],
     prefix: str,
-) -> str | None:
+) -> tuple[bool, str | None]:
     if not isinstance(raw_session_id, str) or not raw_session_id:
-        return None
-    if raw_session_id.startswith(prefix):
-        candidate = raw_session_id[len(prefix) :]
-        return candidate if candidate in entry_sessions else None
-    return raw_session_id if raw_session_id in entry_sessions else None
+        return False, None
+    if not raw_session_id.startswith(prefix):
+        return True, None
+    candidate = raw_session_id[len(prefix) :]
+    return True, candidate if candidate in entry_sessions else None
 
 
 def map_served_sessions(
@@ -427,8 +430,10 @@ def map_served_sessions(
             served.append(f"{NOISE_PREFIX}{product_entry.kind}::{rank}")
             noise_entries += 1
             continue
-        session_id = _resolve_provenance_session(provenance_lookup(product_entry.id), entry_sessions, prefix)
-        if session_id is None:
+        has_provenance, session_id = _resolve_provenance_session(
+            provenance_lookup(product_entry.id), entry_sessions, prefix
+        )
+        if not has_provenance:
             fallback = hash_index.get(text_sha256(product_entry.text))
             if fallback is not None:
                 session_id = fallback
@@ -518,6 +523,18 @@ def _open_app(home: Path, *, neutral: bool) -> Iterator[tuple[Any, TestClient]]:
             client.close()
             if not neutral:
                 _release_daemon_log(resolved)
+
+
+def _embed_settings(
+    model_dir: Path,
+    *,
+    tree_sha256: str,
+    embed_override: EmbedOverride | None,
+) -> tuple[EmbedderIdentity, str, int]:
+    if embed_override is not None:
+        return embed_override.identity, embed_override.section, embed_override.vector_dimensions
+    identity = product_embedder_identity(model_dir, tree_sha256=tree_sha256)
+    return identity, EMBED_SECTION, EMBED_VECTOR_DIMENSIONS
 
 
 def _write_config(
@@ -631,6 +648,7 @@ _LONGMEMEVAL_HIT_MAPPING = {
     "kinds": ["chunk"],
     "noise_kinds": ["graph"],
     "provenance_source": "chunk_provenance_session_id",
+    "provenance_accepts": "namespaced_session_id_only",
     "fallback": "normalized_text_sha256",
     "duplicates": "first_rank_kept_later_ranks_marked_noise",
     "session_id_namespace": "per_question_profile_prefix",
@@ -799,6 +817,19 @@ def _config_digest(
     return sha256_text(canonical_json(payload))
 
 
+_UNIT_COUNT_FIELDS = ("events", "sessions", "chunk_count", "dropped_sessions", "skipped_turns")
+
+
+def _entry_counts(entry: _EntryIngest) -> dict[str, int]:
+    return {
+        "events": entry.events,
+        "sessions": entry.sessions,
+        "chunk_count": entry.chunk_count,
+        "dropped_sessions": entry.dropped_sessions,
+        "skipped_turns": entry.skipped_turns,
+    }
+
+
 def _empty_ingest_record(adapter: ProductAdapter) -> dict[str, Any]:
     return {
         "adapter_version": adapter.ingest_adapter_version,
@@ -810,6 +841,8 @@ def _empty_ingest_record(adapter: ProductAdapter) -> dict[str, Any]:
         "ts_basis": "session_date",
         "elapsed_ms": None,
         "config": {},
+        "per_unit": {},
+        "resumed_qids": [],
     }
 
 
@@ -873,11 +906,13 @@ def _ingest_units(
         flags = _assert_ingest_config(app, identity)
         for unit in units:
             bases.append(unit.ts_basis)
+            unit_events = 0
             for event in unit.events:
                 body = _post_json(client, "/ingest", event, expected=202)
                 if body.get("status") != "accepted":
                     raise BenchmarkError(f"/ingest returned unexpected status for {unit.unit_key}")
                 events_sent += 1
+                unit_events += 1
             unit_chunks = 0
             for end in unit.session_ends:
                 body = _post_json(client, "/session/end", end, expected=200)
@@ -894,6 +929,9 @@ def _ingest_units(
             per_unit[unit.unit_key] = _EntryIngest(
                 chunk_count=unit_chunks,
                 dropped_sessions=unit.dropped_sessions,
+                events=unit_events,
+                sessions=unit.sessions,
+                skipped_turns=unit.skipped_turns,
             )
     elapsed = (time.perf_counter() - started) * 1000.0
     record = {
@@ -906,8 +944,70 @@ def _ingest_units(
         "ts_basis": _combine_basis(bases),
         "elapsed_ms": elapsed,
         "config": flags,
+        "per_unit": {unit.unit_key: _entry_counts(per_unit[unit.unit_key]) for unit in units},
+        "resumed_qids": [],
     }
     return record, per_unit
+
+
+def _resumed_unit_counts(
+    path: Path,
+    *,
+    config_digest: str,
+    units: Sequence[IngestUnit],
+) -> dict[str, dict[str, int]]:
+    if not path.exists() or path.stat().st_size == 0:
+        return {}
+    selected = {unit.unit_key for unit in units}
+    counts: dict[str, dict[str, int]] = {}
+    for record in journal.read_jsonl(path):
+        if record.get("schema") != schema.RESULT_SCHEMA or record.get("config_digest") != config_digest:
+            continue
+        params = record.get("retrieval_params")
+        ingest = params.get("ingest") if isinstance(params, dict) else None
+        per_unit = ingest.get("per_unit") if isinstance(ingest, dict) else None
+        if not isinstance(per_unit, dict):
+            continue
+        for key, value in per_unit.items():
+            if not isinstance(key, str) or key not in selected or not isinstance(value, dict):
+                continue
+            parsed: dict[str, int] = {}
+            for field in _UNIT_COUNT_FIELDS:
+                raw = value.get(field)
+                if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                    break
+                parsed[field] = raw
+            else:
+                counts[key] = parsed
+    return counts
+
+
+def _merge_ingest_record(
+    record: Mapping[str, Any],
+    *,
+    prior_unit_counts: Mapping[str, Mapping[str, int]],
+    units: Sequence[IngestUnit],
+    resumed_unit_keys: frozenset[str],
+    resumed_qids: Sequence[str],
+) -> dict[str, Any]:
+    raw_per_unit = record.get("per_unit")
+    per_unit: dict[str, dict[str, int]] = {}
+    if isinstance(raw_per_unit, Mapping):
+        for key, value in raw_per_unit.items():
+            if isinstance(key, str) and isinstance(value, Mapping):
+                per_unit[key] = {field: int(value.get(field, 0)) for field in _UNIT_COUNT_FIELDS}
+    for unit in units:
+        if unit.unit_key in per_unit:
+            continue
+        if unit.unit_key in resumed_unit_keys and unit.unit_key in prior_unit_counts:
+            per_unit[unit.unit_key] = dict(prior_unit_counts[unit.unit_key])
+    merged = dict(record)
+    merged["per_unit"] = per_unit
+    for field in _UNIT_COUNT_FIELDS:
+        merged[field] = sum(entry.get(field, 0) for entry in per_unit.values())
+    merged["ts_basis"] = _combine_basis([unit.ts_basis for unit in units])
+    merged["resumed_qids"] = list(resumed_qids)
+    return merged
 
 
 def provenance_session_id(app: Any, chunk_id: str) -> str | None:
@@ -962,6 +1062,7 @@ def _recall_pass(
                 "metrics": metrics,
                 "corpus_size": max(ingest.chunk_count, len(mapped.served_ids)),
                 "dropped_sessions": ingest.dropped_sessions,
+                "fallback_matches": mapped.fallback_matches,
                 "latency_ms": latency_ms,
                 "judge": None,
                 "tokens_used": parsed.tokens_used,
@@ -1056,14 +1157,9 @@ def run_product_engine(
         work_home.mkdir(parents=True)
         model_dir = work_home / "models" / "bge-m3"
         seed = seed_model_files(model_cache, model_dir)
-        if embed_override is not None:
-            identity = embed_override.identity
-            embed_section = embed_override.section
-            vector_dimensions = embed_override.vector_dimensions
-        else:
-            identity = product_embedder_identity(model_dir, tree_sha256=seed.model_tree_sha256)
-            embed_section = EMBED_SECTION
-            vector_dimensions = EMBED_VECTOR_DIMENSIONS
+        identity, embed_section, vector_dimensions = _embed_settings(
+            model_dir, tree_sha256=seed.model_tree_sha256, embed_override=embed_override
+        )
         port = allocate_bench_port()
         assert_bench_port(port)
         _write_config(
@@ -1072,7 +1168,7 @@ def run_product_engine(
             embed_section=embed_section,
             vector_dimensions=vector_dimensions,
         )
-        pin_home_in_config(work_home, live_home=live_home, allow_relative=True)
+        pin_bench_config(work_home, live_home=live_home, allow_relative=True)
         config_digest = _config_digest(
             request=request,
             adapter=adapter,
@@ -1091,6 +1187,13 @@ def run_product_engine(
             if request.resume
             else {}
         )
+        resumed_qids = [qid for qid in selected_qids if qid in resumed]
+        resumed_unit_keys = frozenset(task.unit_key for task in selected_tasks if task.qid in resumed)
+        prior_unit_counts = (
+            _resumed_unit_counts(out_path, config_digest=config_digest, units=units)
+            if request.resume and resumed
+            else {}
+        )
         pending_tasks = [task for task in selected_tasks if task.qid not in resumed]
         verification_only = not pending_tasks
         work_tasks = selected_tasks if verification_only else pending_tasks
@@ -1099,7 +1202,13 @@ def run_product_engine(
         items_by_qid: dict[str, dict[str, Any]] = {
             qid: resumed[qid] for qid in selected_qids if qid in resumed
         }
-        ingest_record = _empty_ingest_record(adapter)
+        ingest_record = _merge_ingest_record(
+            _empty_ingest_record(adapter),
+            prior_unit_counts=prior_unit_counts,
+            units=units,
+            resumed_unit_keys=resumed_unit_keys,
+            resumed_qids=resumed_qids,
+        )
         restores_done: list[dict[str, Any]] = []
         failure: Exception | None = None
         run_id = uuid.uuid4().hex
@@ -1120,8 +1229,15 @@ def run_product_engine(
                 )
 
             try:
-                ingest_record, unit_ingest = _ingest_units(
+                fresh_record, unit_ingest = _ingest_units(
                     work_home, work_units, identity=identity, adapter=adapter
+                )
+                ingest_record = _merge_ingest_record(
+                    fresh_record,
+                    prior_unit_counts=prior_unit_counts,
+                    units=units,
+                    resumed_unit_keys=resumed_unit_keys,
+                    resumed_qids=resumed_qids,
                 )
                 restore_root = scratch_root / "restores"
                 pass1_items: list[dict[str, Any]] | None = None
@@ -1166,9 +1282,12 @@ def run_product_engine(
                 failure = exc
             status = "partial" if failure is not None else "complete"
             items = [items_by_qid[qid] for qid in selected_qids if qid in items_by_qid]
+            final_digest = schema.determinism_digest(items)
             if status == "complete":
-                final_digest = schema.determinism_digest(items)
                 require_equal_digests(restores_done[0]["digest"], final_digest, label="restore")
+                restores_for_result = restores_done
+            else:
+                restores_for_result = [entry for entry in restores_done if entry["digest"] == final_digest]
             result_params = {**params, "ingest": ingest_record}
             ingest_ms = ingest_record.get("elapsed_ms")
             detail = (
@@ -1205,7 +1324,7 @@ def run_product_engine(
                 status=status,
                 code_revision=code_revision,
                 fusion_weights_digest=fusion_digest,
-                determinism_restores=restores_done or None,
+                determinism_restores=restores_for_result or None,
                 reference_protocol=adapter.reference_protocol,
                 reference_embedder=adapter.reference_embedder,
                 metric_keys=metric_keys,
