@@ -91,7 +91,7 @@
   - **产品窗口**：使用产品显式召回面的同一 filter 工厂（S1 落地时等价于现状的手写 filter；S2 改为调用 `explicit_filter`，neutral_app 同 PR 切换，避免漂移）。
   - **放宽窗口（gate-relaxed）**：只按 profile 过滤，不加衰减/合并/其他门，重新测量同一深度的窗口成员关系；用于把“在窗口内但被门拦掉”和“真正不在窗口”分开。
 - 探针报告新增目标事实字段（只读、来自快照重算）：`target_decay_weight`、`target_consolidated`、`target_explicit_pin`、`target_tokens`（截断前估计）与 `relaxed_windows`/`relaxed_first_window`。
-- 既有 fate 算术（各桶之和等于被驱动探针总数）保持；`FATE_VALUES` 与报告 schema 版本号升级（`mnemoseed.funnel/2`）。`FATE_VALUES` 顺序固定为 `SERVED, CONSOLIDATED_GATED, DECAY_GATED, POOL_MISS, FLOOR_KILLED, DEDUP_COLLAPSED, RANK_CAPPED, BUDGET_KILLED`；`_dominant_loss` 的平局按此前顺序取先出现者，需在测试中钉住。`ExplainView` 新增的阈值字段（若加入）纳入 `_validate_view` 校验。
+- 既有 fate 算术（各桶之和等于被驱动探针总数）保持；`FATE_VALUES` 与报告 schema 版本号升级（`mnemoseed.funnel/2`）。`FATE_VALUES` 顺序固定为 `SERVED, CONSOLIDATED_GATED, DECAY_GATED, POOL_MISS, FLOOR_KILLED, DEDUP_COLLAPSED, RANK_CAPPED, BUDGET_KILLED`；`_dominant_loss` 的平局按此前顺序取先出现者，需在测试中钉住。`ExplainView` 新增的阈值字段（若加入）纳入 `_validate_view` 校验。（supersede：#616 将报告 schema 升为 `mnemoseed.funnel/3`，新增截断 wire 校验与截断计数/比例字段。）
 - 漏斗默认参数（`top_k`、预算、`vector_top_k`、`min_similarity` 等）从实际产品配置对象（`AssembleConfig()` / `HybridConfig()` / 活的 retriever 配置）派生，不手写镜像常量。
 - `stop_rule`：主导损失为 `CONSOLIDATED_GATED`/`DECAY_GATED`/`POOL_MISS`/`FLOOR_KILLED` 时返回 `reopen_admission`（门类损失也属于准入问题，不再指向排序机制）。若 S7 的校准入口要求前序 funnel 的 `stop_rule == "continue"`（`probe_run.py`），则先修复主导准入损失并重跑 funnel，直到 `continue` 后再进入 calibrate。
 - 首批合成 fixture 至少包含：decay 门排除的目标、consolidated 排除的目标、两类同时排除的目标、pin 救援带 cue 不足的目标、窗口外目标、被 dedup/预算/rank 截断的目标；每个 fixture 分类唯一且算术守恒。

@@ -210,6 +210,7 @@ def _wire_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     wire = dict(entry)
     if not set(_TRUNCATION_FIELDS) & set(wire):
         tokens = wire.get("tokens", 0)
+        wire["tokens"] = tokens
         wire["truncated"] = False
         wire["original_tokens"] = tokens
         wire["delivered_tokens"] = tokens
@@ -488,6 +489,14 @@ def test_funnel_refuses_missing_truncation_field(field: str) -> None:
         run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
 
 
+def test_funnel_refuses_missing_entry_tokens() -> None:
+    body = _body()
+    del body["memory"]["entries"][0]["tokens"]
+    surface = StubSurface(recall=lambda **_: body)
+    with pytest.raises(InvalidRun, match="tokens"):
+        run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -689,6 +698,60 @@ def test_funnel_truncation_ratios_aggregate_across_probes() -> None:
     assert report.truncated_probe_ratio == pytest.approx(0.5)
     assert report.truncated_hits == 0
     assert sum(report.fates.values()) == len(report.probes) == 2
+
+
+def test_probe_with_two_truncated_entries_reports_stage_and_report_semantics() -> None:
+    entries = (
+        _entry("c1", text="x", truncated=True, original_tokens=900, delivered_tokens=100),
+        _entry("c2", text="z", truncated=True, original_tokens=800, delivered_tokens=100),
+        _entry("c3", text="w", tokens=10),
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            target_tokens=900,
+        ),
+        recall=lambda **_: _body(entries, tokens_used=210),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.served_rank) == ("SERVED", 1)
+    assert stage.served_entries == 3
+    assert stage.truncated_entries == 2
+    assert stage.truncated_ratio == pytest.approx(2 / 3)
+    assert stage.hit_truncated is True
+    assert report.truncated_entries == 2
+    assert report.truncated_probes == 1
+    assert report.truncated_ratio == pytest.approx(2 / 3)
+    assert report.truncated_probe_ratio == pytest.approx(1.0)
+    assert report.truncated_hits == 1
+
+
+def test_untruncated_hit_with_two_truncated_entries_keeps_hit_flag_false() -> None:
+    entries = (
+        _entry("c1", text="x", tokens=10),
+        _entry("c2", text="z", truncated=True, original_tokens=800, delivered_tokens=100),
+        _entry("c3", text="w", truncated=True, original_tokens=900, delivered_tokens=100),
+    )
+    surface = StubSurface(
+        explain=lambda **_: _view(
+            windows=(_window(present=True, member_similarity=0.9),),
+            target_tokens=10,
+        ),
+        recall=lambda **_: _body(entries, tokens_used=210),
+    )
+    report = run_funnel(surface, _probe_set(_probe()), config=FunnelConfig())
+    stage = report.probes[0].stage
+    assert (stage.fate, stage.served_rank) == ("SERVED", 1)
+    assert stage.served_entries == 3
+    assert stage.truncated_entries == 2
+    assert stage.truncated_ratio == pytest.approx(2 / 3)
+    assert stage.hit_truncated is False
+    assert report.truncated_entries == 2
+    assert report.truncated_probes == 1
+    assert report.truncated_ratio == pytest.approx(2 / 3)
+    assert report.truncated_probe_ratio == pytest.approx(1.0)
+    assert report.truncated_hits == 0
 
 
 def test_truncation_ratios_are_zero_without_driven_probes() -> None:

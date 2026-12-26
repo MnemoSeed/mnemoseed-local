@@ -7,7 +7,11 @@ from typing import Any
 
 import pytest
 
-from mnemoseed_local.eval.realcorpus_recall.replay import ProductRecallReplay, RecallObservation
+from mnemoseed_local.eval.realcorpus_recall.replay import (
+    ProductRecallReplay,
+    RecallObservation,
+    parse_truncation_wire,
+)
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 
 
@@ -210,6 +214,59 @@ def test_entry_observation_requires_truncation_fields() -> None:
         EntryObservation(  # type: ignore[call-arg]
             id="chunk-a", kind="chunk", rank=1, score=0.5, tokens=10, text="x"
         )
+
+
+@pytest.mark.parametrize(
+    ("entry", "field"),
+    [
+        (
+            {"truncated": False, "original_tokens": -5, "delivered_tokens": -5, "tokens": -5},
+            "original_tokens",
+        ),
+        (
+            {"truncated": True, "original_tokens": -1, "delivered_tokens": -2, "tokens": -2},
+            "original_tokens",
+        ),
+        (
+            {"truncated": False, "original_tokens": 5, "delivered_tokens": -2, "tokens": -2},
+            "delivered_tokens",
+        ),
+        (
+            {"truncated": False, "original_tokens": 5, "delivered_tokens": 5, "tokens": -5},
+            "tokens",
+        ),
+    ],
+)
+def test_parse_truncation_wire_rejects_negative_token_counts(entry: dict[str, Any], field: str) -> None:
+    with pytest.raises(ValueError, match=rf"{field}.*non-negative"):
+        parse_truncation_wire(entry)
+
+
+def test_parse_truncation_wire_requires_tokens() -> None:
+    entry = {"truncated": False, "original_tokens": 10, "delivered_tokens": 10}
+    with pytest.raises(ValueError, match=r"tokens.*non-negative"):
+        parse_truncation_wire(entry)
+
+
+def test_replay_rejects_missing_tokens_with_structured_value_error() -> None:
+    payload = _payload()
+    del payload["memory"]["entries"][0]["tokens"]
+    with pytest.raises(ValueError, match=r"tokens.*non-negative"):
+        ProductRecallReplay(_FakeService(payload)).replay("q", qid="Q-014", profile_id="p")
+
+
+def test_replay_rejects_negative_token_counts() -> None:
+    payload = _payload()
+    payload["memory"]["entries"][0].update(
+        {
+            "truncated": False,
+            "original_tokens": -5,
+            "delivered_tokens": -5,
+            "tokens": -5,
+        }
+    )
+    with pytest.raises(ValueError, match=r"original_tokens.*non-negative"):
+        ProductRecallReplay(_FakeService(payload)).replay("q", qid="Q-015", profile_id="p")
 
 
 def test_binding_killer_product_scores_are_verbatim() -> None:

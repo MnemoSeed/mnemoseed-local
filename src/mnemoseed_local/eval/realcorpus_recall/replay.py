@@ -30,16 +30,15 @@ def parse_truncation_wire(entry: Mapping[str, Any]) -> tuple[bool, int, int]:
         raise ValueError("entry truncated must be a boolean")
     original_tokens = _require_token_count(entry, "original_tokens")
     delivered_tokens = _require_token_count(entry, "delivered_tokens")
+    tokens = _require_token_count(entry, "tokens")
+    if tokens != delivered_tokens:
+        raise ValueError("entry tokens disagrees with delivered_tokens")
     if delivered_tokens > original_tokens:
         raise ValueError("entry delivered_tokens exceeds original_tokens")
     if truncated and delivered_tokens >= original_tokens:
         raise ValueError("entry truncated requires delivered_tokens < original_tokens")
     if not truncated and delivered_tokens != original_tokens:
         raise ValueError("entry untruncated requires delivered_tokens == original_tokens")
-    if "tokens" in entry:
-        tokens = _require_token_count(entry, "tokens")
-        if tokens != delivered_tokens:
-            raise ValueError("entry tokens disagrees with delivered_tokens")
     return truncated, original_tokens, delivered_tokens
 
 
