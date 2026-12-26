@@ -759,7 +759,7 @@ def _require_gate_counters(memory: Mapping[str, Any]) -> None:
     _require_evidence(memory, _GATE_COUNTERS, "wire recall")
 
 
-def _funnel(rig: SweepRig, probe: Probe, config: HybridConfig, settle: _SettleLog) -> FunnelResult:
+def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
     """One probe's wire recall plus its source's fate at every measured window."""
     source_id = probe.source_chunk_id
     if source_id is None:
@@ -1135,7 +1135,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
         corpus = _corpus_totals(chunks, epochs, cuts)
         plan = _plan_probes(chunks, rng, cuts, probes=_PLAN_PROBES)
         probes = [probe for probe in plan.probes if probe.family in _SOURCE_FAMILIES]
-        results = [_funnel(rig, probe, config, settle) for probe in probes]
+        results = [_funnel(rig, probe, settle) for probe in probes]
         settle.settle(rig)
     settle_record = settle.record()
     _require_settled(settle_record)

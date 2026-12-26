@@ -606,7 +606,7 @@ def test_funnel_measures_one_probe_on_a_stub_rig() -> None:
     ANN searches on the query's own embedding, and the ladder over both."""
     rig = _stub_rig(_wire_memory(["c1", "c2"]), [f"c{index}" for index in range(1, 31)], _StubMemory())
     log = coverage._SettleLog()
-    result = coverage._funnel(rig, _source_probe("c25"), HybridConfig(), log)
+    result = coverage._funnel(rig, _source_probe("c25"), log)
 
     assert rig.client.calls == [("/memory/recall", {"profile_id": "default", "query": "q"})]
     assert result.window == 20
@@ -630,7 +630,7 @@ def test_funnel_counts_every_slot_kind_against_the_top_k_cap() -> None:
         [f"c{index}" for index in range(1, 31)],
         _StubMemory(),
     )
-    result = coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+    result = coverage._funnel(rig, _source_probe("c5"), coverage._SettleLog())
     assert result.served_count == 2
     assert result.served_entries == 8
     assert result.cap_full_at_end is True
@@ -641,7 +641,7 @@ def test_funnel_records_an_open_cap_at_the_end_of_the_gate() -> None:
     """A gate that left slots free cannot have refused the source at the cap,
     and the record says so instead of leaving the reader to infer it."""
     rig = _stub_rig(_wire_memory(["c1", "c2"]), [f"c{index}" for index in range(1, 31)], _StubMemory())
-    result = coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+    result = coverage._funnel(rig, _source_probe("c5"), coverage._SettleLog())
     assert result.served_entries == 2
     assert result.cap_full_at_end is False
     assert result.fate == "BUDGET_KILLED"
@@ -651,7 +651,7 @@ def test_funnel_refuses_a_probe_without_a_source_chunk() -> None:
     rig = _stub_rig(_wire_memory([]), [], _StubMemory())
     log = coverage._SettleLog()
     with pytest.raises(RuntimeError, match="no source chunk"):
-        coverage._funnel(rig, _source_probe(None), HybridConfig(), log)
+        coverage._funnel(rig, _source_probe(None), log)
     assert log.record()["flushes"] == 0
 
 
@@ -687,7 +687,7 @@ def test_funnel_refuses_a_wire_that_drops_a_gate_counter() -> None:
     del memory["budget_tokens"]
     rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
     with pytest.raises(RuntimeError, match="budget_tokens"):
-        coverage._funnel(rig, _source_probe("c5"), HybridConfig(), coverage._SettleLog())
+        coverage._funnel(rig, _source_probe("c5"), coverage._SettleLog())
 
 
 # ---------------------------------------------------------------- depth curve

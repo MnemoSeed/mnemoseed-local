@@ -202,7 +202,7 @@ def _rig(
 def test_funnel_reads_live_target_facts_before_recall_and_classifies_decay_gate() -> None:
     hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2)
     rig = _rig(_chunk(decay=0.05, text="alpha beta gamma delta"), hybrid=hybrid)
-    result = coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+    result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     assert rig.events[0] == ("get_chunk", "c1")
     assert rig.events[1] == ("recall", "q")
@@ -224,7 +224,7 @@ def test_funnel_reads_live_target_facts_before_recall_and_classifies_decay_gate(
 def test_funnel_classifies_consolidated_gate_and_measures_relaxed_window_membership() -> None:
     hybrid = HybridConfig()
     rig = _rig(_chunk(consolidated=True), hybrid=hybrid)
-    result = coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+    result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     assert result.target_consolidated is True
     assert result.consolidated_gated is True
@@ -239,7 +239,7 @@ def test_funnel_classifies_consolidated_gate_and_measures_relaxed_window_members
 def test_funnel_both_gates_take_consolidated_and_record_both_facts() -> None:
     hybrid = HybridConfig()
     rig = _rig(_chunk(decay=0.05, consolidated=True), hybrid=hybrid)
-    result = coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+    result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     assert result.consolidated_gated is True
     assert result.decay_gated is True
@@ -252,7 +252,7 @@ def test_funnel_both_gates_take_consolidated_and_record_both_facts() -> None:
 def test_funnel_pin_rescue_cue_failure_is_a_decay_gate_with_distinct_detail() -> None:
     hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2)
     rig = _rig(_chunk(decay=0.2, pin=True, entities=()), hybrid=hybrid)
-    result = coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+    result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     assert result.target_explicit_pin is True
     assert result.decay_gated is True
@@ -264,7 +264,7 @@ def test_funnel_pin_rescue_cue_failure_is_a_decay_gate_with_distinct_detail() ->
 def test_funnel_product_and_relaxed_window_filters_differ_only_by_gates() -> None:
     hybrid = HybridConfig(min_decay=0.4, rescue_min_decay=0.15, rescue_cue_min=0.2, vector_top_k=20)
     rig = _rig(_chunk(decay=0.05), hybrid=hybrid)
-    coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+    coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     product = ChunkFilter(
         profile_id="default",
@@ -281,7 +281,7 @@ def test_funnel_product_and_relaxed_window_filters_differ_only_by_gates() -> Non
 def test_funnel_uses_live_retriever_config_not_defaults() -> None:
     live = HybridConfig(min_decay=0.1, rescue_min_decay=0.05, rescue_cue_min=0.2)
     rig = _rig(_chunk(decay=0.2), hybrid=live)
-    result = coverage._funnel(rig, _probe("c1"), HybridConfig(), coverage._SettleLog())
+    result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
     assert result.target_decay_weight == pytest.approx(0.2)
     assert result.decay_gated is False
@@ -300,7 +300,7 @@ def test_funnel_uses_live_retriever_config_not_defaults() -> None:
 def test_funnel_uses_live_assembler_top_k() -> None:
     hybrid = HybridConfig()
     rig = _rig(_chunk(), hybrid=hybrid, assemble=AssembleConfig(top_k=5))
-    result = coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+    result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
     assert result.top_k == 5
 
 
@@ -308,14 +308,14 @@ def test_funnel_refuses_a_rig_without_live_retriever_config() -> None:
     rig = _rig(_chunk(), hybrid=HybridConfig())
     rig.state.memory.retriever = SimpleNamespace()
     with pytest.raises(InvalidRun, match="retriever"):
-        coverage._funnel(rig, _probe("c1"), HybridConfig(), coverage._SettleLog())
+        coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
 
 def test_funnel_refuses_a_rig_without_live_assembler_config() -> None:
     rig = _rig(_chunk(), hybrid=HybridConfig())
     rig.state.memory._assembler = SimpleNamespace()
     with pytest.raises(InvalidRun, match="assembler"):
-        coverage._funnel(rig, _probe("c1"), HybridConfig(), coverage._SettleLog())
+        coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
 
 def test_store_filter_delegates_to_the_shared_product_filter() -> None:
@@ -328,13 +328,13 @@ def test_funnel_refuses_a_verified_target_it_cannot_parse() -> None:
     hybrid = HybridConfig()
     rig = _rig(broken, hybrid=hybrid, wire=_wire_memory(["c1"]))
     with pytest.raises(InvalidRun, match="unresolved target facts"):
-        coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+        coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
 
 
 def test_funnel_unresolved_target_leaves_gate_fields_empty() -> None:
     hybrid = HybridConfig()
     rig = _rig(hybrid=hybrid)
-    result = coverage._funnel(rig, _probe("c1"), hybrid, coverage._SettleLog())
+    result = coverage._funnel(rig, _probe("c1"), coverage._SettleLog())
     assert result.target_decay_weight is None
     assert result.target_consolidated is None
     assert result.target_explicit_pin is None
@@ -349,9 +349,9 @@ def test_funnel_unresolved_target_leaves_gate_fields_empty() -> None:
 def test_family_metrics_records_gate_relaxed_recovery() -> None:
     hybrid = HybridConfig()
     gated_rig = _rig(_chunk(decay=0.05), hybrid=hybrid)
-    gated = coverage._funnel(gated_rig, _probe("c1"), hybrid, coverage._SettleLog())
+    gated = coverage._funnel(gated_rig, _probe("c1"), coverage._SettleLog())
     plain_rig = _rig(_chunk("c2"), hybrid=hybrid)
-    plain = coverage._funnel(plain_rig, _probe("c2"), hybrid, coverage._SettleLog())
+    plain = coverage._funnel(plain_rig, _probe("c2"), coverage._SettleLog())
 
     metrics = coverage._family_metrics("paraphrase", [gated, plain])
     assert metrics["fates"]["DECAY_GATED"] == 1
