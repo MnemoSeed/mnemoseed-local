@@ -173,3 +173,18 @@ def test_pin_bench_config_rebinds_live_alias_inside_temp_home(tmp_path: Path) ->
     assert str(home).replace("\\", "/") in text
     assert str(live) not in text
     assert _snapshot(live) == live_before
+
+
+def test_pin_bench_config_requires_allow_relative_for_relative_layer_paths(tmp_path: Path) -> None:
+    live = tmp_path / "live"
+    _live_tree(live)
+    home = tmp_path / "work"
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text(
+        'preset = "embedded"\n[storage.vector]\nuri = "chunks.lance"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(isolation.IsolationError, match="relative"):
+        isolation.pin_bench_config(home, live_home=live)
+    isolation.pin_bench_config(home, live_home=live, allow_relative=True)
+    assert 'uri = "chunks.lance"' in (home / "config.toml").read_text(encoding="utf-8")

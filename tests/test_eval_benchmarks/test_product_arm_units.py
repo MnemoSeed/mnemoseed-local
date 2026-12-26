@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -200,6 +201,13 @@ def test_entry_recall_clock_prefers_question_date_and_declares_fixed_fallback() 
     assert product_arm.now_basis_for([with_date]) == "question_date"
     assert product_arm.now_basis_for([without_date]) == "fixed_run_clock"
     assert product_arm.now_basis_for([with_date, without_date]) == "question_date_or_fixed_run_clock"
+    assert product_arm.now_basis_for([]) == "fixed_run_clock"
+    assert product_arm._combine_basis([]) == "fixed_run_clock"
+    assert product_arm._combine_basis(["session_date"]) == "session_date"
+    assert product_arm._combine_basis(["fixed_run_clock"]) == "fixed_run_clock"
+    assert product_arm._combine_basis(["session_date", "fixed_run_clock"]) == (
+        "session_date_or_fixed_run_clock"
+    )
 
 
 def _mapping_entry() -> longmemeval.LongMemEvalEntry:
@@ -290,9 +298,57 @@ def test_map_served_sessions_refuses_ambiguous_text_and_foreign_provenance() -> 
         entry,
         (product_arm.ProductEntry(kind="chunk", id="c1", text="unrelated words"),),
         profile_id=profile,
-        provenance_lookup=lambda _chunk_id: "other-profile/s9",
+        provenance_lookup=lambda _chunk_id: "other-profile/s1",
     )
     assert foreign.served_ids == ("noise::unmapped::1",)
+
+
+def test_map_served_sessions_requires_namespaced_provenance_without_hash_fallback() -> None:
+    raw = make_entry(
+        "q1",
+        "where",
+        [("s1", [("user", "alpha")]), ("s2", [("user", "beta")])],
+        ["s1"],
+    )
+    entry = longmemeval.parse_entries([raw])[0]
+    profile = product_arm.profile_id_for_qid("q1")
+    chunk = product_arm.ProductEntry(kind="chunk", id="c1", text="user: alpha")
+
+    foreign = product_arm.map_served_sessions(
+        entry,
+        (chunk,),
+        profile_id=profile,
+        provenance_lookup=lambda _chunk_id: "other-profile/s1",
+    )
+    assert foreign.served_ids == ("noise::unmapped::1",)
+    assert foreign.fallback_matches == 0
+
+    bare = product_arm.map_served_sessions(
+        entry,
+        (chunk,),
+        profile_id=profile,
+        provenance_lookup=lambda _chunk_id: "s1",
+    )
+    assert bare.served_ids == ("noise::unmapped::1",)
+    assert bare.fallback_matches == 0
+
+    unknown = product_arm.map_served_sessions(
+        entry,
+        (chunk,),
+        profile_id=profile,
+        provenance_lookup=lambda _chunk_id: f"{profile}/s9",
+    )
+    assert unknown.served_ids == ("noise::unmapped::1",)
+    assert unknown.fallback_matches == 0
+
+    missing = product_arm.map_served_sessions(
+        entry,
+        (chunk,),
+        profile_id=profile,
+        provenance_lookup=lambda _chunk_id: None,
+    )
+    assert missing.served_ids == ("s1",)
+    assert missing.fallback_matches == 1
 
 
 def test_parse_recall_payload_reads_entries_tokens_and_floor_dropped() -> None:
@@ -369,6 +425,50 @@ def test_fake_product_embedder_is_deterministic_and_fails_loud() -> None:
     assert len(first) == 8
     with pytest.raises(RuntimeError, match="boom"):
         embedder.embed("boom text")
+
+
+def test_fake_product_embedder_registration_is_released() -> None:
+    from bench_support import PRODUCT_EMBEDDER_NAME, ensure_product_fake_registered, release_product_fake
+
+    from mnemoseed_local.storage.registry import EMBED_DRIVERS
+
+    ensure_product_fake_registered()
+    assert EMBED_DRIVERS.contains(PRODUCT_EMBEDDER_NAME)
+    release_product_fake()
+    assert not EMBED_DRIVERS.contains(PRODUCT_EMBEDDER_NAME)
+
+
+def test_product_arm_default_embed_settings_target_bge_m3_config(tmp_path: Path) -> None:
+    from bench_support import write_model_cache
+
+    from mnemoseed_local.eval.benchmarks import isolation, models
+
+    cache = write_model_cache(tmp_path / "model-cache")
+    home = tmp_path / "work" / "home"
+    home.mkdir(parents=True)
+    model_dir = home / "models" / "bge-m3"
+    seed = models.seed_model_files(cache, model_dir)
+
+    identity, section, dimensions = product_arm._embed_settings(
+        model_dir, tree_sha256=seed.model_tree_sha256, embed_override=None
+    )
+    assert identity.driver == "bge_m3_onnx"
+    assert identity.embedder_model_version == seed.embedder_model_version
+    assert identity.pooling == "cls"
+    assert identity.truncation is True
+    assert identity.max_length == 1024
+    assert section == product_arm.EMBED_SECTION
+    assert 'driver = "bge_m3_onnx"' in section
+    assert 'model_dir = "models/bge-m3"' in section
+    assert dimensions == product_arm.EMBED_VECTOR_DIMENSIONS == 1024
+
+    port = isolation.allocate_bench_port()
+    product_arm._write_config(home, port=port, embed_section=section, vector_dimensions=dimensions)
+    isolation.pin_bench_config(home, live_home=tmp_path / "live", allow_relative=True)
+    text = (home / "config.toml").read_text(encoding="utf-8")
+    assert 'driver = "bge_m3_onnx"' in text
+    assert 'model_dir = "models/bge-m3"' in text
+    assert f"dimensions = {dimensions}" in text
 
 
 def test_r2_fixture_vectors_avoid_near_duplicate_merge_within_profile() -> None:

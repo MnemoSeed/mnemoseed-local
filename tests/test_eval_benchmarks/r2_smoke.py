@@ -27,6 +27,7 @@ from bench_support import (  # noqa: E402
 )
 
 from mnemoseed_local.eval.benchmarks import product_arm, runner, schema  # noqa: E402
+from mnemoseed_local.eval.realcorpus_recall.manifest import tested_code_revision  # noqa: E402
 
 PRE_REGISTERED_BUDGET = {
     "fixture": "fake LongMemEval dev split n=2; deterministic fixture embedder; fake model cache",
@@ -57,7 +58,7 @@ def _run_arm(
         split="dev",
         arm=arm,
         matched_k=matched_k,
-        code_revision="6744c1c",
+        code_revision=tested_code_revision(),
     )
     started = time.perf_counter()
     result = product_arm.run_product(request, embed_override=override)
@@ -69,6 +70,7 @@ def _run_arm(
         "arm": arm,
         "matched_k": matched_k if arm == product_arm.ARM_R2_MATCHED_K else None,
         "n": result["n"],
+        "code_revision": result["code_revision"],
         "wall_s": round(wall_s, 3),
         "ingest_cost_row_s": (
             round(float(ingest_row["elapsed_ms"]) / 1000.0, 3)

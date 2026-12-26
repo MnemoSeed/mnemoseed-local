@@ -70,6 +70,7 @@ _COMMON_ITEM_KEYS = frozenset(
         "metrics",
         "corpus_size",
         "dropped_sessions",
+        "fallback_matches",
         "latency_ms",
         "judge",
         "tokens_used",
@@ -97,6 +98,7 @@ _CELL_BASE_KEYS = frozenset(
         "n",
         "empty_response_rate",
         "floor_dropped",
+        "fallback_matches",
         "tokens_used",
         "returned_count_mean",
     }
@@ -225,6 +227,9 @@ def _validate_cell(cell: object, label: str, metric_keys: Sequence[str] = DEFAUL
     dropped = cell.get("floor_dropped")
     if not _is_int(dropped) or dropped < 0:
         _fail(f"{label}.floor_dropped must be a non-negative integer")
+    fallback = cell.get("fallback_matches")
+    if not _is_int(fallback) or fallback < 0:
+        _fail(f"{label}.fallback_matches must be a non-negative integer")
     tokens = cell.get("tokens_used")
     if tokens is not None and (not _is_int(tokens) or tokens < 0):
         _fail(f"{label}.tokens_used must be null or a non-negative integer")
@@ -303,6 +308,9 @@ def _validate_item(
     dropped = item.get("dropped_sessions")
     if not _is_int(dropped) or dropped < 0:
         _fail(f"{label}.dropped_sessions must be a non-negative integer")
+    fallback = item.get("fallback_matches")
+    if not _is_int(fallback) or fallback < 0:
+        _fail(f"{label}.fallback_matches must be a non-negative integer")
     latency = item.get("latency_ms")
     if not _is_number(latency) or latency < 0.0:
         _fail(f"{label}.latency_ms must be a non-negative number")
@@ -345,8 +353,8 @@ def _validate_determinism_restores(restores: object, expected: str) -> None:
         if not isinstance(entry, dict) or set(entry) != _RESTORE_KEYS:
             _fail(f"{label} keys mismatch")
         number = entry.get("restore")
-        if not _is_int(number) or number < 1:
-            _fail(f"{label}.restore must be a positive integer")
+        if not _is_int(number) or number not in (1, 2):
+            _fail(f"{label}.restore must be 1 or 2")
         if number in seen:
             _fail(f"{label}.restore must be unique")
         seen.add(number)
@@ -372,6 +380,8 @@ def _validate_cost_model(rows: object) -> None:
         elapsed = row.get("elapsed_ms")
         if elapsed is not None and (not _is_number(elapsed) or elapsed < 0.0):
             _fail(f"{label}.elapsed_ms must be null or non-negative")
+        if row.get("status") == "measured" and elapsed is None:
+            _fail(f"{label}.elapsed_ms is required for a measured row")
         if not isinstance(row.get("detail"), str):
             _fail(f"{label}.detail must be a string")
 

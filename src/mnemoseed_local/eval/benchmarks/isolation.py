@@ -72,10 +72,10 @@ def validate_bench_output(
         raise IsolationError(str(exc)) from exc
 
 
-def pin_bench_config(home: Path, *, live_home: Path | None = None) -> None:
+def pin_bench_config(home: Path, *, live_home: Path | None = None, allow_relative: bool = False) -> None:
     source = live_home if live_home is not None else default_live_home()
     try:
-        pin_home_in_config(Path(home), live_home=source)
+        pin_home_in_config(Path(home), live_home=source, allow_relative=allow_relative)
     except InvalidRun as exc:
         raise IsolationError(str(exc)) from exc
 

@@ -28,6 +28,7 @@ def cell(items: Sequence[Mapping[str, Any]], metric_keys: Sequence[str] = DEFAUL
         "n": count,
         "empty_response_rate": (sum(1 for value in returned if value == 0) / count if count else 0.0),
         "floor_dropped": sum(int(item["floor_dropped"]) for item in items),
+        "fallback_matches": sum(int(item["fallback_matches"]) for item in items),
         "tokens_used": sum(measured_tokens) if measured_tokens else None,
         "returned_count_mean": (sum(returned) / count if count else 0.0),
     }

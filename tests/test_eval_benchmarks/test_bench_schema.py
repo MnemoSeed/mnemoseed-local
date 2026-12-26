@@ -173,8 +173,10 @@ def test_r1_items_and_cells_report_tokens_floor_and_returned_counters(tmp_path: 
         assert item["tokens_used"] is None
         assert item["floor_dropped"] == 0
         assert item["returned_count"] == len(item["served_ids"])
+        assert item["fallback_matches"] == 0
     overall = result["aggregates"]["overall"]
     assert overall["tokens_used"] is None
+    assert overall["fallback_matches"] == 0
     expected_mean = sum(item["returned_count"] for item in result["items"]) / result["n"]
     assert overall["returned_count_mean"] == pytest.approx(expected_mean)
 
@@ -191,6 +193,11 @@ def test_validate_result_validates_present_determinism_restores(tmp_path: Path) 
     bad_entries = [
         [{"restore": 1, "digest": digest}],
         [{"restore": 0, "digest": digest, "state_digest": "b" * 64}],
+        [{"restore": 3, "digest": digest, "state_digest": "b" * 64}],
+        [
+            {"restore": 1, "digest": digest, "state_digest": "b" * 64},
+            {"restore": 3, "digest": digest, "state_digest": "b" * 64},
+        ],
         [{"restore": 1, "digest": "short", "state_digest": "b" * 64}],
         [{"restore": 1, "digest": "c" * 64, "state_digest": "b" * 64}],
         [{"restore": 1, "digest": digest, "state_digest": "b" * 64, "extra": True}],
@@ -204,3 +211,18 @@ def test_validate_result_validates_present_determinism_restores(tmp_path: Path) 
         mutated["determinism_restores"] = value
         with pytest.raises(ResultSchemaError):
             schema.validate_result(mutated)
+
+
+def test_validate_result_rejects_measured_cost_row_without_elapsed_ms(tmp_path: Path) -> None:
+    doc = _result(tmp_path)
+    schema.validate_result(doc)
+    mutated = copy.deepcopy(doc)
+    mutated["cost_model"][2]["status"] = "measured"
+    mutated["cost_model"][2]["elapsed_ms"] = None
+    with pytest.raises(ResultSchemaError, match="elapsed_ms"):
+        schema.validate_result(mutated)
+
+    skipped = copy.deepcopy(doc)
+    skipped["cost_model"][2]["status"] = "skipped"
+    skipped["cost_model"][2]["elapsed_ms"] = None
+    schema.validate_result(skipped)

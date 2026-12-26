@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +23,12 @@ from bench_support import (
 from mnemoseed_local.eval.benchmarks import cli, product_arm, runner, schema
 from mnemoseed_local.eval.benchmarks.errors import (
     BenchmarkError,
+    DatasetError,
     DatasetVerificationError,
     IsolationError,
     ModelCacheError,
     ResultSchemaError,
+    UnsupportedBenchmarkError,
 )
 
 
@@ -64,6 +68,7 @@ def test_r2_default_end_to_end_reports_metrics_mapping_tokens_cost_and_restores(
     assert params["now_fixed_epoch"] == product_arm.FIXED_NOW_EPOCH
     assert params["hit_mapping"]["kinds"] == ["chunk"]
     assert params["hit_mapping"]["provenance_source"] == "chunk_provenance_session_id"
+    assert params["hit_mapping"]["provenance_accepts"] == "namespaced_session_id_only"
     assert params["hit_mapping"]["fallback"] == "normalized_text_sha256"
 
     ingest = params["ingest"]
@@ -306,6 +311,59 @@ def test_r2_question_date_clock_is_injected_into_recall(tmp_path: Path) -> None:
     assert fallback["retrieval_params"]["now_fixed_epoch"] == product_arm.FIXED_NOW_EPOCH
 
 
+def test_r2_question_date_clock_is_applied_per_entry_across_restores(tmp_path: Path) -> None:
+    sessions: list[tuple[str, list[tuple[str, str]]]] = [
+        ("x1", [("user", "alpha answer available until 2024-01-01")]),
+        ("x2", [("user", "alpha answer plain")]),
+    ]
+    dates = ["2023/05/10 (Wed) 10:00", "2023/05/11 (Thu) 10:00"]
+    early = make_entry(
+        "clock-early",
+        "find alpha",
+        sessions,
+        ["x1"],
+        question_type="single-session-user",
+        question_date="2023/05/20 (Sat) 02:21",
+        dates=dates,
+    )
+    late = make_entry(
+        "clock-late",
+        "find alpha",
+        sessions,
+        ["x1"],
+        question_type="single-session-user",
+        question_date="2024/06/01 (Sat) 10:00",
+        dates=dates,
+    )
+    vectors = {
+        "find alpha": [1.0, 0.0, 0.0],
+        "user: alpha answer available until 2024-01-01": [0.8, 0.6, 0.0],
+        "user: alpha answer plain": [0.7, 0.0, 0.7141428429],
+    }
+    result = run_product_fake(
+        tmp_path,
+        entries=[early, late],
+        split_doc={
+            "dev": ["clock-early", "clock-late"],
+            "held_out": ["other-qid"],
+            "seed": 42,
+            "dev_size": 2,
+        },
+        embed_override=product_embed_override(vectors, dimension=3),
+        split="dev",
+        arm="r2-default",
+        code_revision="rev-a",
+    ).result
+    schema.validate_result(result)
+    items = {item["qid"]: item for item in result["items"]}
+    assert list(items) == ["clock-early", "clock-late"]
+    assert items["clock-early"]["served_ids"] == ["x1", "x2"]
+    assert items["clock-early"]["hit_rank"] == 1
+    assert items["clock-late"]["served_ids"] == ["x2", "x1"]
+    assert items["clock-late"]["hit_rank"] == 2
+    assert result["now_basis"] == "question_date"
+
+
 def test_r2_two_fresh_runs_have_equal_determinism_digest(tmp_path: Path) -> None:
     first = run_product_fake(tmp_path / "a", split="dev", arm="r2-default", code_revision="rev-a").result
     second = run_product_fake(tmp_path / "b", split="dev", arm="r2-default", code_revision="rev-a").result
@@ -377,6 +435,15 @@ def test_r2_resume_after_partial_recall_failure_completes_with_equal_digest(tmp_
     assert resumed["determinism_digest"] == fresh["determinism_digest"]
     assert resumed["aggregates"] == fresh["aggregates"]
     schema.validate_result(resumed)
+
+    resumed_ingest = resumed["retrieval_params"]["ingest"]
+    fresh_ingest = fresh["retrieval_params"]["ingest"]
+    assert resumed_ingest["resumed_qids"] == ["cc06de0d"]
+    assert fresh_ingest["resumed_qids"] == []
+    assert set(resumed_ingest["per_unit"]) == {"cc06de0d", "f9e8c073"}
+    assert resumed_ingest["per_unit"] == fresh_ingest["per_unit"]
+    for field in ("events", "sessions", "chunk_count", "dropped_sessions", "skipped_turns", "ts_basis"):
+        assert resumed_ingest[field] == fresh_ingest[field]
 
 
 def test_r2_resume_with_all_items_present_verifies_and_completes(tmp_path: Path) -> None:
@@ -512,18 +579,22 @@ def test_r2_ingest_failure_writes_partial_result_and_resume_completes(tmp_path: 
 
 
 def test_r2_run_refuses_unsupported_requests_before_writing_output(tmp_path: Path) -> None:
-    cases = [
-        {"benchmark": "locomo", "arm": "r2-default"},
-        {"mode": "qa", "arm": "r2-default"},
-        {"arm": "r2-unknown"},
-        {"arm": "r2-default", "split": "bogus"},
-        {"arm": "r2-default", "limit": 0},
-        {"arm": "r2-default", "code_revision": "   "},
-        {"arm": "r2-default", "cache_dir": tmp_path / "cache"},
+    cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+        ({"benchmark": "locomo", "arm": "r2-default"}, UnsupportedBenchmarkError, "unsupported benchmark"),
+        ({"mode": "qa", "arm": "r2-default"}, UnsupportedBenchmarkError, "unsupported mode"),
+        ({"arm": "r2-unknown"}, UnsupportedBenchmarkError, "unsupported arm"),
+        ({"arm": "r2-default", "split": "bogus"}, DatasetError, "unknown split"),
+        ({"arm": "r2-default", "limit": 0}, BenchmarkError, "limit must be a positive integer"),
+        ({"arm": "r2-default", "code_revision": "   "}, BenchmarkError, "code_revision"),
+        (
+            {"arm": "r2-default", "cache_dir": tmp_path / "cache"},
+            BenchmarkError,
+            "evaluation embedding cache",
+        ),
     ]
-    for index, case in enumerate(cases):
+    for index, (case, expected, match) in enumerate(cases):
         out = tmp_path / f"case-{index}" / "out.jsonl"
-        with pytest.raises(BenchmarkError):
+        with pytest.raises(expected, match=match):
             run_product_fake(tmp_path / f"case-{index}", out_path=out, **case)
         assert not out.exists()
 
@@ -653,6 +724,154 @@ def test_r2_run_restores_process_environment_after_completion(tmp_path: Path) ->
     assert config_module.CONFIG_PATH == path_before
     assert os.environ.get("MNEMOSEED_LOCAL_HOME") == env_before
     assert os.getcwd() == cwd_before
+
+
+def test_r2_restores_are_two_independent_copies_of_the_ingest_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+    real_restore = product_arm.restore_work_home
+    marker = "restore-marker.txt"
+
+    def spy(snapshot_copy: Path, temp_root: Path, *, index: int) -> Path:
+        target = real_restore(snapshot_copy, temp_root, index=index)
+        calls.append({"source": snapshot_copy, "temp_root": temp_root, "index": index, "target": target})
+        if index == 1:
+            (target / marker).write_text("first", encoding="utf-8")
+        else:
+            assert not (target / marker).exists()
+        return target
+
+    monkeypatch.setattr(product_arm, "restore_work_home", spy)
+    result = run_product_fake(tmp_path, split="dev", arm="r2-default", code_revision="rev-a").result
+    assert result["status"] == "complete"
+    assert [call["index"] for call in calls] == [1, 2]
+    sources = {call["source"] for call in calls}
+    assert len(sources) == 1
+    snapshot = sources.pop()
+    assert snapshot.name == "home"
+    assert snapshot.parent.name == "work"
+    assert [call["target"].name for call in calls] == ["replay-1", "replay-2"]
+    assert len({call["target"] for call in calls}) == 2
+    assert all(call["target"] != snapshot for call in calls)
+    assert all(call["target"].parent == calls[0]["temp_root"] for call in calls)
+    assert (
+        result["determinism_restores"][0]["state_digest"] != result["determinism_restores"][1]["state_digest"]
+    )
+
+
+def test_r2_neutral_surface_guard_fires_on_state_writing_recall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open_app = product_arm._open_app
+
+    @contextmanager
+    def writing_open_app(home: Path, *, neutral: bool) -> Iterator[tuple[Any, Any]]:
+        with real_open_app(home, neutral=neutral) as (app, client):
+            if not neutral:
+                yield app, client
+                return
+
+            class WritingClient:
+                def post(self, path: str, json: Any = None) -> Any:
+                    (Path(home) / "recall-stray.txt").write_text("stray", encoding="utf-8")
+                    return client.post(path, json=json)
+
+            yield app, WritingClient()
+
+    monkeypatch.setattr(product_arm, "_open_app", writing_open_app)
+    with pytest.raises(BenchmarkError, match="neutral recall mutated the restored home"):
+        run_product_fake(tmp_path, split="dev", arm="r2-default", code_revision="rev-a")
+    result_lines = [
+        line for line in read_jsonl(tmp_path / "out.jsonl") if line.get("schema") == schema.RESULT_SCHEMA
+    ]
+    assert len(result_lines) == 1
+    assert result_lines[0]["status"] == "partial"
+    assert result_lines[0]["non_claimable"] is True
+
+
+def test_r2_recall_refuses_non_neutral_surface(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_open_app = product_arm._open_app
+
+    @contextmanager
+    def non_neutral_open_app(home: Path, *, neutral: bool) -> Iterator[tuple[Any, Any]]:
+        with real_open_app(home, neutral=neutral) as (app, client):
+            if neutral:
+                app.state.neutral = False
+            yield app, client
+
+    monkeypatch.setattr(product_arm, "_open_app", non_neutral_open_app)
+    with pytest.raises(BenchmarkError, match="neutral surface"):
+        run_product_fake(tmp_path, split="dev", arm="r2-default", code_revision="rev-a")
+
+
+def test_r2_fallback_matches_are_reported_per_item_and_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(product_arm, "provenance_session_id", lambda app, chunk_id: None)
+    result = run_product_fake(tmp_path, split="dev", arm="r2-default", code_revision="rev-a").result
+    schema.validate_result(result)
+    items = {item["qid"]: item for item in result["items"]}
+    assert items["cc06de0d"]["served_ids"] == ["s1"]
+    assert items["cc06de0d"]["fallback_matches"] == 1
+    assert items["f9e8c073"]["served_ids"] == ["g1", "g3", "g2"]
+    assert items["f9e8c073"]["fallback_matches"] == 3
+    assert result["aggregates"]["overall"]["fallback_matches"] == 4
+    per_type = result["aggregates"]["per_type"]
+    assert per_type["single-session-user"]["fallback_matches"] == 1
+    assert per_type["multi-session"]["fallback_matches"] == 3
+
+
+def test_r2_digest_mismatch_partial_failure_preserves_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_recall_pass = product_arm._recall_pass
+
+    def perturbed_recall_pass(**kwargs: Any) -> product_arm._RestorePass:
+        result = real_recall_pass(**kwargs)
+        if kwargs["restore_index"] != 2:
+            return result
+        altered: list[dict[str, Any]] = []
+        for item in result.items:
+            changed = dict(item)
+            changed["served_ids"] = list(reversed(list(changed["served_ids"])))
+            changed["returned_count"] = len(changed["served_ids"])
+            changed["hit_rank"] = None
+            altered.append(changed)
+        return product_arm._RestorePass(
+            restore=result.restore, items=tuple(altered), state_digest=result.state_digest
+        )
+
+    monkeypatch.setattr(product_arm, "_recall_pass", perturbed_recall_pass)
+    with pytest.raises(BenchmarkError, match="restore digest mismatch"):
+        run_product_fake(tmp_path, split="dev", arm="r2-default", code_revision="rev-a")
+    result_lines = [
+        line for line in read_jsonl(tmp_path / "out.jsonl") if line.get("schema") == schema.RESULT_SCHEMA
+    ]
+    assert len(result_lines) == 1
+    partial = result_lines[0]
+    schema.validate_result(partial)
+    assert partial["status"] == "partial"
+    assert partial["non_claimable"] is True
+    restores = partial["determinism_restores"]
+    assert isinstance(restores, list) and len(restores) == 1
+    assert restores[0]["restore"] == 1
+    assert restores[0]["digest"] == partial["determinism_digest"]
+
+
+def test_r2_pin_home_invalid_run_is_wrapped_as_isolation_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemoseed_local.eval.benchmarks import isolation as bench_isolation
+    from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise InvalidRun("pinned home refused")
+
+    monkeypatch.setattr(bench_isolation, "pin_home_in_config", refuse)
+    with pytest.raises(IsolationError, match="pinned home refused"):
+        run_product_fake(tmp_path, split="dev", arm="r2-default", code_revision="rev-a")
+    assert not (tmp_path / "out.jsonl").exists()
 
 
 def test_r2_cli_wires_arms_dataset_verification_and_summary(tmp_path: Path) -> None:
@@ -834,6 +1053,7 @@ def test_r2_schema_rejects_corrupt_restores_and_counts(tmp_path: Path) -> None:
         lambda doc: doc["determinism_restores"][0].__setitem__("digest", "short"),
         lambda doc: doc["determinism_restores"][0].__setitem__("digest", "c" * 64),
         lambda doc: doc["determinism_restores"][0].__setitem__("restore", 0),
+        lambda doc: doc["determinism_restores"][0].__setitem__("restore", 3),
         lambda doc: doc["determinism_restores"][0].pop("state_digest"),
         lambda doc: doc["determinism_restores"].append(dict(doc["determinism_restores"][0])),
         lambda doc: doc.__setitem__("determinism_restores", doc["determinism_restores"][:1]),
@@ -844,6 +1064,10 @@ def test_r2_schema_rejects_corrupt_restores_and_counts(tmp_path: Path) -> None:
         lambda doc: doc["aggregates"]["overall"].__setitem__("returned_count_mean", -1.0),
         lambda doc: doc["aggregates"]["overall"].__setitem__("tokens_used", -5),
         lambda doc: doc["determinism_restores"].__setitem__(0, "not-an-object"),
+        lambda doc: doc["items"][0].__setitem__("fallback_matches", -1),
+        lambda doc: doc["items"][0].pop("fallback_matches"),
+        lambda doc: doc["aggregates"]["overall"].__setitem__("fallback_matches", -1),
+        lambda doc: doc["cost_model"][2].__setitem__("elapsed_ms", None),
     ]
     for mutate in mutations:
         broken = copy.deepcopy(result)
