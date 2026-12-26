@@ -15,6 +15,21 @@
       "split_file": "splits/longmemeval-50-450.json",
       "split_sha256": "0035a46a49f6b5fb7e60f021eeb35677808925cb176d9f13d29ad61602ce0781",
       "split_source": "mzm-mempalace@81c20ee:benchmarks/lme_split_50_450.json"
+    },
+    {
+      "id": "locomo",
+      "url": "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json",
+      "repo": "snap-research/locomo",
+      "file": "data/locomo10.json",
+      "revision": null,
+      "bytes": null,
+      "sha256": null,
+      "license": null,
+      "access_date": null,
+      "pinned": false,
+      "split_file": "splits/locomo-smoke.json",
+      "split_sha256": "99624d335fe28827e5eb4bc43d936962b8fd3c58340d047a5439b642ec777af0",
+      "split_source": "mzm-mempalace@81c20ee:benchmarks/results_locomo_raw_session_top10_20260414_1634.json (dataset order and per-sample qa counts, metadata only; re-verify after acquisition)"
     }
   ]
 }

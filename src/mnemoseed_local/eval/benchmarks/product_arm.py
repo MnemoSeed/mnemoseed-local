@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from fastapi.testclient import TestClient
@@ -19,7 +19,13 @@ from mnemoseed_local import config as config_module
 from mnemoseed_local.credential import issue_credential, read_credential_at
 from mnemoseed_local.daemon.app import create_app
 from mnemoseed_local.eval.benchmarks import cost, envelope, journal, longmemeval, schema, telemetry
-from mnemoseed_local.eval.benchmarks.datasets import SPLIT_NAMES, select_split, verify_dataset
+from mnemoseed_local.eval.benchmarks.clock import FIXED_NOW_EPOCH
+from mnemoseed_local.eval.benchmarks.datasets import (
+    SPLIT_NAMES,
+    VerifiedDataset,
+    select_split,
+    verify_dataset,
+)
 from mnemoseed_local.eval.benchmarks.errors import (
     BenchmarkError,
     DatasetError,
@@ -33,7 +39,12 @@ from mnemoseed_local.eval.benchmarks.isolation import (
     validate_bench_output,
     validate_bench_temp_root,
 )
-from mnemoseed_local.eval.benchmarks.metrics import DEFAULT_KS, NDCG_K, score_retrieval
+from mnemoseed_local.eval.benchmarks.metrics import (
+    DEFAULT_KS,
+    DEFAULT_METRICS,
+    NDCG_K,
+    score_retrieval,
+)
 from mnemoseed_local.eval.benchmarks.models import (
     EmbedderIdentity,
     product_embedder_identity,
@@ -54,7 +65,6 @@ DEFAULT_TOP_K = 8
 DEFAULT_BUDGET = 800
 MATCHED_K_VALUES = (10, 50)
 MATCHED_K_BUDGET = 100_000
-FIXED_NOW_EPOCH = 1704067200.0
 INGEST_ADAPTER_VERSION = "longmemeval-product-ingest/1"
 NOISE_PREFIX = "noise::"
 PROFILE_PREFIX = "r2q-"
@@ -115,8 +125,80 @@ class _RestorePass:
     state_digest: str
 
 
+@dataclass(frozen=True)
+class IngestUnit:
+    unit_key: str
+    profile_id: str
+    events: tuple[dict[str, Any], ...]
+    session_ends: tuple[dict[str, Any], ...]
+    sessions: int
+    dropped_sessions: int
+    skipped_turns: int
+    ts_basis: str
+
+
+@dataclass(frozen=True)
+class ProductTask:
+    unit_key: str
+    qid: str
+    question: str
+    profile_id: str
+    clock: float
+    native: Any
+    item_static: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class ProductSelection:
+    units: tuple[IngestUnit, ...]
+    tasks: tuple[ProductTask, ...]
+    now_basis: str
+
+
+class ProductAdapter(Protocol):
+    benchmark: str
+    reference_protocol: str
+    reference_embedder: str
+    ingest_adapter_version: str
+
+    def validate(self, request: RunRequest) -> None: ...
+
+    def select(self, verified: VerifiedDataset, request: RunRequest) -> ProductSelection: ...
+
+    def retrieval_params(
+        self,
+        request: RunRequest,
+        tasks: Sequence[ProductTask],
+        hybrid_payload: Mapping[str, Any],
+        fusion_digest: str,
+    ) -> dict[str, Any]: ...
+
+    def metric_keys(self, request: RunRequest) -> tuple[str, ...]: ...
+
+    def map_served(
+        self,
+        app: Any,
+        task: ProductTask,
+        entries: Sequence[ProductEntry],
+        request: RunRequest,
+    ) -> MappedServed: ...
+
+    def score(
+        self,
+        task: ProductTask,
+        served_ids: Sequence[str],
+        request: RunRequest,
+    ) -> tuple[int | None, dict[str, float]]: ...
+
+    def per_category_of(self) -> Callable[[Mapping[str, Any]], str] | None: ...
+
+
+def profile_id_for_key(key: str) -> str:
+    return f"{PROFILE_PREFIX}{sha256_text(key)[:24]}"
+
+
 def profile_id_for_qid(qid: str) -> str:
-    return f"{PROFILE_PREFIX}{sha256_text(qid)[:24]}"
+    return profile_id_for_key(qid)
 
 
 def ingest_session_id(profile_id: str, session_id: str) -> str:
@@ -504,23 +586,29 @@ def _product_hybrid_snapshot() -> tuple[dict[str, Any], str]:
     return payload, sha256_text(canonical_json(payload))
 
 
-def _retrieval_params(
-    request: RunRequest,
-    *,
-    hybrid_payload: Mapping[str, Any],
-    fusion_digest: str,
-) -> dict[str, Any]:
-    matched_k: int | None
+def _arm_k_values(request: RunRequest) -> tuple[int, int, int | None]:
     if request.arm == ARM_R2_MATCHED_K:
-        top_k = request.matched_k
-        budget = MATCHED_K_BUDGET
-        matched_k = request.matched_k
-    else:
-        top_k = DEFAULT_TOP_K
-        budget = DEFAULT_BUDGET
-        matched_k = None
+        return request.matched_k, MATCHED_K_BUDGET, request.matched_k
+    return DEFAULT_TOP_K, DEFAULT_BUDGET, None
+
+
+def _matched_k_value(request: RunRequest) -> int:
+    if request.arm == ARM_R2_MATCHED_K and request.matched_k not in MATCHED_K_VALUES:
+        allowed = ", ".join(str(value) for value in MATCHED_K_VALUES)
+        raise BenchmarkError(f"matched_k must be one of {allowed}")
+    return request.matched_k
+
+
+def _shared_retrieval_params(
+    request: RunRequest,
+    hybrid_payload: Mapping[str, Any],
+    *,
+    fusion_digest: str,
+    top_k: int,
+    budget: int,
+    matched_k: int | None,
+) -> dict[str, Any]:
     return {
-        "granularity": "chunk_session_mapped",
         "sub_arm": request.arm,
         "top_k": top_k,
         "budget": budget,
@@ -536,22 +624,147 @@ def _retrieval_params(
         "similarity": "product_hybrid",
         "fusion_weights_digest": fusion_digest,
         "now_fixed_epoch": FIXED_NOW_EPOCH,
-        "hit_mapping": {
-            "kinds": ["chunk"],
-            "noise_kinds": ["graph"],
-            "provenance_source": "chunk_provenance_session_id",
-            "fallback": "normalized_text_sha256",
-            "duplicates": "first_rank_kept_later_ranks_marked_noise",
-            "session_id_namespace": "per_question_profile_prefix",
-            "noise_prefix": NOISE_PREFIX,
-        },
-        "ingest": {"adapter_version": INGEST_ADAPTER_VERSION},
     }
+
+
+_LONGMEMEVAL_HIT_MAPPING = {
+    "kinds": ["chunk"],
+    "noise_kinds": ["graph"],
+    "provenance_source": "chunk_provenance_session_id",
+    "fallback": "normalized_text_sha256",
+    "duplicates": "first_rank_kept_later_ranks_marked_noise",
+    "session_id_namespace": "per_question_profile_prefix",
+    "noise_prefix": NOISE_PREFIX,
+}
+
+
+class LongMemEvalProductAdapter:
+    benchmark = "longmemeval"
+    reference_protocol = longmemeval.REFERENCE_PROTOCOL
+    reference_embedder = longmemeval.REFERENCE_EMBEDDER
+    ingest_adapter_version = INGEST_ADAPTER_VERSION
+
+    def validate(self, request: RunRequest) -> None:
+        if request.benchmark != self.benchmark:
+            raise UnsupportedBenchmarkError(f"unsupported benchmark: {request.benchmark}")
+        if request.arm not in R2_ARMS:
+            raise UnsupportedBenchmarkError(f"unsupported arm: {request.arm}")
+        if request.split not in SPLIT_NAMES:
+            raise DatasetError(f"unknown split: {request.split}")
+        if request.cache_dir is not None:
+            raise BenchmarkError("R2 product arm does not use the evaluation embedding cache")
+        if request.granularity is not None:
+            raise UnsupportedBenchmarkError("granularity override applies to LoCoMo arms only")
+        if request.top_k is not None:
+            raise BenchmarkError("top_k override applies to LoCoMo arms only")
+        _matched_k_value(request)
+
+    def select(self, verified: VerifiedDataset, request: RunRequest) -> ProductSelection:
+        entries = longmemeval.load_entries(verified.path)
+        selected_qids = select_split(request.split, [entry.qid for entry in entries], verified.split)
+        if not selected_qids:
+            raise DatasetError(f"split {request.split} selects no questions")
+        entries_by_qid = {entry.qid: entry for entry in entries}
+        selected_entries = [entries_by_qid[qid] for qid in selected_qids]
+        units: list[IngestUnit] = []
+        tasks: list[ProductTask] = []
+        for entry in selected_entries:
+            profile_id = profile_id_for_qid(entry.qid)
+            payloads = ingest_payloads(entry, profile_id)
+            units.append(
+                IngestUnit(
+                    unit_key=entry.qid,
+                    profile_id=profile_id,
+                    events=payloads.events,
+                    session_ends=payloads.session_ends,
+                    sessions=len(payloads.ingested_sessions),
+                    dropped_sessions=payloads.dropped_sessions,
+                    skipped_turns=payloads.skipped_turns,
+                    ts_basis=payloads.ts_basis,
+                )
+            )
+            clock, _basis = entry_recall_clock(entry)
+            tasks.append(
+                ProductTask(
+                    unit_key=entry.qid,
+                    qid=entry.qid,
+                    question=entry.question,
+                    profile_id=profile_id,
+                    clock=clock,
+                    native=entry,
+                    item_static={
+                        "question_type": entry.question_type,
+                        "answer_session_ids": list(entry.answer_session_ids),
+                    },
+                )
+            )
+        return ProductSelection(
+            units=tuple(units),
+            tasks=tuple(tasks),
+            now_basis=now_basis_for(selected_entries),
+        )
+
+    def retrieval_params(
+        self,
+        request: RunRequest,
+        tasks: Sequence[ProductTask],
+        hybrid_payload: Mapping[str, Any],
+        fusion_digest: str,
+    ) -> dict[str, Any]:
+        top_k, budget, matched_k = _arm_k_values(request)
+        return {
+            "granularity": "chunk_session_mapped",
+            **_shared_retrieval_params(
+                request,
+                hybrid_payload,
+                fusion_digest=fusion_digest,
+                top_k=top_k,
+                budget=budget,
+                matched_k=matched_k,
+            ),
+            "hit_mapping": dict(_LONGMEMEVAL_HIT_MAPPING),
+            "ingest": {"adapter_version": INGEST_ADAPTER_VERSION},
+        }
+
+    def metric_keys(self, request: RunRequest) -> tuple[str, ...]:
+        return DEFAULT_METRICS
+
+    def map_served(
+        self,
+        app: Any,
+        task: ProductTask,
+        entries: Sequence[ProductEntry],
+        request: RunRequest,
+    ) -> MappedServed:
+        return map_served_sessions(
+            task.native,
+            entries,
+            profile_id=task.profile_id,
+            provenance_lookup=lambda chunk_id: provenance_session_id(app, chunk_id),
+        )
+
+    def score(
+        self,
+        task: ProductTask,
+        served_ids: Sequence[str],
+        request: RunRequest,
+    ) -> tuple[int | None, dict[str, float]]:
+        answers = list(task.item_static["answer_session_ids"])
+        answer_set = frozenset(answers)
+        hit_rank = next(
+            (rank for rank, session_id in enumerate(served_ids, start=1) if session_id in answer_set),
+            None,
+        )
+        return hit_rank, score_retrieval(served_ids, answers, ks=DEFAULT_KS, ndcg_k=NDCG_K)
+
+    def per_category_of(self) -> Callable[[Mapping[str, Any]], str] | None:
+        return None
 
 
 def _config_digest(
     *,
     request: RunRequest,
+    adapter: ProductAdapter,
     dataset_id: str,
     dataset_revision: str,
     dataset_sha256: str,
@@ -577,8 +790,8 @@ def _config_digest(
         "embedding_identity": envelope.embedding_identity_dict(identity),
         "fusion_weights_digest": fusion_digest,
         "retrieval_params": dict(retrieval_params),
-        "reference_protocol": longmemeval.REFERENCE_PROTOCOL,
-        "reference_embedder": longmemeval.REFERENCE_EMBEDDER,
+        "reference_protocol": adapter.reference_protocol,
+        "reference_embedder": adapter.reference_embedder,
         "now_basis": now_basis,
         "now_fixed_epoch": FIXED_NOW_EPOCH,
         "harness_version": schema.HARNESS_VERSION,
@@ -586,29 +799,9 @@ def _config_digest(
     return sha256_text(canonical_json(payload))
 
 
-def _validate_request(request: RunRequest) -> None:
-    if request.benchmark != "longmemeval":
-        raise UnsupportedBenchmarkError(f"unsupported benchmark: {request.benchmark}")
-    if request.mode != "retrieval":
-        raise UnsupportedBenchmarkError(f"unsupported mode: {request.mode}")
-    if request.arm not in R2_ARMS:
-        raise UnsupportedBenchmarkError(f"unsupported arm: {request.arm}")
-    if request.split not in SPLIT_NAMES:
-        raise DatasetError(f"unknown split: {request.split}")
-    if request.limit is not None and request.limit < 1:
-        raise BenchmarkError("limit must be a positive integer")
-    if request.code_revision is not None and not request.code_revision.strip():
-        raise BenchmarkError("code_revision must be non-empty when provided")
-    if request.cache_dir is not None:
-        raise BenchmarkError("R2 product arm does not use the evaluation embedding cache")
-    if request.arm == ARM_R2_MATCHED_K and request.matched_k not in MATCHED_K_VALUES:
-        allowed = ", ".join(str(value) for value in MATCHED_K_VALUES)
-        raise BenchmarkError(f"matched_k must be one of {allowed}")
-
-
-def _empty_ingest_record() -> dict[str, Any]:
+def _empty_ingest_record(adapter: ProductAdapter) -> dict[str, Any]:
     return {
-        "adapter_version": INGEST_ADAPTER_VERSION,
+        "adapter_version": adapter.ingest_adapter_version,
         "events": 0,
         "sessions": 0,
         "chunk_count": 0,
@@ -660,14 +853,14 @@ def _assert_ingest_config(app: Any, identity: EmbedderIdentity) -> dict[str, Any
     return flags
 
 
-def _ingest_entries(
+def _ingest_units(
     home: Path,
-    entries: Sequence[longmemeval.LongMemEvalEntry],
-    profile_ids: Mapping[str, str],
+    units: Sequence[IngestUnit],
     *,
     identity: EmbedderIdentity,
+    adapter: ProductAdapter,
 ) -> tuple[dict[str, Any], dict[str, _EntryIngest]]:
-    per_entry: dict[str, _EntryIngest] = {}
+    per_unit: dict[str, _EntryIngest] = {}
     events_sent = 0
     sessions_ingested = 0
     chunks_created = 0
@@ -678,35 +871,33 @@ def _ingest_entries(
     started = time.perf_counter()
     with _open_app(home, neutral=False) as (app, client):
         flags = _assert_ingest_config(app, identity)
-        for entry in entries:
-            profile = profile_ids[entry.qid]
-            payloads = ingest_payloads(entry, profile)
-            bases.append(payloads.ts_basis)
-            for event in payloads.events:
+        for unit in units:
+            bases.append(unit.ts_basis)
+            for event in unit.events:
                 body = _post_json(client, "/ingest", event, expected=202)
                 if body.get("status") != "accepted":
-                    raise BenchmarkError(f"/ingest returned unexpected status for {entry.qid}")
+                    raise BenchmarkError(f"/ingest returned unexpected status for {unit.unit_key}")
                 events_sent += 1
-            entry_chunks = 0
-            for end in payloads.session_ends:
+            unit_chunks = 0
+            for end in unit.session_ends:
                 body = _post_json(client, "/session/end", end, expected=200)
                 if body.get("status") != "settled":
-                    raise BenchmarkError(f"/session/end returned unexpected status for {entry.qid}")
+                    raise BenchmarkError(f"/session/end returned unexpected status for {unit.unit_key}")
                 new_chunk = body.get("new_chunk")
                 if isinstance(new_chunk, bool) or not isinstance(new_chunk, int) or new_chunk < 0:
-                    raise BenchmarkError(f"/session/end returned malformed new_chunk for {entry.qid}")
-                entry_chunks += new_chunk
-            sessions_ingested += len(payloads.ingested_sessions)
-            chunks_created += entry_chunks
-            dropped_total += payloads.dropped_sessions
-            skipped_total += payloads.skipped_turns
-            per_entry[entry.qid] = _EntryIngest(
-                chunk_count=entry_chunks,
-                dropped_sessions=payloads.dropped_sessions,
+                    raise BenchmarkError(f"/session/end returned malformed new_chunk for {unit.unit_key}")
+                unit_chunks += new_chunk
+            sessions_ingested += unit.sessions
+            chunks_created += unit_chunks
+            dropped_total += unit.dropped_sessions
+            skipped_total += unit.skipped_turns
+            per_unit[unit.unit_key] = _EntryIngest(
+                chunk_count=unit_chunks,
+                dropped_sessions=unit.dropped_sessions,
             )
     elapsed = (time.perf_counter() - started) * 1000.0
     record = {
-        "adapter_version": INGEST_ADAPTER_VERSION,
+        "adapter_version": adapter.ingest_adapter_version,
         "events": events_sent,
         "sessions": sessions_ingested,
         "chunk_count": chunks_created,
@@ -716,10 +907,10 @@ def _ingest_entries(
         "elapsed_ms": elapsed,
         "config": flags,
     }
-    return record, per_entry
+    return record, per_unit
 
 
-def _provenance_session_id(app: Any, chunk_id: str) -> str | None:
+def provenance_session_id(app: Any, chunk_id: str) -> str | None:
     stamp = app.state.stores.vector.get_chunk(chunk_id)
     if stamp is None:
         return None
@@ -730,11 +921,10 @@ def _provenance_session_id(app: Any, chunk_id: str) -> str | None:
 def _recall_pass(
     *,
     home: Path,
-    entries: Sequence[longmemeval.LongMemEvalEntry],
-    profile_ids: Mapping[str, str],
-    arm: str,
-    matched_k: int,
-    entry_ingest: Mapping[str, _EntryIngest],
+    tasks: Sequence[ProductTask],
+    unit_ingest: Mapping[str, _EntryIngest],
+    adapter: ProductAdapter,
+    request: RunRequest,
     fusion_digest: str,
     restore_index: int,
     on_item: Callable[[dict[str, Any]], None] | None,
@@ -750,44 +940,26 @@ def _recall_pass(
         if actual_fusion != fusion_digest:
             raise BenchmarkError("product retrieval weights differ from the recorded fusion digest")
         before = writable_state_digest(home).digest
-        for entry in entries:
-            clock, _basis = entry_recall_clock(entry)
-            app.state.memory._clock = lambda value=clock: value
-            profile_id = profile_ids[entry.qid]
+        for task in tasks:
+            app.state.memory._clock = lambda value=task.clock: value
             payload = recall_payload(
-                arm,
-                profile_id=profile_id,
-                query=entry.question,
-                matched_k=matched_k,
+                request.arm,
+                profile_id=task.profile_id,
+                query=task.question,
+                matched_k=request.matched_k,
             )
             started = time.perf_counter()
             body = _post_json(client, "/memory/recall", payload, expected=200)
             latency_ms = (time.perf_counter() - started) * 1000.0
             parsed = parse_recall_payload(body)
-            mapped = map_served_sessions(
-                entry,
-                parsed.entries,
-                profile_id=profile_id,
-                provenance_lookup=lambda chunk_id: _provenance_session_id(app, chunk_id),
-            )
-            answers = frozenset(entry.answer_session_ids)
-            hit_rank = next(
-                (rank for rank, session_id in enumerate(mapped.served_ids, start=1) if session_id in answers),
-                None,
-            )
-            ingest = entry_ingest.get(entry.qid, _EntryIngest(chunk_count=0, dropped_sessions=0))
-            item = {
-                "qid": entry.qid,
-                "question_type": entry.question_type,
-                "answer_session_ids": list(entry.answer_session_ids),
+            mapped = adapter.map_served(app, task, parsed.entries, request)
+            hit_rank, metrics = adapter.score(task, mapped.served_ids, request)
+            ingest = unit_ingest.get(task.unit_key, _EntryIngest(chunk_count=0, dropped_sessions=0))
+            item: dict[str, Any] = {
+                "qid": task.qid,
                 "served_ids": list(mapped.served_ids),
                 "hit_rank": hit_rank,
-                "metrics": score_retrieval(
-                    mapped.served_ids,
-                    entry.answer_session_ids,
-                    ks=DEFAULT_KS,
-                    ndcg_k=NDCG_K,
-                ),
+                "metrics": metrics,
                 "corpus_size": max(ingest.chunk_count, len(mapped.served_ids)),
                 "dropped_sessions": ingest.dropped_sessions,
                 "latency_ms": latency_ms,
@@ -796,6 +968,7 @@ def _recall_pass(
                 "floor_dropped": parsed.floor_dropped,
                 "returned_count": len(mapped.served_ids),
             }
+            item.update(task.item_static)
             items.append(item)
             if on_item is not None:
                 on_item(item)
@@ -814,29 +987,36 @@ def _item_projection(item: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _combined_items(
-    selected_entries: Sequence[longmemeval.LongMemEvalEntry],
+    tasks: Sequence[ProductTask],
     resumed: Mapping[str, dict[str, Any]],
     pass_items: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     by_qid = {str(item["qid"]): dict(item) for item in pass_items}
     combined: list[dict[str, Any]] = []
-    for entry in selected_entries:
-        if entry.qid in by_qid:
-            combined.append(by_qid[entry.qid])
-        elif entry.qid in resumed:
-            combined.append(resumed[entry.qid])
+    for task in tasks:
+        if task.qid in by_qid:
+            combined.append(by_qid[task.qid])
+        elif task.qid in resumed:
+            combined.append(resumed[task.qid])
         else:
-            raise BenchmarkError(f"restore pass omitted item {entry.qid}")
+            raise BenchmarkError(f"restore pass omitted item {task.qid}")
     return combined
 
 
-def run_product(
+def run_product_engine(
     request: RunRequest,
+    adapter: ProductAdapter,
     *,
     embed_override: EmbedOverride | None = None,
 ) -> dict[str, Any]:
     run_started = time.perf_counter()
-    _validate_request(request)
+    if request.mode != "retrieval":
+        raise UnsupportedBenchmarkError(f"unsupported mode: {request.mode}")
+    if request.limit is not None and request.limit < 1:
+        raise BenchmarkError("limit must be a positive integer")
+    if request.code_revision is not None and not request.code_revision.strip():
+        raise BenchmarkError("code_revision must be non-empty when provided")
+    adapter.validate(request)
     live_home = request.live_home if request.live_home is not None else default_live_home()
     temp_root = request.temp_root if request.temp_root is not None else default_temp_root()
     model_cache = resolve_model_cache(request)
@@ -847,15 +1027,16 @@ def run_product(
     if out_path.exists() and not request.resume and out_path.stat().st_size > 0:
         raise BenchmarkError(f"output exists; pass --resume to append: {out_path}")
     verified = verify_dataset(request.benchmark, dataset_path, manifest_path=manifest_path)
-    entries = longmemeval.load_entries(verified.path)
-    selected_qids = select_split(request.split, [entry.qid for entry in entries], verified.split)
+    selection = adapter.select(verified, request)
+    selected_tasks = list(selection.tasks)
     if request.limit is not None:
-        selected_qids = selected_qids[: request.limit]
-    if not selected_qids:
+        selected_tasks = selected_tasks[: request.limit]
+    if not selected_tasks:
         raise DatasetError(f"split {request.split} selects no questions")
-    entries_by_qid = {entry.qid: entry for entry in entries}
-    selected_entries = [entries_by_qid[qid] for qid in selected_qids]
+    selected_qids = [task.qid for task in selected_tasks]
     sample_digest = journal.sample_digest(selected_qids)
+    selected_unit_keys = {task.unit_key for task in selected_tasks}
+    units = [unit for unit in selection.units if unit.unit_key in selected_unit_keys]
     validate_bench_temp_root(temp_root, live_home=live_home)
     temp_root.mkdir(parents=True, exist_ok=True)
     revision = verified.pin.revision
@@ -864,10 +1045,10 @@ def run_product(
     if revision is None or dataset_sha is None or license_name is None:
         raise DatasetError("verified dataset entry lacks pinned provenance fields")
     code_revision = request.code_revision if request.code_revision is not None else tested_code_revision()
-    now_basis = now_basis_for(selected_entries)
+    now_basis = selection.now_basis
     hybrid_payload, fusion_digest = _product_hybrid_snapshot()
-    params = _retrieval_params(request, hybrid_payload=hybrid_payload, fusion_digest=fusion_digest)
-    profile_ids = {entry.qid: profile_id_for_qid(entry.qid) for entry in selected_entries}
+    params = adapter.retrieval_params(request, selected_tasks, hybrid_payload, fusion_digest)
+    metric_keys = adapter.metric_keys(request)
 
     with tempfile.TemporaryDirectory(prefix="r2-", dir=temp_root) as scratch:
         scratch_root = Path(scratch)
@@ -894,6 +1075,7 @@ def run_product(
         pin_home_in_config(work_home, live_home=live_home, allow_relative=True)
         config_digest = _config_digest(
             request=request,
+            adapter=adapter,
             dataset_id=verified.pin.dataset_id,
             dataset_revision=revision,
             dataset_sha256=dataset_sha,
@@ -909,13 +1091,15 @@ def run_product(
             if request.resume
             else {}
         )
-        pending_entries = [entry for entry in selected_entries if entry.qid not in resumed]
-        verification_only = not pending_entries
-        work_entries = selected_entries if verification_only else pending_entries
+        pending_tasks = [task for task in selected_tasks if task.qid not in resumed]
+        verification_only = not pending_tasks
+        work_tasks = selected_tasks if verification_only else pending_tasks
+        work_unit_keys = {task.unit_key for task in work_tasks}
+        work_units = [unit for unit in units if unit.unit_key in work_unit_keys]
         items_by_qid: dict[str, dict[str, Any]] = {
             qid: resumed[qid] for qid in selected_qids if qid in resumed
         }
-        ingest_record = _empty_ingest_record()
+        ingest_record = _empty_ingest_record(adapter)
         restores_done: list[dict[str, Any]] = []
         failure: Exception | None = None
         run_id = uuid.uuid4().hex
@@ -936,8 +1120,8 @@ def run_product(
                 )
 
             try:
-                ingest_record, entry_ingest = _ingest_entries(
-                    work_home, work_entries, profile_ids, identity=identity
+                ingest_record, unit_ingest = _ingest_units(
+                    work_home, work_units, identity=identity, adapter=adapter
                 )
                 restore_root = scratch_root / "restores"
                 pass1_items: list[dict[str, Any]] | None = None
@@ -945,16 +1129,15 @@ def run_product(
                     restored = restore_work_home(work_home, restore_root, index=restore_index)
                     restore_pass = _recall_pass(
                         home=restored,
-                        entries=work_entries,
-                        profile_ids=profile_ids,
-                        arm=request.arm,
-                        matched_k=request.matched_k,
-                        entry_ingest=entry_ingest,
+                        tasks=work_tasks,
+                        unit_ingest=unit_ingest,
+                        adapter=adapter,
+                        request=request,
                         fusion_digest=fusion_digest,
                         restore_index=restore_index,
                         on_item=_on_item if restore_index == 1 and not verification_only else None,
                     )
-                    combined = _combined_items(selected_entries, resumed, restore_pass.items)
+                    combined = _combined_items(selected_tasks, resumed, restore_pass.items)
                     restores_done.append(
                         {
                             "restore": restore_index,
@@ -970,11 +1153,11 @@ def run_product(
                 assert pass1_items is not None
                 require_equal_digests(restores_done[0]["digest"], restores_done[1]["digest"], label="restore")
                 if verification_only:
-                    for entry in selected_entries:
-                        computed = next(item for item in pass1_items if item["qid"] == entry.qid)
-                        if _item_projection(computed) != _item_projection(resumed[entry.qid]):
+                    for task in selected_tasks:
+                        computed = next(item for item in pass1_items if item["qid"] == task.qid)
+                        if _item_projection(computed) != _item_projection(resumed[task.qid]):
                             raise BenchmarkError(
-                                f"resumed item for {entry.qid} disagrees with the restore replay"
+                                f"resumed item for {task.qid} disagrees with the restore replay"
                             )
                     items_by_qid = {qid: resumed[qid] for qid in selected_qids}
                 else:
@@ -990,7 +1173,8 @@ def run_product(
             ingest_ms = ingest_record.get("elapsed_ms")
             detail = (
                 f"{ingest_record['events']} events, {ingest_record['chunk_count']} chunks; "
-                f"{identity.driver} seeded, uncached product embeddings; adapter {INGEST_ADAPTER_VERSION}"
+                f"{identity.driver} seeded, uncached product embeddings; "
+                f"adapter {adapter.ingest_adapter_version}"
             )
             cost_rows = cost.build_cost_rows(
                 cold_cache_build_ms=0.0,
@@ -1022,9 +1206,21 @@ def run_product(
                 code_revision=code_revision,
                 fusion_weights_digest=fusion_digest,
                 determinism_restores=restores_done or None,
+                reference_protocol=adapter.reference_protocol,
+                reference_embedder=adapter.reference_embedder,
+                metric_keys=metric_keys,
+                per_category_of=adapter.per_category_of(),
             )
             schema.validate_result(result)
             journal.append_line(handle, result)
         if failure is not None:
             raise BenchmarkError(f"run incomplete: {failure}") from failure
         return result
+
+
+def run_product(
+    request: RunRequest,
+    *,
+    embed_override: EmbedOverride | None = None,
+) -> dict[str, Any]:
+    return run_product_engine(request, LongMemEvalProductAdapter(), embed_override=embed_override)
