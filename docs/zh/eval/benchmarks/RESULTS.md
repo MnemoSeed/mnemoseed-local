@@ -60,6 +60,24 @@ LoCoMo 参数钉定（PRD-604 第 34–39 行）：
 - **R2 不变量**：每臂两次快照恢复得到相同 determinism digest；中性面（`create_app(neutral=True)`）执行 recall 且不改写 home；跨 profile 无泄漏；不接触 live home 与端口 7788；R2 v1 不走嵌入缓存。
 - **LoCoMo 分裂**：LoCoMo 没有参考 dev/held-out split；打包的 `splits/locomo-smoke.json` 是项目自定义：`dev` = 第一段对话 `conv-26` 的全部 199 题，`held-out` = 其余 9 段对话 1,787 题（总计 1,986）。split 元数据由参考结果文件的 sample 顺序与每题数推导（未读数据集正文），数据集获取后必须重新核对。`clean-held-out` 仅适用于 LongMemEval，LoCoMo 分支显式拒绝。
 
+### 表 B1 — Mode Q（QA 准确率）账本行格式（B3，单独分栏，不与表 A 合并）
+
+Mode Q 默认不运行；只有在显式 provider/model/base_url/key 引用、显式价格与 `--max-budget`、显式 `--approver` 均配置后才运行；缺少任一项即拒绝（fail closed），不会隐式回退到环境变量或付费兜底。`--predict-only` 写预测工件与 digest，`--evaluate-only` 校验 digest（dataset/config/code/top_k/cutoffs/model/prompt）不一致即拒绝；`evaluate-only` 从已存检索重跑 answerer+judge，retrieval-judge 模式只重判、不调用 answerer，且不重新查询检索。
+
+| 日期 | commit | 变更 | benchmark | mode | arm | judge_mode | split | n | cutoffs | 关键指标 | answerer_model | judge_model | prompt | approver | budget | judge_caveat | 结果路径 | held-out? | non_claimable | 备注 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+
+- `mode=qa` 行必须记录 `answerer_model`、`judge_model`、`prompt` 身份（name/version/source/sha256）、`approver` 与 `budget`（`max_budget_usd` 上限、preflight `estimated_cost_usd`、实际 `spent_cost_usd`，且 `spent_cost_usd <= max_budget_usd`）。
+- 关键指标写 `accuracy@10` / `accuracy@20` / `accuracy@50` / `accuracy@200` 等 per-cutoff 聚合与 overall；cell 同时记录 `empty_response_rate`、`floor_dropped`、`returned_count_mean`、`tokens_used`。预测工件同时记录逐题 predicted answer / judge raw / reason（结果工件在 gitignored `eval/benchmarks/results/`，不入库）。
+- Prompt 身份按题类型/abstention 记录：LongMemEval 官方 `get_anscheck_prompt` 按 `question_type`（default/temporal-reasoning/knowledge-update/single-session-preference）与 `_abs` abstention 分支各有独立模板与 `prompt_identity.sha256`；结果在 `judge_prompts` 映射中逐键记录，`judge_prompt`/`prompt_identity` 记录单键身份或 per-type composite 身份；每题 `judge_prompt_key` 标明所用模板。官方判词解析按上游语义（`'yes' in response.lower()`，空响应 fail-closed 列为记录偏离）。Mem0-comparable 行（`--arm qa-mem0-comparable`，`comparability=mem0-comparable`）使用 `mnemoseed` 自有 reimplementation prompt 并显式记录偏离（上游 `mem0ai/memory-benchmarks@4b61c5d` 的 `benchmarks/longmemeval/prompts.py` 是统一长 prompt `JUDGE_PROMPT`/`get_judge_prompt`，本模板未逐字复制，不声称上游 identity）；LoCoMo 为 `locomo-structured-judge`。每行记录 `prompt_version` 与 `judge_prompts` 的 `sha256`。
+- 产品臂（`qa-product`，`POST /memory/recall` 的 `top_k` 上限 100）只报告 cutoffs 10/20/50，并对 200 记录显式偏离（`cutoff_deviations`：`cutoff=200, action=omitted, reason` 写明 100 上限与 `qa-protocol` 替代）；`top_k` 被夹到 100 时同时记录 `retrieval_params.top_k_deviation`；不得静默丢 cutoff。需要 cutoff 200 时另跑 `qa-protocol`（store-level 协议臂，`non_product=true`），并标明非产品面。
+- 默认采样：LongMemEval `--per-type 5 --seed 42` = 30 题（`--all-questions` 才 500）；LoCoMo 默认 `--categories 1,2,3,4` = 1,540 题（`--with-evidence` 才把 evidence 放进 judge prompt），LoCoMo 结构化 judge 输出 CORRECT/WRONG。Mode Q 只评估全量抽样面（`split=full`）；`--split` 非 full 直接拒绝并说明原因，不静默忽略。
+- 预算硬上限：preflight 与本调用最坏成本都使用 fail-closed prompt token 上界（UTF-8 字节数 + 每消息固定开销；completion 以 `max_tokens` 为界）；调用前检查 `remaining >= worst_case`，调用后检查实际 usage，任何不足即 fail-closed 且不写结果/预测工件。假设 provider 遵守 `max_tokens` 且 token 数不超过 UTF-8 字节上界；若 provider 误报 usage 超出预留最坏值，调用后守卫失败并停止。
+- Predict/evaluate 分离与双 digest：`predictions_digest` 始终是已存预测工件（检索上下文、元数据、预测答案）的 digest；`evaluated_answers_digest` 覆盖本次结果实际记录的 predicted answer 与 judge raw/reason/verdict。`--evaluate-only`（answerer+judge）会从已存检索重新作答，因此该 digest 可与 `predictions_digest` 不同；retrieval-judge 只重判。evaluate-only 对 dataset/config/code/model/prompt/top_k/cutoffs/judge_mode/with_evidence/categories/采样参数任一不一致都以 `predictions digest mismatch` 拒绝。
+- 凭据边界：`api_key_ref` 必须是 `env:NAME` 引用，结果只记录引用名与 `key_ref_kind=env`，不记录密钥值或环境内容；`base_url` 非 loopback 必须 https；无显式 provider/model/base_url/key/approver/max_budget/价格即拒绝。
+- **所有 QA 行都必须披露 judge 身份与效度 caveat**（`judge_caveat` 字段）：LoCoMo judge 与人工一致率 43.67%，LoCoMo-Refined 86.33%；Mem0/LongMemEval 方法学局限（单一 LLM judge、抽取/嵌入/answerer/judge 捆绑在 QA accuracy 中、厂商自报数字未独立复现）；QA accuracy 不是检索召回，绝不与表 A 的 Mode R retrieval recall 合并或直接排名；Mem0 公开 QA 数字另表并保留可比性注记。
+- 数据集/检索文本/查询文本与凭据不得写入本账本；结果中只记录 `key_ref` 引用（如 `env:NAME`），绝不记录密钥值或环境变量内容。是否外部发布另由 owner 决定（v1 不发布）。
+
 ## 账本条目格式
 
 每条记录一行/一节，固定字段：

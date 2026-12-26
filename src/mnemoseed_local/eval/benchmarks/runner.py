@@ -50,6 +50,11 @@ SIMILARITY_R1 = "cosine_exact"
 EmbedderProvider = Callable[[BenchHome], tuple[Any, EmbedderIdentity]]
 
 
+class ModelCacheRequest(Protocol):
+    @property
+    def model_cache_dir(self) -> Path | None: ...
+
+
 @dataclass(frozen=True)
 class RunRequest:
     dataset_path: Path
@@ -132,7 +137,7 @@ def default_cache_root() -> Path:
     return Path(tempfile.gettempdir()) / "mnemoseed-benchmarks"
 
 
-def resolve_model_cache(request: RunRequest) -> Path:
+def resolve_model_cache(request: ModelCacheRequest) -> Path:
     if request.model_cache_dir is not None:
         return Path(request.model_cache_dir)
     value = os.environ.get("MNEMOSEED_BENCH_MODEL_CACHE", "").strip()

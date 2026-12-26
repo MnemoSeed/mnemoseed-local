@@ -58,6 +58,7 @@ class LocomoQuestion:
     category: int
     evidence: tuple[str, ...]
     question_date: str | None = None
+    answer: str = ""
 
 
 @dataclass(frozen=True)
@@ -206,6 +207,7 @@ def _parse_questions(sample_id: str, raw_qa: object, label: str) -> tuple[Locomo
                 category=category,
                 evidence=evidence,
                 question_date=question_date,
+                answer=longmemeval.parse_answer(raw.get("answer"), f"{item_label}"),
             )
         )
     return tuple(questions)
