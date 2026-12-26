@@ -25,8 +25,26 @@ def _payload() -> dict[str, Any]:
     return {
         "memory": {
             "entries": [
-                {"id": "chunk-a", "kind": "chunk", "text": "first", "score": 0.9123, "tokens": 111},
-                {"id": "chunk-b", "kind": "chunk", "text": "second", "score": 0.4411, "tokens": 222},
+                {
+                    "id": "chunk-a",
+                    "kind": "chunk",
+                    "text": "first",
+                    "score": 0.9123,
+                    "tokens": 111,
+                    "truncated": False,
+                    "original_tokens": 111,
+                    "delivered_tokens": 111,
+                },
+                {
+                    "id": "chunk-b",
+                    "kind": "chunk",
+                    "text": "second",
+                    "score": 0.4411,
+                    "tokens": 222,
+                    "truncated": False,
+                    "original_tokens": 222,
+                    "delivered_tokens": 222,
+                },
             ],
             "dropped_count": 7,
             "tokens_used": 333,
@@ -85,9 +103,113 @@ def test_replay_observes_only_product_output() -> None:
     assert [entry.rank for entry in observation.entries] == [1, 2]
     assert [entry.score for entry in observation.entries] == [0.9123, 0.4411]
     assert [entry.tokens for entry in observation.entries] == [111, 222]
+    assert [entry.truncated for entry in observation.entries] == [False, False]
+    assert [entry.original_tokens for entry in observation.entries] == [111, 222]
+    assert [entry.delivered_tokens for entry in observation.entries] == [111, 222]
     assert observation.dropped_count == 7
     assert observation.tokens_used == 333
     assert observation.coverage == {"vector_hits": 9, "graph_hits": 0, "pool_size": 12}
+
+
+def test_replay_observes_truncated_entry_fields() -> None:
+    payload = _payload()
+    payload["memory"]["entries"][0].update(
+        {
+            "text": "first…",
+            "tokens": 50,
+            "truncated": True,
+            "original_tokens": 111,
+            "delivered_tokens": 50,
+        }
+    )
+    observation = ProductRecallReplay(_FakeService(payload)).replay("q", qid="Q-008", profile_id="p")
+    entry = observation.entries[0]
+    assert entry.truncated is True
+    assert entry.original_tokens == 111
+    assert entry.delivered_tokens == 50
+    assert entry.tokens == 50
+
+
+@pytest.mark.parametrize("field", ("truncated", "original_tokens", "delivered_tokens"))
+def test_replay_rejects_missing_truncation_field(field: str) -> None:
+    payload = _payload()
+    del payload["memory"]["entries"][0][field]
+    with pytest.raises(ValueError, match=field):
+        ProductRecallReplay(_FakeService(payload)).replay("q", qid="Q-010", profile_id="p")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("truncated", 0),
+        ("truncated", 1),
+        ("truncated", "false"),
+        ("truncated", None),
+        ("original_tokens", True),
+        ("original_tokens", False),
+        ("original_tokens", -1),
+        ("original_tokens", 1.5),
+        ("original_tokens", "111"),
+        ("original_tokens", None),
+        ("delivered_tokens", True),
+        ("delivered_tokens", False),
+        ("delivered_tokens", -1),
+        ("delivered_tokens", 1.5),
+        ("delivered_tokens", "111"),
+        ("delivered_tokens", None),
+    ],
+)
+def test_replay_rejects_malformed_truncation_field(field: str, value: Any) -> None:
+    payload = _payload()
+    payload["memory"]["entries"][0][field] = value
+    with pytest.raises(ValueError, match=field):
+        ProductRecallReplay(_FakeService(payload)).replay("q", qid="Q-011", profile_id="p")
+
+
+@pytest.mark.parametrize(
+    ("truncated", "original_tokens", "delivered_tokens", "match"),
+    [
+        (False, 111, 110, "original_tokens"),
+        (False, 111, 112, "delivered_tokens"),
+        (True, 111, 111, "truncated"),
+        (True, 111, 112, "delivered_tokens"),
+    ],
+)
+def test_replay_rejects_inconsistent_truncation_fields(
+    truncated: bool,
+    original_tokens: int,
+    delivered_tokens: int,
+    match: str,
+) -> None:
+    payload = _payload()
+    entry = payload["memory"]["entries"][0]
+    entry.update(
+        {
+            "truncated": truncated,
+            "original_tokens": original_tokens,
+            "delivered_tokens": delivered_tokens,
+            "tokens": delivered_tokens,
+        }
+    )
+    with pytest.raises(ValueError, match=match):
+        ProductRecallReplay(_FakeService(payload)).replay("q", qid="Q-012", profile_id="p")
+
+
+@pytest.mark.parametrize("tokens", (110, True, -1, 1.5, "111"))
+def test_replay_rejects_entry_tokens_disagreeing_with_delivered_tokens(tokens: Any) -> None:
+    payload = _payload()
+    payload["memory"]["entries"][0]["tokens"] = tokens
+    with pytest.raises(ValueError, match="tokens"):
+        ProductRecallReplay(_FakeService(payload)).replay("q", qid="Q-013", profile_id="p")
+
+
+def test_entry_observation_requires_truncation_fields() -> None:
+    from mnemoseed_local.eval.realcorpus_recall.replay import EntryObservation
+
+    with pytest.raises(TypeError):
+        EntryObservation(  # type: ignore[call-arg]
+            id="chunk-a", kind="chunk", rank=1, score=0.5, tokens=10, text="x"
+        )
 
 
 def test_binding_killer_product_scores_are_verbatim() -> None:

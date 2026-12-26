@@ -9,11 +9,12 @@ from typing import Any, Protocol
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.eval.realcorpus_recall.normalize import text_sha256
 from mnemoseed_local.eval.realcorpus_recall.probes import ProbeSet, probe_set_digest
+from mnemoseed_local.eval.realcorpus_recall.replay import parse_truncation_wire
 from mnemoseed_local.eval.recall_coverage import FATE_VALUES, LOSS_FATES, _classify_fate
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 from mnemoseed_local.retrieve.hybrid import HybridConfig
 
-FUNNEL_SCHEMA = "mnemoseed.funnel/2"
+FUNNEL_SCHEMA = "mnemoseed.funnel/3"
 
 _ASSEMBLE_DEFAULTS = AssembleConfig()
 _HYBRID_DEFAULTS = HybridConfig()
@@ -118,6 +119,9 @@ class FunnelStage:
     target_explicit_pin: bool | None = None
     target_tokens: int | None = None
     gate_detail: str | None = None
+    truncated_entries: int = 0
+    truncated_ratio: float = 0.0
+    hit_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,11 @@ class FunnelReport:
     dominant_loss: str | None = None
     stop_rule: str = "continue"
     confirmations: int = 0
+    truncated_entries: int = 0
+    truncated_probes: int = 0
+    truncated_ratio: float = 0.0
+    truncated_probe_ratio: float = 0.0
+    truncated_hits: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -249,6 +258,10 @@ def _validate_wire(
             raise InvalidRun("wire payload invalid entries")
         if entry["kind"] == "chunk" and not isinstance(entry.get("text"), str):
             raise InvalidRun("wire payload invalid entries")
+        try:
+            parse_truncation_wire(entry)
+        except ValueError as exc:
+            raise InvalidRun(f"wire payload invalid entries: {exc}") from exc
         entries.append(entry)
     return memory, tuple(entries), coverage
 
@@ -331,11 +344,15 @@ def _drive_probe(
 
     body = surface.recall(profile_id=config.profile_id, query=probe.cue)
     memory, entries, coverage = _validate_wire(body)
+    truncated_entries = sum(1 for entry in entries if entry["truncated"])
+    truncated_ratio = truncated_entries / len(entries) if entries else 0.0
     served_ids = tuple(entry["id"] for entry in entries)
     served_rank: int | None = None
+    hit_truncated = False
     for index, entry in enumerate(entries, start=1):
         if _served_hit(entry, ids, hashes):
             served_rank = index
+            hit_truncated = bool(entry["truncated"])
             break
     competitor = competitor_of(entries, family_ids, family_hashes)
     signed_competitor = _signed_competitor(probe)
@@ -388,6 +405,9 @@ def _drive_probe(
         target_explicit_pin=view.target_explicit_pin,
         target_tokens=view.target_tokens,
         gate_detail=view.gate_detail,
+        truncated_entries=truncated_entries,
+        truncated_ratio=truncated_ratio,
+        hit_truncated=hit_truncated,
     )
     return ProbeFunnel(
         qid=probe.qid,
@@ -419,6 +439,9 @@ def run_funnel(
     fates = {fate: 0 for fate in FATE_VALUES}
     for result in results:
         fates[result.stage.fate] += 1
+    served_entries = sum(result.stage.served_entries for result in results)
+    truncated_entries = sum(result.stage.truncated_entries for result in results)
+    truncated_probes = sum(1 for result in results if result.stage.truncated_entries > 0)
     report = FunnelReport(
         probe_set_digest=probe_set_digest(probe_set),
         probe_set_phase=probe_set.phase,
@@ -427,5 +450,10 @@ def run_funnel(
         fates=fates,
         dominant_loss=_dominant_loss(fates),
         confirmations=sum(1 for result in results if result.confirmed),
+        truncated_entries=truncated_entries,
+        truncated_probes=truncated_probes,
+        truncated_ratio=truncated_entries / served_entries if served_entries else 0.0,
+        truncated_probe_ratio=truncated_probes / len(results) if results else 0.0,
+        truncated_hits=sum(1 for result in results if result.stage.hit_truncated),
     )
     return replace(report, stop_rule=stop_rule(report))

@@ -16,6 +16,33 @@ from mnemoseed_local.retrieve.assemble import AssembleConfig
 PayloadSource = Callable[..., dict[str, Any]]
 
 
+def _require_token_count(entry: Mapping[str, Any], field: str) -> int:
+    value = entry.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"entry {field} must be a non-negative integer")
+    return value
+
+
+def parse_truncation_wire(entry: Mapping[str, Any]) -> tuple[bool, int, int]:
+    """Read and validate one delivered entry's truncation fields and invariants."""
+    truncated = entry.get("truncated")
+    if not isinstance(truncated, bool):
+        raise ValueError("entry truncated must be a boolean")
+    original_tokens = _require_token_count(entry, "original_tokens")
+    delivered_tokens = _require_token_count(entry, "delivered_tokens")
+    if delivered_tokens > original_tokens:
+        raise ValueError("entry delivered_tokens exceeds original_tokens")
+    if truncated and delivered_tokens >= original_tokens:
+        raise ValueError("entry truncated requires delivered_tokens < original_tokens")
+    if not truncated and delivered_tokens != original_tokens:
+        raise ValueError("entry untruncated requires delivered_tokens == original_tokens")
+    if "tokens" in entry:
+        tokens = _require_token_count(entry, "tokens")
+        if tokens != delivered_tokens:
+            raise ValueError("entry tokens disagrees with delivered_tokens")
+    return truncated, original_tokens, delivered_tokens
+
+
 @dataclass(frozen=True)
 class EntryObservation:
     id: str
@@ -24,6 +51,9 @@ class EntryObservation:
     score: float
     tokens: int
     text: str
+    truncated: bool
+    original_tokens: int
+    delivered_tokens: int
 
 
 @dataclass(frozen=True)
@@ -106,17 +136,25 @@ class ProductRecallReplay:
         if not isinstance(payload, dict):
             raise ValueError("product recall response has no memory payload")
         raw_entries = payload.get("entries", [])
-        entries = tuple(
-            EntryObservation(
-                id=str(entry["id"]),
-                kind=str(entry.get("kind", "")),
-                rank=rank,
-                score=float(entry["score"]),
-                tokens=int(entry["tokens"]),
-                text=str(entry.get("text", "")),
+        parsed: list[EntryObservation] = []
+        for rank, entry in enumerate(raw_entries, start=1):
+            if not isinstance(entry, Mapping):
+                raise ValueError("product recall entry is not an object")
+            truncated, original_tokens, delivered_tokens = parse_truncation_wire(entry)
+            parsed.append(
+                EntryObservation(
+                    id=str(entry["id"]),
+                    kind=str(entry.get("kind", "")),
+                    rank=rank,
+                    score=float(entry["score"]),
+                    tokens=int(entry["tokens"]),
+                    text=str(entry.get("text", "")),
+                    truncated=truncated,
+                    original_tokens=original_tokens,
+                    delivered_tokens=delivered_tokens,
+                )
             )
-            for rank, entry in enumerate(raw_entries, start=1)
-        )
+        entries = tuple(parsed)
         raw_coverage = payload.get("coverage", {})
         return RecallObservation(
             qid=qid,
