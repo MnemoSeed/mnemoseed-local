@@ -18,6 +18,7 @@ from mnemoseed_local.eval.realcorpus_recall.contract import (
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.eval.realcorpus_recall.metrics import QuerySpec
 from mnemoseed_local.eval.realcorpus_recall.replay import ProductRecallReplay, RecallObservation
+from mnemoseed_local.retrieve.assemble import AssembleConfig
 
 
 def _query(
@@ -66,7 +67,7 @@ def _observation(
         entries=entries,
         dropped_count=0,
         tokens_used=sum(e.tokens for e in entries) if tokens_used is None else tokens_used,
-        budget_tokens=800,
+        budget_tokens=AssembleConfig().budget_tokens,
         coverage={},
     )
 
@@ -79,7 +80,20 @@ def test_ratified_and_proposal_defaults_are_distinguished() -> None:
     assert thresholds.b4_noise_max == 0.20
     assert thresholds.dispersion_bound == 0.10
     assert thresholds.n_runs == 3
-    assert thresholds.budget_tokens == 800
+    assert thresholds.budget_tokens == AssembleConfig().budget_tokens
+
+
+def test_thresholds_budget_default_follows_product_assembler_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mnemoseed_local.eval.realcorpus_recall.contract as contract_module
+
+    class _Defaults:
+        top_k = 8
+        budget_tokens = 1200
+
+    monkeypatch.setattr(contract_module, "AssembleConfig", lambda: _Defaults())
+    assert Thresholds().budget_tokens == 1200
 
 
 def test_ingestion_unverified_excluded_from_b2_denominator() -> None:

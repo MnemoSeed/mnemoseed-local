@@ -6,19 +6,26 @@ final context package (PRD-03 FR-3.5 / FR-3.6 / FR-3.8 / FR-3.13):
 1. Budget gate (FR-3.5): admit candidates in rank order while the entry count
    is at most ``top_k`` and the assembled token estimate stays at most
    ``budget_tokens``. Token accounting reuses ``dream.delta.estimate_tokens``
-   over each entry's assembled text. An over-budget tail is dropped and every
-   drop is reported through ``dropped_count`` — never silent.
+   over each entry's assembled text. An admitted entry whose full text exceeds
+   the remaining budget is delivered as a deterministic longest UTF-8
+   character-boundary prefix plus ``TRUNCATION_MARKER``; the stored text and
+   provenance are untouched. A minimum delivery floor ``min_entry_tokens``
+   refuses clipped fragments below the floor and lets later shorter candidates
+   be considered; every rejection is reported through ``dropped_count`` —
+   never silent.
 2. Conflict pairing (FR-3.6): graph candidates flagged ``conflict_flag`` are
    admitted as an atomic group — every pool member sharing the same
    ``conflict_group`` returns together with the ``conflict_pair`` marker.
    Pair members are resolved inside the ranked pool (the two sides of a
    conflict normally share a cue entity and enter the pool on the same track);
-   a pair is never split silently. When only one side of a conflict reaches the
-   pool, or the whole group does not fit the remaining budget/top-k, the
-   highest-ranked member is still admitted with an explicit ``conflict_omitted``
-   marker if it fits alone and the omitted siblings count toward
-   ``dropped_count``; the pair marker is reserved for returns where every side
-   is present.
+   a pair is never split silently. The remaining budget reserves the minimum
+   delivery floor for every member before distributing the rest in ranked
+   order; when those floors do not fit, the whole group is dropped and counted
+   toward ``dropped_count``. When only one side of a conflict reaches the pool,
+   or the group exceeds the remaining top-k slots, the highest-ranked member is
+   still admitted with an explicit ``conflict_omitted`` marker if it fits alone
+   and the omitted siblings count toward ``dropped_count``; the pair marker is
+   reserved for returns where every side is present.
 3. Freshness Guard (FR-3.8): after a provisional selection, probe the vector
    store for chunks ingested after the profile's consolidation watermark whose
    entities overlap the selected graph candidates' entities. On a hit the
@@ -46,13 +53,14 @@ network. Ties break by (kind, id) exactly like the hybrid retriever.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from enum import StrEnum
 from typing import Any
 
-from mnemoseed_local.dream.delta import estimate_tokens
+from mnemoseed_local.dream.delta import _CJK_RANGES, estimate_tokens
 from mnemoseed_local.retrieve.hybrid import Candidate, HybridRecall
 from mnemoseed_local.schema.graph import GraphNode
 from mnemoseed_local.schema.stamp import ChunkStamp, is_explicit_pin
@@ -68,19 +76,55 @@ from mnemoseed_local.storage.ports import (
 
 # ---------------------------------------------------------------- config
 
+TRUNCATION_MARKER = "…"
+_CJK_RE = re.compile("[" + "".join(f"\\U{low:08x}-\\U{high:08x}" for low, high in _CJK_RANGES) + "]")
+_MARKER_CJK = len(_CJK_RE.findall(TRUNCATION_MARKER))
+_MARKER_OTHER = len(TRUNCATION_MARKER) - _MARKER_CJK
+
+
+def _clip_text(text: str, budget: int, original_tokens: int | None = None) -> tuple[str, int, bool]:
+    """Deliver ``text`` whole when it fits, else the longest character-boundary
+    prefix plus ``TRUNCATION_MARKER`` whose estimate stays within ``budget``."""
+    if original_tokens is None:
+        if len(text) <= 4 * budget:
+            full_tokens = estimate_tokens(text)
+            if full_tokens <= budget:
+                return text, full_tokens, False
+    elif original_tokens <= budget:
+        return text, original_tokens, False
+    high = min(len(text), 4 * budget)
+    cjk_positions = [match.start() for match in _CJK_RE.finditer(text[:high])]
+
+    def estimate_at(length: int) -> int:
+        cjk = bisect_left(cjk_positions, length)
+        other = length - cjk
+        return cjk + _MARKER_CJK + (other + _MARKER_OTHER + 3) // 4
+
+    low = 0
+    while low < high:
+        middle = (low + high + 1) // 2
+        if estimate_at(middle) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    delivered = text[:low] + TRUNCATION_MARKER
+    return delivered, estimate_at(low), True
+
 
 @dataclass(frozen=True)
 class AssembleConfig:
     """Tunable bounds for the assembly step.
 
     Defaults follow design item 1 on retrieval discipline: top-k of 8 and an
-    800-token budget (both overridable). Freshness demotion matches design/02
-    section 9 (x0.8 rerank demotion); at most 2 truncated evidence snippets
-    per pending graph candidate.
+    800-token budget (both overridable); a clipped delivery must keep at least
+    ``min_entry_tokens`` budget or the candidate is skipped for a later one.
+    Freshness demotion matches design/02 section 9 (x0.8 rerank demotion); at
+    most 2 truncated evidence snippets per pending graph candidate.
     """
 
     top_k: int = 8
     budget_tokens: int = 800
+    min_entry_tokens: int = 32
     evidence_cap: int = 2
     evidence_max_chars: int = 400
     freshness_demotion: float = 0.8
@@ -101,6 +145,8 @@ class AssembleConfig:
             raise ValueError("top_k must be positive")
         if self.budget_tokens <= 0:
             raise ValueError("budget_tokens must be positive")
+        if self.min_entry_tokens <= 0:
+            raise ValueError("min_entry_tokens must be positive")
         if self.evidence_cap < 0:
             raise ValueError("evidence_cap must be non-negative")
         if self.evidence_max_chars <= 0:
@@ -162,6 +208,11 @@ class AssembledEntry:
     explicit_pin: bool = False
     # Collapsed chunk ids this representative stood in for (read-side only).
     dedup_of: tuple[str, ...] = ()
+    # Delivery provenance: whether the served text is a clipped prefix, the
+    # pre-truncation token estimate, and the delivered token estimate.
+    truncated: bool = False
+    original_tokens: int = 0
+    delivered_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -205,6 +256,10 @@ class _Admission:
     flags: tuple[EntryFlag, ...]
     conflict_group: str | None
     order: int
+    text: str
+    original_tokens: int
+    tokens: int
+    truncated: bool
 
 
 # ---------------------------------------------------------------- assembler
@@ -233,7 +288,6 @@ class Assembler:
         config = self._config
         pool = recall.candidates
         by_id = {candidate.id: candidate for candidate in pool}
-        tokens = {candidate.id: estimate_tokens(self._entry_text(candidate)) for candidate in pool}
         effective = {
             candidate.id: (
                 candidate.selection_score if candidate.selection_score is not None else candidate.score
@@ -242,6 +296,10 @@ class Assembler:
         }
         deduped_pool, dedup_of = self._dedup_exact(pool, effective)
         dedup_collapsed = len(pool) - len(deduped_pool)
+        entry_texts = {candidate.id: self._entry_text(candidate) for candidate in deduped_pool}
+        original_tokens = {
+            candidate.id: estimate_tokens(entry_texts[candidate.id]) for candidate in deduped_pool
+        }
 
         state = meta_store.pool_state(profile_id)
         watermark = state.watermark
@@ -255,7 +313,7 @@ class Assembler:
             dedup_collapsed=dedup_collapsed,
         )
 
-        admitted, dropped = self._select(deduped_pool, effective, tokens, config)
+        admitted, dropped = self._select(deduped_pool, effective, entry_texts, original_tokens, config)
         marked: dict[str, tuple[str, ...]] = {}
         fresh_ids: set[str] = set()
         for _pass in range(len(pool) + 1):
@@ -284,7 +342,9 @@ class Assembler:
             marked.update(marks)
             for candidate_id in marks:
                 effective[candidate_id] = by_id[candidate_id].score * config.freshness_demotion
-            new_admitted, new_dropped = self._select(deduped_pool, effective, tokens, config)
+            new_admitted, new_dropped = self._select(
+                deduped_pool, effective, entry_texts, original_tokens, config
+            )
             if {admission.candidate.id for admission in new_admitted} == admitted_ids:
                 admitted, dropped = new_admitted, new_dropped
                 break
@@ -362,7 +422,8 @@ class Assembler:
         self,
         pool: Sequence[Candidate],
         effective: Mapping[str, float],
-        tokens: Mapping[str, int],
+        entry_texts: Mapping[str, str],
+        original_tokens: Mapping[str, int],
         config: AssembleConfig,
     ) -> tuple[list[_Admission], int]:
         """Walk the ranked pool, admitting under top-k/budget and pairing
@@ -370,8 +431,12 @@ class Assembler:
         discipline (PRD-281: expired-window candidates trail all others;
         design/09 §3.5: rescued candidates trail non-rescued ones regardless of
         fused score) so rendering order and top-k truncation inherit it at the
-        serving surface. Returns the admissions and the count of candidates
-        rejected by the gate (never silent)."""
+        serving surface. Entries over the remaining budget are delivered as a
+        clipped prefix when the remaining budget clears the delivery floor.
+        Conflict groups reserve the floor per member before receiving the rest
+        in ranked order, and drop as a whole when the floors do not fit.
+        Returns the admissions and the count of candidates rejected by the
+        gate (never silent)."""
         ordered = sorted(
             pool,
             key=lambda candidate: (
@@ -393,61 +458,114 @@ class Assembler:
                 return candidate.score
             return effective[candidate.id]
 
+        def admit(
+            candidate: Candidate,
+            budget: int,
+            flags: tuple[EntryFlag, ...],
+            group: str | None,
+            order: int,
+        ) -> _Admission | None:
+            full = original_tokens[candidate.id]
+            if budget < min(full, config.min_entry_tokens):
+                return None
+            text, delivered, truncated = _clip_text(entry_texts[candidate.id], budget, full)
+            return _Admission(
+                candidate,
+                serving_score(candidate),
+                flags,
+                group,
+                order,
+                text,
+                full,
+                delivered,
+                truncated,
+            )
+
         for candidate in ordered:
             if candidate.id in consumed:
                 continue
             group = self._group_of(candidate)
             if group is None:
-                cost = tokens[candidate.id]
-                if len(kept) < config.top_k and used + cost <= config.budget_tokens:
-                    kept.append(_Admission(candidate, serving_score(candidate), (), None, order_seq))
+                remaining = config.budget_tokens - used
+                admission = (
+                    admit(candidate, remaining, (), None, order_seq) if len(kept) < config.top_k else None
+                )
+                if admission is not None:
+                    kept.append(admission)
                     order_seq += 1
-                    used += cost
+                    used += admission.tokens
                 else:
                     dropped += 1
                 continue
             members = [item for item in ordered if item.id not in consumed and self._group_of(item) == group]
             for member in members:
                 consumed.add(member.id)
-            group_cost = sum(tokens[member.id] for member in members)
-            if (
-                len(members) > 1
-                and len(kept) + len(members) <= config.top_k
-                and used + group_cost <= config.budget_tokens
-            ):
-                for member in members:
-                    kept.append(
-                        _Admission(
-                            member,
-                            serving_score(member),
-                            (EntryFlag.CONFLICT_PAIR,),
-                            group,
-                            order_seq,
-                        )
-                    )
-                order_seq += 1
-                used += group_cost
-            else:
-                # lone survivor (only one side in the pool) or too-large group:
-                # the top member is admitted alone and mislabeling it a pair is
-                # avoided by the explicit omission marker.
+            remaining = config.budget_tokens - used
+            if len(members) == 1:
                 top = members[0]
-                cost = tokens[top.id]
-                if len(kept) + 1 <= config.top_k and used + cost <= config.budget_tokens:
-                    kept.append(
-                        _Admission(
-                            top,
-                            serving_score(top),
-                            (EntryFlag.CONFLICT_OMITTED,),
-                            group,
-                            order_seq,
-                        )
+                admission = (
+                    admit(
+                        top,
+                        remaining,
+                        (EntryFlag.CONFLICT_OMITTED,),
+                        group,
+                        order_seq,
                     )
+                    if len(kept) < config.top_k
+                    else None
+                )
+                if admission is not None:
+                    kept.append(admission)
                     order_seq += 1
-                    used += cost
+                    used += admission.tokens
+                else:
+                    dropped += 1
+                continue
+            if len(kept) + len(members) > config.top_k:
+                top = members[0]
+                admission = (
+                    admit(
+                        top,
+                        remaining,
+                        (EntryFlag.CONFLICT_OMITTED,),
+                        group,
+                        order_seq,
+                    )
+                    if len(kept) < config.top_k
+                    else None
+                )
+                if admission is not None:
+                    kept.append(admission)
+                    order_seq += 1
+                    used += admission.tokens
                     dropped += len(members) - 1
                 else:
                     dropped += len(members)
+                continue
+            full_costs = [original_tokens[member.id] for member in members]
+            required = [min(cost, config.min_entry_tokens) for cost in full_costs]
+            if remaining < sum(required):
+                dropped += len(members)
+                continue
+            allocations = list(required)
+            slack = remaining - sum(required)
+            for index, cost in enumerate(full_costs):
+                if cost <= allocations[index]:
+                    slack += allocations[index] - cost
+                    allocations[index] = cost
+                    continue
+                give = min(cost - allocations[index], slack)
+                allocations[index] += give
+                slack -= give
+            group_admissions = [
+                admission
+                for member, member_budget in zip(members, allocations, strict=True)
+                if (admission := admit(member, member_budget, (EntryFlag.CONFLICT_PAIR,), group, order_seq))
+                is not None
+            ]
+            kept.extend(group_admissions)
+            order_seq += 1
+            used += sum(admission.tokens for admission in group_admissions)
         return kept, dropped
 
     # -------------------------------------------------------- freshness guard
@@ -541,7 +659,7 @@ class Assembler:
         collapsed = dedup_of.get(candidate.id, ())
         if collapsed:
             flags.append(EntryFlag.DEDUP_REPRESENTATIVE)
-        text = self._entry_text(candidate)
+        text = admission.text
         provenance: dict[str, Any] = {}
         if candidate.kind == "chunk" and isinstance(candidate.item, ChunkStamp):
             provenance = {
@@ -565,11 +683,14 @@ class Assembler:
             source=candidate.source,
             text=text,
             score=admission.score,
-            tokens=estimate_tokens(text),
+            tokens=admission.tokens,
             flags=tuple(flags),
             conflict_group=admission.conflict_group,
             recent_evidence=evidence,
             dedup_of=collapsed,
+            truncated=admission.truncated,
+            original_tokens=admission.original_tokens,
+            delivered_tokens=admission.tokens,
             **provenance,
         )
 

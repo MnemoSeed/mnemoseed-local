@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from mnemoseed_local.eval.realcorpus_recall.replay import ProductRecallReplay, RecallObservation
+from mnemoseed_local.retrieve.assemble import AssembleConfig
 
 
 class _FakeService:
@@ -36,6 +37,7 @@ def _payload() -> dict[str, Any]:
 
 
 def test_replay_passes_recall_request_shape() -> None:
+    defaults = AssembleConfig()
     service = _FakeService(_payload())
     replay = ProductRecallReplay(service)
     replay.replay("自然措辞", qid="Q-001", profile_id="default")
@@ -44,10 +46,35 @@ def test_replay_passes_recall_request_shape() -> None:
     assert call == {
         "profile_id": "default",
         "query": "自然措辞",
-        "top_k": 8,
-        "budget": 800,
+        "top_k": defaults.top_k,
+        "budget": defaults.budget_tokens,
         "session_id": None,
     }
+
+
+def test_replay_derives_defaults_from_product_assembler_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mnemoseed_local.eval.realcorpus_recall.replay as replay_module
+
+    class _Defaults:
+        top_k = 3
+        budget_tokens = 444
+
+    monkeypatch.setattr(replay_module, "AssembleConfig", _Defaults)
+    service = _FakeService(_payload())
+    ProductRecallReplay(service).replay("q", qid="Q-006", profile_id="p")
+    call = service.calls[0]
+    assert call["top_k"] == 3
+    assert call["budget"] == 444
+
+
+def test_replay_explicit_request_bounds_override_product_defaults() -> None:
+    service = _FakeService(_payload())
+    ProductRecallReplay(service, top_k=2, budget=99).replay("q", qid="Q-007", profile_id="p")
+    call = service.calls[0]
+    assert call["top_k"] == 2
+    assert call["budget"] == 99
 
 
 def test_replay_observes_only_product_output() -> None:

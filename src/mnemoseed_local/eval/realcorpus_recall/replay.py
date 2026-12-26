@@ -11,6 +11,7 @@ import httpx
 
 from mnemoseed_local.credential import DaemonCredentialError, read_credential_at
 from mnemoseed_local.rest_client import credential_headers
+from mnemoseed_local.retrieve.assemble import AssembleConfig
 
 PayloadSource = Callable[..., dict[str, Any]]
 
@@ -76,13 +77,14 @@ class ProductRecallReplay:
         service: Any,
         *,
         payload_source: PayloadSource = product_payload_source,
-        top_k: int = 8,
-        budget: int = 800,
+        top_k: int | None = None,
+        budget: int | None = None,
     ) -> None:
+        defaults = AssembleConfig()
         self._service = service
         self._payload_source = payload_source
-        self._top_k = top_k
-        self._budget = budget
+        self._top_k = defaults.top_k if top_k is None else top_k
+        self._budget = defaults.budget_tokens if budget is None else budget
 
     def replay(
         self,
