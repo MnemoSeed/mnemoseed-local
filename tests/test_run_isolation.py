@@ -8,7 +8,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -49,7 +48,9 @@ def _autostart_skip_conditions(platform: str) -> tuple[object, ...]:
     spec = importlib.util.spec_from_file_location(f"_autostart_for_{platform}", AUTOSTART_SUITE)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    with mock.patch.object(sys, "platform", platform), mock.patch.dict(os.environ, {"PWSH": sys.executable}):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "platform", platform)
+        patch.setenv("PWSH", sys.executable)
         spec.loader.exec_module(module)
 
     marks = module.pytestmark if isinstance(module.pytestmark, list) else [module.pytestmark]
@@ -96,6 +97,52 @@ def test_autostart_suite_is_skipped_wherever_windows_is_absent(platform: str) ->
 
     assert conditions, "the suite declares no skip condition"
     assert any(conditions), platform
+
+
+def test_autostart_skip_conditions_preserves_empty_env_entry() -> None:
+    """Empty inherited environment entries must survive the helper unchanged."""
+    key = "MNEMOSEED_EMPTY_ENV_PROBE"
+    env = os.environ.copy()
+    env[key] = ""
+    inherited = [entry for entry in (env.get("PYTHONPATH") or "").split(os.pathsep) if entry]
+    env["PYTHONPATH"] = os.pathsep.join([str(TESTS), *inherited])
+    script = """
+import subprocess
+import sys
+
+import test_run_isolation
+
+key = sys.argv[1]
+test_run_isolation._autostart_skip_conditions("win32")
+probe = '''
+import os
+import sys
+
+key = sys.argv[1]
+if key not in os.environ:
+    state = "missing"
+elif os.environ[key]:
+    state = "nonempty"
+else:
+    state = "empty"
+print(state)
+'''
+completed = subprocess.run(
+    [sys.executable, "-c", probe, key], capture_output=True, text=True, check=True
+)
+print(completed.stdout, end="")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, key],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "empty\n", completed.stdout + completed.stderr
 
 
 def test_autostart_suite_still_runs_on_windows() -> None:
