@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -24,9 +25,11 @@ from mnemoseed_local.eval import read_path_parity as parity
 from mnemoseed_local.eval import read_path_stages as stages
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.factory import build_stores
 from mnemoseed_local.storage.ports import ChunkFilter, SparseVector
 from mnemoseed_local.storage.score_store import ScoreUpdate
+from mnemoseed_local.storage.vector_face import VectorFace, fusion_weights
 
 _PROFILE = "default"  # the profile the record measures
 _DIM = 8
@@ -724,3 +727,308 @@ def test_the_installed_runtime_is_refused_before_its_config_is_rewritten(
         stages.run(installed / "nested", queries=1, repeats=1)
 
     assert written == []
+
+
+def _hit_pairs(hits: Any) -> list[tuple[ChunkStamp, float]]:
+    return [(hit.chunk, hit.similarity) for hit in hits]
+
+
+def _flat_stages() -> dict[str, dict[str, float]]:
+    return {
+        name: {"mean_ms": 1.0, "p50_ms": 1.0, "p95_ms": 1.0, "min_ms": 1.0, "max_ms": 1.0}
+        for name in stages.STAGES
+    }
+
+
+def _single_probe_record(stores: object) -> dict[str, Any]:
+    return stages.measure_stores(stores, rows=_ROWS, queries=1, repeats=1, probes=["body of c1"])  # type: ignore[arg-type]
+
+
+def test_a_clean_run_records_no_staged_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    record = stages.measure_stores(
+        stores, rows=_ROWS, queries=2, repeats=1, probes=["body of c1", "body of c3"]
+    )
+
+    assert staged.fallbacks == {"sparse_scoring": 0, "sparse_union": 0}
+    assert _hit_pairs(staged.hits) == _hit_pairs(measured)
+    assert record["fallbacks"] == {"with_fallback": 0, "sparse_scoring": 0, "sparse_union": 0}
+    assert record["fidelity"] == {"compared": 2, "mismatches": 0, "mismatch_example": None}
+
+
+def test_a_scoring_snapshot_exception_is_counted_as_a_sparse_scoring_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    def failing(*args: object, **kwargs: object) -> tuple[list[Any], Any]:
+        raise RuntimeError("simulated snapshot failure")
+
+    monkeypatch.setattr(VectorFace, "rank_with_slots_and_sparse", failing)
+    record = _single_probe_record(stores)
+    measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+
+    assert record["fallbacks"] == {"with_fallback": 1, "sparse_scoring": 1, "sparse_union": 0}
+    assert record["fidelity"]["compared"] == 1
+    assert record["fidelity"]["mismatches"] == 0
+    assert staged.fallbacks == {"sparse_scoring": 1, "sparse_union": 0}
+    assert _hit_pairs(staged.hits) == _hit_pairs(measured)
+
+
+def test_a_none_sparse_score_vector_is_counted_as_a_sparse_scoring_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+    real_rank = VectorFace.rank_with_slots_and_sparse
+
+    def without_scores(self: VectorFace, chunk_ids: Any, query: Any, sparse: Any) -> tuple[list[Any], None]:
+        scored, _ = real_rank(self, chunk_ids, query, sparse)
+        return scored, None
+
+    monkeypatch.setattr(VectorFace, "rank_with_slots_and_sparse", without_scores)
+    record = _single_probe_record(stores)
+    measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+
+    assert record["fallbacks"] == {"with_fallback": 1, "sparse_scoring": 1, "sparse_union": 0}
+    assert record["fidelity"]["mismatches"] == 0
+    assert staged.fallbacks == {"sparse_scoring": 1, "sparse_union": 0}
+    assert _hit_pairs(staged.hits) == _hit_pairs(measured)
+
+
+def test_a_sparse_union_candidates_exception_is_counted_as_a_sparse_union_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    def failing(*args: object, **kwargs: object) -> tuple[Any, dict[str, float], dict[str, Any]]:
+        raise RuntimeError("simulated union failure")
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_sparse_union_candidates", failing)
+    record = _single_probe_record(stores)
+    measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+
+    assert record["fallbacks"] == {"with_fallback": 1, "sparse_scoring": 0, "sparse_union": 1}
+    assert record["fidelity"]["mismatches"] == 0
+    assert staged.fallbacks == {"sparse_scoring": 0, "sparse_union": 1}
+    assert _hit_pairs(staged.hits) == _hit_pairs(measured)
+
+
+def test_a_union_hits_exception_is_counted_as_a_sparse_union_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    def failing(*args: object, **kwargs: object) -> list[Any]:
+        raise RuntimeError("simulated fusion failure")
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_union_hits", failing)
+    record = _single_probe_record(stores)
+    measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+
+    assert record["fallbacks"] == {"with_fallback": 1, "sparse_scoring": 0, "sparse_union": 1}
+    assert record["fidelity"]["mismatches"] == 0
+    assert staged.fallbacks == {"sparse_scoring": 0, "sparse_union": 1}
+    assert _hit_pairs(staged.hits) == _hit_pairs(measured)
+
+
+def test_a_sample_with_no_admitted_rows_records_no_staged_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+    blocked = ChunkFilter(profile_id=_PROFILE, min_decay=2.0, pin_min_decay=1.5, consolidated=False)
+    calls = {"union": 0}
+
+    def failing(*args: object, **kwargs: object) -> tuple[Any, dict[str, float], dict[str, Any]]:
+        calls["union"] += 1
+        raise RuntimeError("simulated union failure")
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_sparse_union_candidates", failing)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, blocked, _TOP_K)
+
+    assert staged.counts["gated"] == 0
+    assert staged.counts["candidates"] == 0
+    assert staged.hits == ()
+    assert staged.fallbacks == {"sparse_scoring": 0, "sparse_union": 0}
+    assert calls["union"] == 0
+
+
+def test_an_empty_admission_set_records_no_staged_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+    missing = ChunkFilter(profile_id="nobody", min_decay=0.4, pin_min_decay=0.15, consolidated=False)
+    calls = {"scoring": 0}
+
+    def failing(*args: object, **kwargs: object) -> tuple[list[Any], Any]:
+        calls["scoring"] += 1
+        raise RuntimeError("simulated snapshot failure")
+
+    monkeypatch.setattr(VectorFace, "rank_with_slots_and_sparse", failing)
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, missing, _TOP_K)
+
+    assert staged.counts["admitted_ids"] == 0
+    assert staged.hits == ()
+    assert staged.fallbacks == {"sparse_scoring": 0, "sparse_union": 0}
+    assert calls["scoring"] == 0
+
+
+def test_a_staged_scoring_fallback_leaves_the_production_counter_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    def failing(*args: object, **kwargs: object) -> tuple[list[Any], Any]:
+        raise RuntimeError("simulated snapshot failure")
+
+    monkeypatch.setattr(VectorFace, "rank_with_slots_and_sparse", failing)
+    before = driver_module.sparse_union_failures()
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    after = driver_module.sparse_union_failures()
+
+    assert staged.fallbacks == {"sparse_scoring": 1, "sparse_union": 0}
+    assert after == before
+
+
+def test_a_staged_union_fallback_leaves_the_production_counter_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    def failing(*args: object, **kwargs: object) -> list[Any]:
+        raise RuntimeError("simulated fusion failure")
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_union_hits", failing)
+    before = driver_module.sparse_union_failures()
+    staged = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+    after = driver_module.sparse_union_failures()
+
+    assert staged.fallbacks == {"sparse_scoring": 0, "sparse_union": 1}
+    assert after == before
+
+
+def test_configured_non_fallback_paths_record_no_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    driver = stores.vector.inner  # type: ignore[attr-defined]
+    embedded = stores.embed.embed("body of c1")  # type: ignore[attr-defined]
+
+    def failing(*args: object, **kwargs: object) -> tuple[list[Any], Any]:
+        raise RuntimeError("the configured path must not call sparse scoring")
+
+    monkeypatch.setattr(VectorFace, "rank_with_slots_and_sparse", failing)
+    dense_only = stages.staged_search(driver, embedded.dense, None, _filter(), _TOP_K)
+    with fusion_weights(0.5, 0.0):
+        measured = driver.search(embedded.dense, embedded.sparse, _filter(), _TOP_K)
+        weighted = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+        weighted_record = _single_probe_record(stores)
+    with monkeypatch.context() as disabled:
+        disabled.setattr(driver_module, "_SPARSE_UNION_ENABLED", False)
+        ununioned = stages.staged_search(driver, embedded.dense, embedded.sparse, _filter(), _TOP_K)
+
+    assert dense_only.fallbacks == {"sparse_scoring": 0, "sparse_union": 0}
+    assert weighted.fallbacks == {"sparse_scoring": 0, "sparse_union": 0}
+    assert _hit_pairs(weighted.hits) == _hit_pairs(measured)
+    assert weighted_record["fallbacks"] == {"with_fallback": 0, "sparse_scoring": 0, "sparse_union": 0}
+    assert ununioned.fallbacks == {"sparse_scoring": 0, "sparse_union": 0}
+
+
+def test_a_sample_with_any_fallback_is_counted_once_in_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = _boot(tmp_path, monkeypatch)
+    real = stages.staged_search
+
+    def both(*args: object, **kwargs: object) -> stages.StagedSearch:
+        staged = real(*args, **kwargs)  # type: ignore[arg-type]
+        return dataclasses.replace(staged, fallbacks={"sparse_scoring": 1, "sparse_union": 1})
+
+    monkeypatch.setattr(stages, "staged_search", both)
+    record = _single_probe_record(stores)
+
+    assert record["fallbacks"] == {"with_fallback": 1, "sparse_scoring": 1, "sparse_union": 1}
+
+
+def test_the_markdown_reports_zero_staged_fallbacks() -> None:
+    record = _record(_flat_stages())
+    record["samples"] = 3
+    record["fallbacks"] = {"with_fallback": 0, "sparse_scoring": 0, "sparse_union": 0}
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    assert "## Staged fallbacks" in markdown
+    assert markdown.index("## Fidelity against the real search") < markdown.index("## Staged fallbacks")
+    assert "- samples with a staged fallback: 0 of 3" in markdown
+    assert "- sparse scoring fallbacks: 0" in markdown
+    assert "- sparse union fallbacks: 0" in markdown
+    assert "dense-window fallback rather than sparse union" in markdown
+    assert "equal hits do not prove the union path" in markdown
+    assert "not counted" not in markdown
+
+
+def test_the_markdown_reports_nonzero_staged_fallbacks() -> None:
+    record = _record(_flat_stages())
+    record["samples"] = 4
+    record["fallbacks"] = {"with_fallback": 2, "sparse_scoring": 1, "sparse_union": 1}
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    assert "## Staged fallbacks" in markdown
+    assert "- samples with a staged fallback: 2 of 4" in markdown
+    assert "- sparse scoring fallbacks: 1" in markdown
+    assert "- sparse union fallbacks: 1" in markdown
+    assert "dense-window fallback rather than sparse union" in markdown
+    assert "equal hits do not prove the union path" in markdown
+
+
+def test_the_markdown_reads_a_record_written_before_fallbacks_were_counted() -> None:
+    record = _record(_flat_stages())
+    record["verdict"] = stages._verdict(record)  # noqa: SLF001
+    assert "fallbacks" not in record
+
+    markdown = stages.render_markdown(record)  # type: ignore[arg-type]
+
+    line = "- staged fallbacks: not counted (record written before the instrument counted fallbacks)"
+    assert "## Staged fallbacks" not in markdown
+    assert "samples with a staged fallback" not in markdown
+    assert "- staged fallbacks: 0" not in markdown
+    assert line in markdown
+    assert markdown.index(line) > markdown.index("## Fidelity against the real search")
+    assert markdown.index(line) < markdown.index("## Verdict")
+
+
+def test_the_disclosures_report_staged_fallbacks_apart_from_the_production_counter() -> None:
+    combined = " ".join(stages._DISCLOSURES)  # noqa: SLF001
+
+    assert "fallbacks" in combined
+    assert "_sparse_union_failure_count" in combined
+    assert "sparse_scoring" in combined
+    assert "sparse_union" in combined
+    assert "neither reads nor changes" in combined
