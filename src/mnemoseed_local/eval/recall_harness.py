@@ -33,11 +33,12 @@ import logging
 import os
 import re
 import socket
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from mnemoseed_local.daemon.app import create_app
@@ -225,7 +226,7 @@ def _config_toml(root: Path, base_url: str, focal_floor: float, budget_chars: in
     )
 
 
-def rig_client() -> TestClient:
+def rig_client(*, app_factory: Callable[[], FastAPI] | None = None) -> TestClient:
     """The rig's daemon client: the real app, presenting the daemon credential.
 
     A rig is a client like any other, so it attaches the credential through the
@@ -236,7 +237,8 @@ def rig_client() -> TestClient:
     from mnemoseed_local.credential import issue_credential
     from mnemoseed_local.rest_client import credential_headers
 
-    return TestClient(create_app(), headers=credential_headers(issue_credential()))
+    factory = create_app if app_factory is None else app_factory
+    return TestClient(factory(), headers=credential_headers(issue_credential()))
 
 
 def release_daemon_log_handler(root: Path) -> None:

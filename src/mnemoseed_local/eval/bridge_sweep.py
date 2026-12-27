@@ -25,11 +25,14 @@ import argparse
 import json
 import statistics
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
+
+from fastapi import FastAPI
 
 from mnemoseed_local import daemon_state
 from mnemoseed_local.eval.bridge_harness import stage_model_cache
@@ -191,9 +194,16 @@ class SweepRig:
     """One corpus-sweep rig over a copied store home (the daemon app boots
     against the copy; the copy is never wiped)."""
 
-    def __init__(self, home: Path, *, model_source: Path | None = None) -> None:
+    def __init__(
+        self,
+        home: Path,
+        *,
+        model_source: Path | None = None,
+        app_factory: Callable[[], FastAPI] | None = None,
+    ) -> None:
         self.home = home
         self.model_source = model_source
+        self._app_factory = app_factory
         self._stack: ExitStack | None = None
         self._client: Any = None
 
@@ -205,7 +215,7 @@ class SweepRig:
             stack.callback(restore_env_home, previous_home)
             stack.enter_context(_point_config(self.home, self.home / "config.toml"))
             stage_model_cache(self.home / "models" / "bge-m3", source=self.model_source)
-            self._client = stack.enter_context(rig_client())
+            self._client = stack.enter_context(rig_client(app_factory=self._app_factory))
         except BaseException:
             stack.close()
             release_daemon_log_handler(self.home)
