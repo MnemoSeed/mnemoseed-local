@@ -4,8 +4,8 @@ The exact scan is one read path but not one operation. ``_split_search`` runs, i
 contract order: the face's store re-check, the id-only admission scan, the exact
 cosine over the admitted ids, the score store join, the dynamic gate over the
 FULL admission set, the pre-truncation content dedup and dense truncation to the
-candidate window, hydration of that window from the vector table, and the sparse
-fusion. A budget for the seam is only
+candidate window, the full-library sparse lexical window union, and the final
+hydration and fusion. A budget for the seam is only
 meaningful if every one of those is priced, so this instrument times each step of
 the pass the driver actually runs, per query, over a copied corpus home.
 
@@ -138,9 +138,10 @@ def staged_search(
     """One pass of ``_split_search`` with a clock around every stage."""
     import numpy
 
-    from mnemoseed_local.storage.drivers.lancedb_embedded import _fused_similarity, _rank_key
-    from mnemoseed_local.storage.ports import DynamicRank, SearchHit, StaticAdmission
+    from mnemoseed_local.storage.drivers import lancedb_embedded as driver_module
+    from mnemoseed_local.storage.ports import DynamicRank, StaticAdmission
     from mnemoseed_local.storage.score_store import default_score
+    from mnemoseed_local.storage.vector_face import current_fusion_weights
 
     scores = driver._scores  # noqa: SLF001 - the seam under measurement
     if scores is None:
@@ -155,13 +156,27 @@ def staged_search(
     # has already locked the band out, so the pass is published as a scan.
     banded = driver._band_covers(admission)  # noqa: SLF001 - the branch this pass prices
     marks.append(time.perf_counter())
-    scored = face.rank(ids, numpy.asarray(dense, dtype=numpy.float32))
+    dense_weight, sparse_weight = current_fusion_weights()
+    if sparse is not None and sparse_weight <= 0.0:
+        sparse = None
+    dense_query = numpy.asarray(dense, dtype=numpy.float32)
+    sparse_full_scores: numpy.ndarray | None = None
+    sparse_snapshot_failed = False
+    if sparse is not None and driver_module._SPARSE_UNION_ENABLED:
+        try:
+            scored, sparse_full_scores = face.rank_with_slots_and_sparse(ids, dense_query, sparse)
+        except Exception:
+            sparse_snapshot_failed = True
+            scored = face.rank_with_slots(ids, dense_query)
+    else:
+        scored = face.rank_with_slots(ids, dense_query)
     marks.append(time.perf_counter())
     current = dict(scores.get_many(ids))
     marks.append(time.perf_counter())
     now = time.time()
-    admitted: list[tuple[Any, float, Any]] = []
-    for row, similarity in scored:
+    admitted: list[tuple[Any, float, Any, int]] = []
+    admitted_slots: list[int] = []
+    for row, slot, similarity in scored:
         state = current.get(row.chunk_id) or default_score(
             row.chunk_id,
             confidence=row.confidence,
@@ -172,27 +187,68 @@ def staged_search(
             now=now,
         )
         if rank.admits(state.decay_weight, explicit_pin=row.explicit_pin):
-            admitted.append((row, similarity, state))
+            admitted.append((row, similarity, state, slot))
+            admitted_slots.append(slot)
     marks.append(time.perf_counter())
-    candidates = driver._dedup_candidates(  # noqa: SLF001
-        admitted, max(top_k * 4, top_k + 50), count=False
+    window = max(top_k * 4, top_k + 50)
+    text_cache: dict[str, Any] = {}
+    text_hash_cache: dict[str, str] = {}
+    dense_walk = driver._dense_walk(  # noqa: SLF001
+        admitted,
+        window,
+        count=False,
+        text_cache=text_cache,
+        text_hash_cache=text_hash_cache,
     )
-    rows = driver._rows_by_ids([row.chunk_id for row, _, _ in candidates])  # noqa: SLF001
-    marks.append(time.perf_counter())
-    hits: list[SearchHit] = []
-    for row, similarity, state in candidates:
-        stored = rows.get(row.chunk_id)
-        if stored is None:
-            continue
-        sparse_sim = driver._sparse_similarity(sparse, stored) if sparse is not None else None  # noqa: SLF001
-        hits.append(
-            SearchHit(
-                chunk=driver._to_stamp(stored, score=state),  # noqa: SLF001
-                similarity=float(_fused_similarity(similarity, sparse_sim)),
+    dense_candidates = dense_walk.unique
+    sparse_walk = None
+    sparse_scores: dict[str, float] = {}
+    replacements: dict[str, tuple[Any, float, Any, float]] = {}
+    sparse_failed = sparse_snapshot_failed or sparse_full_scores is None
+    if (
+        sparse is not None
+        and driver_module._SPARSE_UNION_ENABLED
+        and not sparse_failed
+        and sparse_full_scores is not None
+    ):
+        try:
+            sparse_walk, sparse_scores, replacements = driver._sparse_union_candidates(  # noqa: SLF001
+                admitted,
+                admitted_slots,
+                sparse_full_scores,
+                window,
+                dense_walk=dense_walk,
+                text_cache=text_cache,
+                text_hash_cache=text_hash_cache,
+                dense_weight=dense_weight,
+                sparse_weight=sparse_weight,
+                count=False,
             )
+        except Exception:
+            sparse_failed = True
+            sparse_walk = None
+    marks.append(time.perf_counter())
+    if not dense_candidates:
+        hits: list[SearchHit] = []
+    elif sparse is None:
+        hits = driver._dense_only_hits(dense_candidates, top_k, dense_weight)  # noqa: SLF001
+    elif not driver_module._SPARSE_UNION_ENABLED or sparse_failed or sparse_walk is None:
+        hits = driver._window_fusion_hits(  # noqa: SLF001
+            dense_candidates, sparse, top_k, dense_weight, sparse_weight
         )
-    hits.sort(key=_rank_key)
-    hits = hits[:top_k]
+    else:
+        hits = driver._union_hits(  # noqa: SLF001
+            dense_candidates,
+            dense_walk,
+            sparse_walk,
+            sparse_scores,
+            replacements,
+            sparse,
+            top_k,
+            dense_weight,
+            sparse_weight,
+            count=False,
+        )
     marks.append(time.perf_counter())
     return StagedSearch(
         stages_ms={name: (marks[index + 1] - marks[index]) * 1000.0 for index, name in enumerate(STAGES)},
@@ -202,7 +258,7 @@ def staged_search(
             "admitted_ids": len(ids),
             "scored": len(scored),
             "gated": len(admitted),
-            "candidates": len(candidates),
+            "candidates": len(dense_candidates),
             "hits": len(hits),
             "banded": int(banded),
         },
@@ -482,9 +538,12 @@ _DISCLOSURES: tuple[str, ...] = (
     "first difference when they disagree.",
     "the dynamic gate (stage: gate) walks the full admission set before any truncation and is "
     "priced on its own: that walk is a step of the real pass, not part of the admission scan.",
-    "the hydrate stage includes step 5's pre-truncation content dedup (the text-only projection "
-    "and hash walk over the driver's own helper) beside the dense-window hydration, so the stage "
-    "prices the whole window-selection boundary.",
+    "the hydrate stage includes the pre-truncation dense content dedup walk and the full-library "
+    "sparse lexical window union and dedup, all over the driver's own helpers; the fuse stage "
+    "prices the final candidate hydration, sparse recomputation, weighted fusion and top-k slice.",
+    "the staged pass binds the dense ranking and the full sparse score vector to one face "
+    "snapshot and short-circuits store-local counters (count=False), exactly as the read path "
+    "does; a sparse failure in either pass is answered by the dense-window fallback.",
     "face_check is the face's store re-check, paid at most once per second; the staged pass usually "
     "sees its throttled fast path, so face_probe_ms reports the forced-probe median beside it, and "
     "a sample whose real search paid it carries that probe in its residual.",

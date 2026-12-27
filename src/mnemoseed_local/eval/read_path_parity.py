@@ -48,6 +48,7 @@ from typing import Any
 
 import mnemoseed_local.config as config_module
 from mnemoseed_local.config import RECALL_PATH_SPLIT
+from mnemoseed_local.retrieve.hybrid import HybridConfig
 
 _CONFIG_TEMPLATE = """preset = "embedded"
 baseurl = "http://127.0.0.1:57917"
@@ -75,8 +76,8 @@ auto_recall = false
 path = "{path}"
 """
 
-#: The candidate window the store-level comparison asks for.
-_TOP_K = 20
+#: The candidate window the store-level comparison asks for: the hybrid's own width.
+_TOP_K = HybridConfig().vector_top_k
 
 #: Decay floors of the fixed active-shape admission the store-level probe prices.
 _MIN_DECAY = 0.4
