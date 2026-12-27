@@ -112,10 +112,13 @@ _SUM_ANOMALY_SHARE = 0.25
 #: Forced face re-checks sampled per run (the diagnostic, not a stage sample).
 _FACE_PROBE_SAMPLES = 7
 
+#: The staged fallback paths, flagged per sample.
+_FALLBACK_KINDS: tuple[str, ...] = ("sparse_scoring", "sparse_union")
+
 
 @dataclass(frozen=True)
 class StagedSearch:
-    """One staged pass: the per-stage milliseconds, its span, and its hits.
+    """One staged pass: the per-stage milliseconds, its span, its hits, and its fallbacks.
 
     The span is the frame around the stage marks, so it cannot disagree with their
     sum; the accounting that matters compares this pass with the separately timed
@@ -126,6 +129,7 @@ class StagedSearch:
     total_ms: float
     hits: tuple[SearchHit, ...]
     counts: dict[str, int]
+    fallbacks: dict[str, int]
 
 
 def staged_search(
@@ -161,13 +165,15 @@ def staged_search(
         sparse = None
     dense_query = numpy.asarray(dense, dtype=numpy.float32)
     sparse_full_scores: numpy.ndarray | None = None
-    sparse_snapshot_failed = False
-    if sparse is not None and driver_module._SPARSE_UNION_ENABLED:
+    sparse_scoring_fallback = False
+    if ids and sparse is not None and driver_module._SPARSE_UNION_ENABLED:
         try:
             scored, sparse_full_scores = face.rank_with_slots_and_sparse(ids, dense_query, sparse)
         except Exception:
-            sparse_snapshot_failed = True
+            sparse_scoring_fallback = True
             scored = face.rank_with_slots(ids, dense_query)
+        else:
+            sparse_scoring_fallback = sparse_full_scores is None
     else:
         scored = face.rank_with_slots(ids, dense_query)
     marks.append(time.perf_counter())
@@ -204,12 +210,14 @@ def staged_search(
     sparse_walk = None
     sparse_scores: dict[str, float] = {}
     replacements: dict[str, tuple[Any, float, Any, float]] = {}
-    sparse_failed = sparse_snapshot_failed or sparse_full_scores is None
+    sparse_failed = sparse_scoring_fallback or sparse_full_scores is None
+    sparse_union_fallback = False
     if (
         sparse is not None
         and driver_module._SPARSE_UNION_ENABLED
         and not sparse_failed
         and sparse_full_scores is not None
+        and dense_candidates
     ):
         try:
             sparse_walk, sparse_scores, replacements = driver._sparse_union_candidates(  # noqa: SLF001
@@ -226,6 +234,7 @@ def staged_search(
             )
         except Exception:
             sparse_failed = True
+            sparse_union_fallback = True
             sparse_walk = None
     marks.append(time.perf_counter())
     if not dense_candidates:
@@ -237,18 +246,24 @@ def staged_search(
             dense_candidates, sparse, top_k, dense_weight, sparse_weight
         )
     else:
-        hits = driver._union_hits(  # noqa: SLF001
-            dense_candidates,
-            dense_walk,
-            sparse_walk,
-            sparse_scores,
-            replacements,
-            sparse,
-            top_k,
-            dense_weight,
-            sparse_weight,
-            count=False,
-        )
+        try:
+            hits = driver._union_hits(  # noqa: SLF001
+                dense_candidates,
+                dense_walk,
+                sparse_walk,
+                sparse_scores,
+                replacements,
+                sparse,
+                top_k,
+                dense_weight,
+                sparse_weight,
+                count=False,
+            )
+        except Exception:
+            sparse_union_fallback = True
+            hits = driver._window_fusion_hits(  # noqa: SLF001
+                dense_candidates, sparse, top_k, dense_weight, sparse_weight
+            )
     marks.append(time.perf_counter())
     return StagedSearch(
         stages_ms={name: (marks[index + 1] - marks[index]) * 1000.0 for index, name in enumerate(STAGES)},
@@ -261,6 +276,10 @@ def staged_search(
             "candidates": len(dense_candidates),
             "hits": len(hits),
             "banded": int(banded),
+        },
+        fallbacks={
+            "sparse_scoring": int(sparse_scoring_fallback),
+            "sparse_union": int(sparse_union_fallback),
         },
     )
 
@@ -406,6 +425,7 @@ def measure_stores(
     samples: list[dict[str, float]] = []
     counts: list[dict[str, int]] = []
     fidelity: dict[str, Any] = {"compared": 0, "mismatches": 0, "mismatch_example": None}
+    fallbacks: dict[str, int] = {"with_fallback": 0, "sparse_scoring": 0, "sparse_union": 0}
     for _ in range(repeats):
         for probe in probes:
             query = embedded[probe]
@@ -423,6 +443,10 @@ def measure_stores(
                     }
             samples.append({"total_ms": total_ms, **staged.stages_ms})
             counts.append(staged.counts)
+            if any(staged.fallbacks[kind] for kind in _FALLBACK_KINDS):
+                fallbacks["with_fallback"] += 1
+            for kind in _FALLBACK_KINDS:
+                fallbacks[kind] += staged.fallbacks[kind]
 
     stage_stats = {name: _stats([sample[name] for sample in samples]) for name in STAGES}
     total_stats = _stats([sample["total_ms"] for sample in samples])
@@ -452,6 +476,7 @@ def measure_stores(
         },
         "face_probe_ms": _face_probe_ms(driver),
         "fidelity": fidelity,
+        "fallbacks": fallbacks,
     }
 
 
@@ -543,7 +568,11 @@ _DISCLOSURES: tuple[str, ...] = (
     "prices the final candidate hydration, sparse recomputation, weighted fusion and top-k slice.",
     "the staged pass binds the dense ranking and the full sparse score vector to one face "
     "snapshot and short-circuits store-local counters (count=False), exactly as the read path "
-    "does; a sparse failure in either pass is answered by the dense-window fallback.",
+    "does; a sparse failure in either pass is answered by the dense-window fallback. The staged "
+    "pass reports its fallback paths separately in the record's fallbacks block: production's "
+    "single _sparse_union_failure_count covers both the sparse scoring snapshot failure and the "
+    "sparse union or fusion failure, while the staged pass splits them into sparse_scoring and "
+    "sparse_union; this instrument neither reads nor changes the production counter.",
     "face_check is the face's store re-check, paid at most once per second; the staged pass usually "
     "sees its throttled fast path, so face_probe_ms reports the forced-probe median beside it, and "
     "a sample whose real search paid it carries that probe in its residual.",
@@ -768,6 +797,21 @@ def render_markdown(record: dict[str, Any]) -> str:
             f"- first mismatch: {json.dumps(fidelity['mismatch_example'], ensure_ascii=False, default=str)}"
         )
     append("")
+    fallbacks = record.get("fallbacks")
+    if fallbacks is None:
+        append("- staged fallbacks: not counted (record written before the instrument counted fallbacks)")
+        append("")
+    else:
+        append("## Staged fallbacks")
+        append("")
+        append(f"- samples with a staged fallback: {fallbacks['with_fallback']} of {record['samples']}")
+        append(f"- sparse scoring fallbacks: {fallbacks['sparse_scoring']}")
+        append(f"- sparse union fallbacks: {fallbacks['sparse_union']}")
+        append(
+            "- a nonzero count means those timed samples used the dense-window fallback rather than"
+            " sparse union; equal hits do not prove the union path ran"
+        )
+        append("")
     verdict = record["verdict"]
     append("## Verdict")
     append("")
