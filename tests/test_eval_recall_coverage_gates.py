@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import os
+import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from test_eval_realcorpus_recall.neutral_fixture import (
+    FIXED_CLOCK,
+    FixtureOptions,
+    build_fixture_home,
+    fresh_copy,
+)
 
+from mnemoseed_local import config as config_module
 from mnemoseed_local.dream.delta import estimate_tokens
+from mnemoseed_local.eval import bridge_sweep, recall_harness
 from mnemoseed_local.eval import recall_coverage as coverage
-from mnemoseed_local.eval.corpus_baseline import Probe
+from mnemoseed_local.eval.bridge_sweep import SweepRig
+from mnemoseed_local.eval.corpus_baseline import Probe, ProbePlan
 from mnemoseed_local.eval.realcorpus_recall import neutral_app
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun
 from mnemoseed_local.retrieve.assemble import AssembleConfig
@@ -62,6 +75,73 @@ class _Embedding:
 class _Embed:
     def embed(self, _query: str) -> _Embedding:
         return _Embedding()
+
+
+def test_sweep_rig_app_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("", encoding="utf-8")
+    previous_home = str(tmp_path / "previous")
+    monkeypatch.setenv("MNEMOSEED_LOCAL_HOME", previous_home)
+    monkeypatch.setattr(bridge_sweep, "stage_model_cache", lambda *_args, **_kwargs: None)
+    original_config = config_module.CONFIG_PATH
+
+    app = FastAPI()
+    monkeypatch.setattr(recall_harness, "create_app", lambda: app)
+    with SweepRig(tmp_path) as rig:
+        assert rig.client.app is app
+
+    recorded: list[Path] = []
+
+    def refuse(path: Path) -> None:
+        recorded.append(path)
+        raise InvalidRun("refused")
+
+    monkeypatch.setattr(neutral_app, "preflight_neutral_readiness", refuse)
+    with pytest.raises(InvalidRun, match="refused"):
+        with SweepRig(tmp_path, app_factory=neutral_app.create):
+            pass
+
+    assert recorded == [config_path]
+    assert config_module.CONFIG_PATH == original_config
+    assert os.environ.get("MNEMOSEED_LOCAL_HOME") == previous_home
+
+
+def _config_with_base_url(home: Path, base_url: str) -> str:
+    original = (home / "config.toml").read_text(encoding="utf-8")
+    return f'baseurl = "{base_url}"\n{original}'
+
+
+def test_run_coverage_neutral_decay_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = build_fixture_home(tmp_path / "source", options=FixtureOptions(decay_enabled=True))
+    plan = ProbePlan(
+        probes=(_probe("golden-target"),),
+        quotas={"paraphrase": 1},
+        selected={"paraphrase": 1},
+        verification={},
+    )
+    clocks = (FIXED_CLOCK + 86400, FIXED_CLOCK + 86400 * 365)
+    reports: list[dict[str, Any]] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(coverage, "_plan_probes", lambda *_args, **_kwargs: plan)
+        patch.setattr(coverage, "_stage_models", lambda *_args, **_kwargs: {})
+        patch.setattr(coverage, "default_temp_root", lambda *_args, **_kwargs: tmp_path)
+        patch.setattr(bridge_sweep, "stage_model_cache", lambda *_args, **_kwargs: None)
+        patch.setattr(coverage, "_require_copy_root", lambda *_args, **_kwargs: None)
+        patch.setattr(coverage, "_config_toml", _config_with_base_url)
+        for index, clock in enumerate(clocks):
+            home = fresh_copy(source, tmp_path / f"run-{index}")
+            with monkeypatch.context() as inner:
+                inner.chdir(home)
+                inner.setattr(time, "time", lambda clock=clock: clock)
+                reports.append(coverage.run_coverage(home))
+
+    assert len(reports) == 2
+    assert [report["probes"][0]["target_decay_weight"] for report in reports] == [1.0, 1.0]
+    for report in reports:
+        assert report["method"]["decay_clock"] == "snapshot"
+    fates = reports[0]["aggregate"]["fates"]
+    assert fates == reports[1]["aggregate"]["fates"]
+    assert sum(fates.values()) == 1
 
 
 class _GateVectorStore:

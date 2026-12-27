@@ -59,10 +59,11 @@ own embedding and the store filter the product explicit recall surface passes;
 the served set comes from the wire recall. The daemon boots against the copy on a spare
 loopback port, never port 7788 and never the installed runtime.
 
-The copy is measured once: the run records a fingerprint of the copy's writable
-state and refuses a home whose state has moved since that fingerprint was
-taken, because ``/memory/recall`` reinforces what it serves and a second pass
-over the written copy is not comparable. A fresh copy is the way to re-run.
+The copy is measured once. The run records a fingerprint of its writable state
+and refuses a home whose state has moved since that fingerprint was taken.
+Neutral startup skips decay and disables recall reinforcement. Target scores
+come from the copy before recall, and the queue is still checked. A changed
+copy is refused, so use a fresh copy to re-run.
 
 Command line: ``python -m mnemoseed_local.eval.recall_coverage --home
 eval/corpus-baseline-home --out eval``.
@@ -187,9 +188,10 @@ _UNWRITTEN_EXCLUDED: tuple[str, ...] = ("models", "config.toml")
 _COPY_STATE_MARKER_DIR = "recall-coverage-copy-state"
 
 _DISCLOSURES: tuple[str, ...] = (
-    "/memory/recall reinforces what it serves on the copy, so the run settles the "
-    "daemon's reinforcement queue before measuring each probe's membership; the copy "
-    "is fingerprinted and a written copy is refused rather than re-measured.",
+    "Neutral startup skips decay and disables recall reinforcement. Target scores "
+    "come from the copy before recall. The run still checks the daemon's "
+    "reinforcement queue before measuring each probe's membership. The copy is "
+    "fingerprinted, and a changed copy is refused rather than re-measured.",
     "corpus totals are read from the copy before the first probe runs (the ground-truth "
     "snapshot of the copy as handed to the run).",
     "the daemon boots against the copy on a spare loopback port; port 7788 and the installed "
@@ -362,9 +364,8 @@ def _store_state_digest(home: Path) -> tuple[str, int]:
 
 
 def _require_unwritten_copy(home: Path, *, marker_root: Path | None = None) -> dict[str, Any]:
-    """Record the copy's writable-state fingerprint on first sight and refuse a
-    copy whose state has moved since: recall reinforces what it serves, so a
-    second pass over the same copy measures a different store."""
+    """Record the copy's writable-state fingerprint on first sight. A modified
+    copy is refused."""
     digest, entries = _store_state_digest(home)
     marker = _copy_state_marker(home, marker_root=marker_root)
     baseline: dict[str, Any] | None = None
@@ -373,8 +374,8 @@ def _require_unwritten_copy(home: Path, *, marker_root: Path | None = None) -> d
     if baseline is not None and baseline.get("digest") != digest:
         raise RuntimeError(
             f"corpus home {home} has already been written since it was measured "
-            f"(recorded {baseline.get('digest')}, found {digest}); recall reinforces what it "
-            "serves, so measure a fresh copy instead"
+            f"(recorded {baseline.get('digest')}, found {digest}); a changed copy is "
+            "refused, so measure a fresh copy instead"
         )
     recorded = baseline is None
     if recorded:
@@ -1124,6 +1125,8 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
     """One coverage pass over a corpus-copy home: the baseline's seeded probe
     plan, each probe's funnel measurement on the live daemon, the per-family
     breakdowns and the verdicts."""
+    from mnemoseed_local.eval.realcorpus_recall import neutral_app
+
     _require_directory(home)
     _require_copy_home(home)
     # Only the two log files; the coordination lock is never removed here.
@@ -1139,7 +1142,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
     )
     rng = random.Random(seed)
     settle = _SettleLog()
-    with _home_scope(home), SweepRig(home) as rig:
+    with _home_scope(home), SweepRig(home, app_factory=neutral_app.create) as rig:
         config = _live_hybrid_config(rig)
         contract = _instrument_contract(config)
         store = cast(LanceDbEmbeddedStore, rig.state.stores.vector)
@@ -1175,6 +1178,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
             "candidate_window": "HybridConfig.vector_top_k (the hybrid vector track's ann width)",
             "window": windows["window"],
             "window_source": windows["window_source"],
+            "decay_clock": "snapshot",
             "relaxed_window": "profile-only filter at the same depth multipliers",
             "gate_facts": "ScoreReader target facts read before recall; live retriever explicit filter",
             "config_source": "live retriever and assembler config",
