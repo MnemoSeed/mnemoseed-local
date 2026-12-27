@@ -209,9 +209,9 @@ def _sparse_row_norms(values: numpy.ndarray, row_lengths: numpy.ndarray) -> nump
     squares = values * values
     starts = numpy.zeros(len(row_lengths), dtype=numpy.int64)
     numpy.cumsum(row_lengths[:-1], out=starts[1:])
-    safe = numpy.clip(starts, 0, len(squares) - 1)
-    sums = numpy.add.reduceat(squares, safe)
-    sums[row_lengths == 0] = 0.0
+    nonempty = row_lengths > 0
+    sums = numpy.zeros(len(row_lengths), dtype=squares.dtype)
+    sums[nonempty] = numpy.add.reduceat(squares, starts[nonempty])
     norms = numpy.sqrt(sums).astype(numpy.float32)
     norms[norms == 0.0] = 1.0
     return norms  # type: ignore[no-any-return]

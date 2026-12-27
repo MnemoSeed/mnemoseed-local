@@ -1,6 +1,6 @@
 """Face-internal sparse CSR lexical candidate union in the vector read path.
 
-S5 of PRD-593 (#577): the sparse lexical arm ranks the full dynamic-gated
+The sparse lexical arm ranks the full dynamic-gated
 admission set from the face's in-memory CSR view of the stored sparse vectors,
 takes its own deduplicated candidate window, and unions it with the dense
 candidate window before fusion and truncation. The union is always on, fusion
@@ -35,6 +35,7 @@ from mnemoseed_local.storage.score_store import ScoreStore, ScoreUpdate
 from mnemoseed_local.storage.vector_face import (
     FaceRow,
     VectorFace,
+    _sparse_row_norms,
     fusion_weights,
 )
 from mnemoseed_local.util.process_memory import process_commit_mb
@@ -154,7 +155,75 @@ def _dense_plus_lifted(stack: _Stack, *, dense_rows: int = 70) -> None:
     stack.select()
 
 
-# --------------------------------------------------- lexical union (#577)
+def _sparse_row_norms_for(rows: list[list[float]]) -> numpy.ndarray:
+    values = numpy.asarray([value for row in rows for value in row], dtype=numpy.float32)
+    row_lengths = numpy.asarray([len(row) for row in rows], dtype=numpy.int64)
+    return _sparse_row_norms(values, row_lengths)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [[3.0, 4.0], []],
+        [[], [], [3.0, 4.0], [], [0.0, 0.0], [], [6.0, 8.0], [1.0], [], []],
+        [[], [], []],
+        [[], [3.0, 4.0], [], []],
+    ],
+)
+def test_sparse_row_norms_handles_empty_and_zero_rows_with_sparse_page(
+    rows: list[list[float]],
+) -> None:
+    norms = _sparse_row_norms_for(rows)
+    assert norms.dtype == numpy.float32
+    expected: list[float] = []
+    for row in rows:
+        norm = float(numpy.linalg.norm(row)) if row else 0.0
+        expected.append(norm if norm > 0.0 else 1.0)
+    numpy.testing.assert_allclose(norms, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_sparse_page_union_prefers_exact_over_partial_at_top_k(
+    stack: _Stack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    query = SparseVector((1, 2), (3.0, 4.0))
+    partial_sparse = SparseVector((1, 2), (3.0, 3.0))
+    entries: list[tuple[str, float, str, SparseVector | None]] = [
+        (f"a{index:02d}", 0.88, f"filler body {index:02d}", query) for index in range(23)
+    ]
+    entries.extend(
+        [
+            ("exact", 0.6, "unique exact identifier", query),
+            ("partial", 0.6, "unique partial identifier", partial_sparse),
+            ("z", 0.05, "unrelated body", None),
+        ]
+    )
+    stack.write_many(entries)
+    stack.select()
+    hits24 = stack.search(top_k=24, sparse=query)
+    hits25 = stack.search(top_k=25, sparse=query)
+    ids24 = _ids(hits24)
+    ids25 = _ids(hits25)
+    assert "exact" in ids24
+    assert "partial" not in ids24
+    assert ids24 == ids25[:24]
+    exact_index = ids25.index("exact")
+    partial_index = ids25.index("partial")
+    assert exact_index < partial_index
+    assert hits25[exact_index].similarity > hits25[partial_index].similarity
+    monkeypatch.setattr(driver_module, "_SPARSE_FACE_PAGE", 25)
+    paged = stack.reopen()
+    for expected, actual in (
+        (hits24, paged.search(top_k=24, sparse=query)),
+        (hits25, paged.search(top_k=25, sparse=query)),
+    ):
+        assert _ids(actual) == _ids(expected)
+        assert [hit.similarity for hit in actual] == pytest.approx(
+            [hit.similarity for hit in expected], rel=1e-6, abs=1e-6
+        )
+
+
+# --------------------------------------------------- lexical union
 
 
 def test_exact_identifier_outside_the_dense_window_is_recalled_by_the_lexical_path(
