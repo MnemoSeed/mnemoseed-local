@@ -184,6 +184,14 @@ def _cue_stage(state: Any) -> CueStage:
     return CueStage(surface="mnemoseed_local.retrieve.cues.extract_cues", extract=extract_cues)
 
 
+def _live_explicit_filter(state: Any) -> ChunkFilter | None:
+    """The live retriever's explicit recall surface filter when the state exposes
+    the factory, else None for the plain profile filter."""
+    retriever = getattr(getattr(state, "memory", None), "retriever", None)
+    factory = getattr(retriever, "explicit_filter", None)
+    return cast(ChunkFilter, factory(_PROFILE_ID)) if callable(factory) else None
+
+
 # ---------------------------------------------------------------- instrumentation
 
 
@@ -198,7 +206,7 @@ def _stage_timings(rig: SweepRig, query: str, cue: Callable[[str], Any]) -> dict
     """One pass over the recall stages, each timed in isolation on the live
     state (the searches consume the timed embed's own embedding)."""
     state = rig.state
-    store_filter = ChunkFilter(profile_id=_PROFILE_ID)
+    store_filter = _live_explicit_filter(state) or ChunkFilter(profile_id=_PROFILE_ID)
     search = state.stores.vector.search
     timings: dict[str, float] = {}
     timings["cue_extract"], _ = _timed(lambda: cue(query))
