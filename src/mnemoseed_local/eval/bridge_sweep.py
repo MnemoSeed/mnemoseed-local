@@ -43,6 +43,7 @@ from mnemoseed_local.eval.recall_harness import (
     release_daemon_log_handler,
     rig_client,
 )
+from mnemoseed_local.storage import migrate
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.factory import SCORE_DB_NAME
 from mnemoseed_local.storage.ports import ChunkFilter, Page
@@ -107,19 +108,28 @@ def _boot_tolerated_entries() -> frozenset[str]:
 
 
 def _score_tolerated_entries() -> frozenset[str]:
-    """Score-store files a current-format home may carry; tolerated, not required."""
+    """The score store and the SQLite sidecars of the meta, graph, isolated and
+    score stores; tolerated, not required."""
     return frozenset(
         {SCORE_DB_NAME}
         | {f"{store}{suffix}" for store in _SQLITE_STORE_ENTRIES for suffix in _SQLITE_SIDECAR_SUFFIXES}
     )
 
 
+def _migration_tolerated_entries() -> frozenset[str]:
+    """The pre-migration snapshot directory a migrated home may keep at its root;
+    tolerated as a directory, not required."""
+    return frozenset({migrate.SNAPSHOT_DIR_NAME})
+
+
 def _require_manifest_entries(home: Path, *, label: str) -> None:
     """Classify a copied home's entries against the expected and tolerated sets."""
-    present = {entry.name for entry in home.iterdir()}
-    tolerated = _boot_tolerated_entries() | _score_tolerated_entries()
-    unexpected = present - _EXPECTED_HOME_ENTRIES - tolerated
-    missing = _EXPECTED_HOME_ENTRIES - present
+    entries = {entry.name: entry for entry in home.iterdir()}
+    migration = _migration_tolerated_entries()
+    tolerated = _boot_tolerated_entries() | _score_tolerated_entries() | migration
+    unexpected = set(entries) - _EXPECTED_HOME_ENTRIES - tolerated
+    unexpected |= {name for name in migration if name in entries and not entries[name].is_dir()}
+    missing = _EXPECTED_HOME_ENTRIES - set(entries)
     if unexpected or missing:
         raise RuntimeError(
             f"{label} home {home} does not match the copy manifest: missing={missing} unexpected={unexpected}"
