@@ -184,3 +184,11 @@ owner decision or split into its own issue.
   green.
 - Tests asserting the old exact entry set must be updated in the same slice; grep for
   `_BOOT_ARTIFACTS`, `_require_manifest_root`, `_EXPECTED_HOME_ENTRIES`.
+
+## 增量注记（delta note）
+
+> 状态：本设计保持冻结（frozen）；以下为后续增量说明，不改写上文。
+
+- 共享的 legacy eval home 清单守卫（`bridge_sweep._require_manifest_entries`，由 corpus/sweep/coverage 及经 corpus_baseline 调用同一守卫的 `corpus_latency_profile`、`latency_drilldown` 使用）现在按目录类型容忍迁移后 home 根目录保留的真实 `migration-snapshot/`（名称取自产品常量 `storage.migrate.SNAPSHOT_DIR_NAME`）：仅当它是目录时接受；同名普通文件与 `migration-snapshot.bak`、`migration-snapshot-wal`、`migration-snapshot.tmp` 等近似名仍判为 `unexpected`。
+- 同一守卫容忍 `scores.db` 以及 `meta.db`、`graph.db`、`isolated.db`、`scores.db` 的 SQLite sidecar 文件（`-wal`、`-shm`、`-journal`）；容忍集合保持封闭。
+- 上文行号钉死为 `4d5638f` 或本批时的历史坐标；后续变更以当前源码与测试为准。

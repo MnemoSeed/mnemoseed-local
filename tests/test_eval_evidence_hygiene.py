@@ -8,6 +8,7 @@ or incomplete ones, and the default names follow daemon_state at call time.
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import pytest
 from mnemoseed_local import daemon_state
 from mnemoseed_local.eval import bridge_sweep, corpus_baseline
 from mnemoseed_local.eval.corpus_latency_profile import _clean_boot_artifacts
+from mnemoseed_local.storage import migrate
 
 _MANIFEST_CHECKS: tuple[Callable[[Path], None], ...] = (
     corpus_baseline._require_manifest_root,
@@ -51,6 +53,13 @@ def _booted_copy(root: Path) -> Path:
     return home
 
 
+def _symlink_or_skip(target: Path, link: Path, *, target_is_directory: bool) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=target_is_directory)
+    except OSError as error:
+        pytest.skip(f"symlink creation unavailable on this host: {error}")
+
+
 def test_default_cleaner_leaves_secrets_intact(tmp_path: Path) -> None:
     home = tmp_path / "corpus"
     home.mkdir()
@@ -82,10 +91,11 @@ def test_sweep_manifest_check_accepts_a_booted_copy(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
-def test_manifest_check_accepts_a_migrated_home_with_score_store_sidecars(
+def test_manifest_check_accepts_a_migrated_home_with_snapshot_and_score_store_sidecars(
     check: Callable[[Path], None], tmp_path: Path
 ) -> None:
     home = _booted_copy(tmp_path)
+    (home / migrate.SNAPSHOT_DIR_NAME).mkdir()
     for name in (
         "scores.db",
         "meta.db-wal",
@@ -100,6 +110,83 @@ def test_manifest_check_accepts_a_migrated_home_with_score_store_sidecars(
         "scores.db-journal",
     ):
         (home / name).write_bytes(b"state")
+
+    check(home)
+
+
+@pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
+def test_manifest_check_accepts_the_migration_snapshot_directory(
+    check: Callable[[Path], None], tmp_path: Path
+) -> None:
+    home = _booted_copy(tmp_path)
+    (home / migrate.SNAPSHOT_DIR_NAME).mkdir()
+
+    check(home)
+
+
+@pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
+@pytest.mark.parametrize(
+    ("name", "is_dir"),
+    (
+        ("migration-snapshot.bak", True),
+        ("migration-snapshot-wal", True),
+        ("migration-snapshot.tmp", True),
+        ("migration-snapshot.bak", False),
+        ("migration-snapshot-wal", False),
+        ("migration-snapshot.tmp", False),
+    ),
+)
+def test_manifest_check_rejects_an_undeclared_migration_snapshot_variant(
+    check: Callable[[Path], None], name: str, is_dir: bool, tmp_path: Path
+) -> None:
+    home = _booted_copy(tmp_path)
+    if is_dir:
+        (home / name).mkdir()
+    else:
+        (home / name).write_bytes(b"state")
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        check(home)
+
+
+@pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
+def test_manifest_check_rejects_a_migration_snapshot_file(
+    check: Callable[[Path], None], tmp_path: Path
+) -> None:
+    home = _booted_copy(tmp_path)
+    (home / migrate.SNAPSHOT_DIR_NAME).write_bytes(b"state")
+
+    with pytest.raises(RuntimeError, match=f"unexpected=.*{migrate.SNAPSHOT_DIR_NAME}"):
+        check(home)
+
+
+@pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
+def test_manifest_check_rejects_a_broken_migration_snapshot_symlink(
+    check: Callable[[Path], None], tmp_path: Path
+) -> None:
+    home = _booted_copy(tmp_path)
+    _symlink_or_skip(
+        tmp_path / "missing-snapshot-target",
+        home / migrate.SNAPSHOT_DIR_NAME,
+        target_is_directory=True,
+    )
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        check(home)
+
+
+@pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
+def test_manifest_check_accepts_a_migration_snapshot_symlink_to_a_directory(
+    check: Callable[[Path], None], tmp_path: Path
+) -> None:
+    home = _booted_copy(tmp_path)
+    target = tmp_path / "snapshot-target"
+    target.mkdir()
+    _symlink_or_skip(
+        target,
+        home / migrate.SNAPSHOT_DIR_NAME,
+        target_is_directory=True,
+    )
 
     check(home)
 
@@ -165,6 +252,21 @@ def test_score_tolerated_entries_are_closed() -> None:
     )
 
 
+def test_migration_tolerated_entries_are_closed() -> None:
+    """Only the product's snapshot directory name is tolerated."""
+    assert bridge_sweep._migration_tolerated_entries() == frozenset({"migration-snapshot"})
+
+
+def test_migration_tolerated_entries_follow_the_product_constant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tolerated directory name derives from storage.migrate at call time
+    rather than restating the product constant as a literal."""
+    monkeypatch.setattr(migrate, "SNAPSHOT_DIR_NAME", "patched-snapshot")
+
+    assert bridge_sweep._migration_tolerated_entries() == frozenset({"patched-snapshot"})
+
+
 def test_transient_boot_files_are_pinned() -> None:
     """The transient tuple is pinned by order and contents: the set comparison
     above would absorb a name that another literal already covers."""
@@ -204,9 +306,25 @@ def test_manifest_check_still_rejects_a_foreign_entry(
 
 
 @pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
-def test_manifest_check_rejects_a_missing_store_entry(check: Callable[[Path], None], tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("name", "is_dir"),
+    (
+        ("chunks.lance", False),
+        ("meta.db", False),
+        ("graph.db", False),
+        ("isolated.db", False),
+        ("models", True),
+    ),
+)
+def test_manifest_check_rejects_a_missing_home_entry(
+    check: Callable[[Path], None], name: str, is_dir: bool, tmp_path: Path
+) -> None:
     home = _booted_copy(tmp_path)
-    (home / "meta.db").unlink()
+    target = home / name
+    if is_dir:
+        shutil.rmtree(target)
+    else:
+        target.unlink()
 
     with pytest.raises(RuntimeError, match="missing"):
         check(home)
