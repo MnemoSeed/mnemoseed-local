@@ -11,7 +11,7 @@ unexplained remainder.
 
 Measurement mutates the medium it measures: the retriever and assembler legs run
 against the copy's real stores, and the reinforcement and served-ledger legs
-write to them exactly as the route does. The copy is disposable; neither port
+write to them the rows the route writes. The copy is disposable; neither port
 7788 nor the installed runtime is ever touched.
 
 The probe population is the stage profile's: the same seeded stratified plan
@@ -95,10 +95,13 @@ _DISCLOSURES: tuple[str, ...] = (
     "/memory/recall and the staged replica both reinforce what they serve and append served "
     "rows on the copy, so decay weights, last_reinforced stamps and the consumption ledger "
     "drift while the drilldown runs.",
-    "the wire and the staged retriever leg profile the explicit recall surface "
-    "(``RecallSurface.EXPLICIT``); the assembler, reinforcement and ledger legs use the "
+    "the wire, the staged retriever leg and the staged reinforcement leg profile the explicit "
+    "recall surface (``RecallSurface.EXPLICIT``); the assembler and ledger legs use the "
     "service's own collaborators. Only the wire sample carries the HTTP round trip and the "
     "response parse.",
+    "the route hands its reinforcement dispatch the recall-time chunk stamps; the staged "
+    "reinforcement leg calls the same dispatch without stamps, so the background worker "
+    "re-reads each served chunk instead of taking the recall-time stamp.",
     "residual is a subtraction (wire minus the five staged calls): it carries the payload "
     "build, the serve-id mint, transport and request parsing, and turns negative when the "
     "staged calls run dearer than the route that contains them.",

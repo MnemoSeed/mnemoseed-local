@@ -9,7 +9,7 @@
 - **产品定位**：本地单用户记忆引擎 MVP——本地模型驱动（默认 ollama，可切换任意 OpenAI-compatible 端点），捕捉宿主对话、本地巩固、新鲜检索，逐步评估记忆使用体感。
 - **独立路线**：不回流 main（mnemoseed/ 主仓）；主仓与本仓按同一设计哲学并行演化，不允许"本仓为主、主仓跟随"。
 - **裁掉（MVP 不做）**：console（静态 + 后端）、账号体系（localhost 隐式信任）、多 profile、PG 驱动组、云端（含 BYOK，推迟至 Phase B 之后）、一切用户管理、provider registry、产品营销平面、**任何形式的平台 budget 上限**。
-- **保留核心**：记忆管线五阶段原则（capture → consolidate（dream）→ decay → retrieve → provenance/审计）、mark-consolidated（合并后的 raw chunk 标记退出搜索面但不删除）、全盘按产品红线守护。
+- **保留核心**：记忆管线五阶段原则（capture → consolidate（dream）→ decay → retrieve → provenance/审计）、mark-consolidated（合并后的 raw chunk 标记后退出主动召回面、在显式召回面仍可被召回，且不删除）、全盘按产品红线守护。
 
 ## 2. 核心用户体验
 

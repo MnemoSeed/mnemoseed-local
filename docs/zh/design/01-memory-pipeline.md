@@ -25,7 +25,7 @@ flowchart LR
 ```
 
 - **capture → dream**：每 turn 的 S 重要性累入 profile 的 ScorePool，池达门槛（floor+idle）或最老 pending chunk 达硬期限即触发 dream（触发与调度的完整机制见 02 §调度；本篇只讲积分池的入池与 drain 语义）。
-- **capture → retrieve**：verbatim chunk 在合并前**即可被检索**（Freshness Guard 探测 `consolidated=false`）；dream 合并后 chunk 打 `consolidated=true`，主动召回面与 Freshness 探针不再主动取回，原文保留为证据链且仍可在显式召回面被召回（PRD-593 D2）——freshness/降权语义一律指针到 03 §Freshness Guard 与 §4.1。
+- **capture → retrieve**：verbatim chunk 在合并前**即可被检索**（Freshness Guard 探测 `consolidated=false`）；dream 合并后 chunk 打 `consolidated=true`，主动召回面与 Freshness 探针不再主动取回，原文保留为证据链且仍可在显式召回面被召回（PRD-593 D2）——freshness/降权语义一律指针到 03 §Freshness Guard 与 §4 第 1 条。
 - **capture → decay**：chunk 与 graph 节点同受衰减治理（λ 分层见 03 §衰减）；捕获侧近重复命中即回弹（Hebbian 编码时强化，见 §1.4）。
 - **capture → 06**：会话起始回放、中段 auto-recall、消费证据守卫的注入面全部消费 capture 落库的 chunk 与 session 结构（06 负责）。
 - **capture → 07**：capture 写出的 provenance 与审计记录是 durability 与审计面的事实源（07 负责）。
