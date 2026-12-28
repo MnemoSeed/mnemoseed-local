@@ -22,6 +22,7 @@ ANSWERER_NAME = "mnemoseed-qa-answerer"
 ANSWERER_VERSION = "1"
 ANSWERER_SOURCE = "mnemoseed_local.eval.benchmarks.qa_prompts (Mode Q answerer)"
 
+# Transcribed from xiaowu0162/LongMemEval main; no pinned upstream commit is recorded.
 # Exact templates from xiaowu0162/LongMemEval src/evaluation/evaluate_qa.py get_anscheck_prompt.
 LONGMEMEVAL_OFFICIAL_TEMPLATES: dict[str, str] = {
     "default": (

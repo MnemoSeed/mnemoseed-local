@@ -146,18 +146,19 @@ def _is_token_count(value: object) -> TypeGuard[int]:
 
 PER_MESSAGE_OVERHEAD_TOKENS = 16
 PROMPT_OVERHEAD_TOKENS = 16
+# Preflight assumption for generated answers; the per-call pre-charge bounds
+# the actual judge prompt before spending.
 COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN = 4
 
 
-def text_token_upper_bound(text: str) -> int:
-    """Upper bound for prompt tokens: UTF-8 bytes plus fixed overhead.
+def completion_utf8_bytes_reserve(max_tokens: int) -> int:
+    """Preflight UTF-8 byte reserve for an answer later embedded in a judge prompt.
 
-    The bound assumes tokenizer tokens never exceed the UTF-8 byte length of
-    their text and that the provider honors max_tokens for completions; the
-    runtime post-call guard fails closed if a provider reports usage beyond the
-    reserved worst case.
+    Assumes each completion token decodes to at most
+    COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN UTF-8 bytes; a larger token text can
+    exceed this estimate, and the per-call guard still fails closed.
     """
-    return max(1, len(text.encode("utf-8")) + PROMPT_OVERHEAD_TOKENS)
+    return max_tokens * COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN
 
 
 def prompt_token_upper_bound(messages: Sequence[Mapping[str, str]]) -> int:

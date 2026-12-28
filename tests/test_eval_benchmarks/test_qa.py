@@ -1006,10 +1006,17 @@ def test_qa_official_prompt_templates_per_type_abstention_and_parse(tmp_path: Pa
 
 def test_qa_budget_prompt_upper_bound_cjk_and_code() -> None:
     cjk = "汉字测试" * 25
-    assert qa_llm.text_token_upper_bound(cjk) >= len(cjk.encode("utf-8")) + qa_llm.PROMPT_OVERHEAD_TOKENS
     ascii_prompt = "a" * 400
-    assert qa_llm.text_token_upper_bound(ascii_prompt) >= len(ascii_prompt.encode("utf-8"))
-    assert qa_llm.text_token_upper_bound(ascii_prompt) > len(ascii_prompt) // 4
+    assert (
+        qa_llm.prompt_token_upper_bound([{"role": "user", "content": cjk}])
+        >= len(cjk.encode("utf-8")) + qa_llm.PROMPT_OVERHEAD_TOKENS
+    )
+    assert qa_llm.prompt_token_upper_bound([{"role": "user", "content": ascii_prompt}]) >= len(
+        ascii_prompt.encode("utf-8")
+    )
+    assert qa_llm.prompt_token_upper_bound([{"role": "user", "content": ascii_prompt}]) > (
+        len(ascii_prompt) // 4
+    )
     code = "def f(x):\n    return {'k': [1, 2, 3]}  # 注释\n"
     messages = [
         {"role": "system", "content": "system"},
@@ -1026,6 +1033,8 @@ def test_qa_budget_prompt_upper_bound_cjk_and_code() -> None:
     )
     assert qa_llm.prompt_token_upper_bound(messages) >= expected_bytes
     assert qa_llm.prompt_token_upper_bound(messages) > sum(len(m["content"]) for m in messages) // 4
+    assert qa_llm.completion_utf8_bytes_reserve(10) == (10 * qa_llm.COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN)
+    assert qa_llm.completion_utf8_bytes_reserve(10) >= 10
 
 
 def test_qa_preflight_cjk_budget_uses_byte_upper_bound(
@@ -1071,19 +1080,16 @@ def test_qa_preflight_cjk_budget_uses_byte_upper_bound(
     new_answerer_input = qa_llm.prompt_token_upper_bound(
         qa_prompts.build_answerer_messages(cjk_question, chunk_text)
     )
-    new_judge_input = (
-        qa_llm.prompt_token_upper_bound(
-            qa_prompts.build_judge_messages(
-                "longmemeval",
-                "official",
-                question=cjk_question,
-                answer=cjk_answer,
-                response="",
-                question_type="single-session-user",
-            )
+    new_judge_input = qa_llm.prompt_token_upper_bound(
+        qa_prompts.build_judge_messages(
+            "longmemeval",
+            "official",
+            question=cjk_question,
+            answer=cjk_answer,
+            response="",
+            question_type="single-session-user",
         )
-        + 10 * qa_llm.COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN
-    )
+    ) + qa_llm.completion_utf8_bytes_reserve(10)
     new_cost = ((new_answerer_input + 10) + (new_judge_input + 10)) * 1.0 / 1_000_000.0
     assert legacy_cost < new_cost
     budget = (legacy_cost + new_cost) / 2.0
@@ -1359,6 +1365,33 @@ def test_qa_ingest_events_locomo_speaker_prefix_role_timestamp_and_chunks(
     assert any("Alice: alpha evidence" in text for text in contexts)
     assert any("Bob: beta reply" in text for text in contexts)
     assert qa_module.QA_DEFAULT_CATEGORIES == (1, 2, 3, 4)
+
+
+def test_qa_locomo_chunking_flags_blank_speaker_prefix(tmp_path: Path) -> None:
+    sample = make_locomo_sample(
+        "conv-blank-speaker",
+        [
+            (
+                "1:56 pm on 8 May, 2023",
+                [
+                    ("Alice", "D1:1", "alpha evidence"),
+                    ("   ", "D1:2", "unnamed line"),
+                ],
+            )
+        ],
+        [make_locomo_qa("where is alpha", ["D1:1"], category=1)],
+    )
+    run = run_qa_fake(
+        tmp_path,
+        benchmark="locomo",
+        samples=[sample],
+        top_k=10,
+        top_k_cutoffs=(10,),
+    )
+    chunking = run.result["qa_protocol"]["chunking"]
+    assert chunking["content_prefixed"] is False
+    assert chunking["content"] == "unprefixed"
+    assert run.result["qa_protocol"]["ingest"]["chunking"]["content_prefixed"] is False
 
 
 def test_qa_cutoff_context_slicing_10_20_50_200_and_wrong_verdict(tmp_path: Path) -> None:
@@ -1663,6 +1696,37 @@ def test_qa_evaluate_only_digest_refusal_every_config_dimension(
         assert client.calls == []
 
     prompt_change_evaluate()
+
+
+def test_qa_evaluate_only_verifies_digest_before_api_key_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    base = run_qa_fake(tmp_path / "predict-base", predict_only=True)
+    predictions_path = Path(base.result["predictions_path"])
+    monkeypatch.delenv(QA_KEY_ENV, raising=False)
+    mismatched = replace(
+        base.request,
+        evaluate_only=True,
+        predict_only=False,
+        predictions_path=predictions_path,
+        out_path=tmp_path / "eval-mismatch.jsonl",
+        answerer_model="other-answerer",
+        model_cache_dir=None,
+    )
+    with pytest.raises(BenchmarkError, match="digest mismatch"):
+        qa.run_qa(mismatched)
+    matching = replace(
+        base.request,
+        evaluate_only=True,
+        predict_only=False,
+        predictions_path=predictions_path,
+        out_path=tmp_path / "eval-matching.jsonl",
+        model_cache_dir=None,
+    )
+    with pytest.raises(BenchmarkError, match="not set"):
+        qa.run_qa(matching)
 
 
 def test_qa_evaluate_only_records_stored_and_regenerated_answer_digests(tmp_path: Path) -> None:

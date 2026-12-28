@@ -534,7 +534,7 @@ def _locomo_unit(sample: locomo.LocomoSample, profile_id: str) -> QaIngestUnit:
             speaker_a_seen = speaker_a_seen or is_speaker_a
             kind = "user_prompt" if is_speaker_a else "assistant_message"
             text = f"{dialog.speaker}: {dialog.text}"
-            if not text.startswith(f"{dialog.speaker}: ") or text != f"{dialog.speaker}: {dialog.text}":
+            if not dialog.speaker.strip() or dialog.speaker != dialog.speaker.strip():
                 content_ok = False
             expected_kind = "user_prompt" if is_speaker_a else "assistant_message"
             if kind != expected_kind:
@@ -1099,7 +1099,7 @@ def _plan_calls(
 ) -> tuple[float, int]:
     total = 0.0
     planned = 0
-    answer_bytes_bound = configs["answerer"].max_tokens * qa_llm.COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN
+    answer_bytes_bound = qa_llm.completion_utf8_bytes_reserve(configs["answerer"].max_tokens)
     for question in selection.questions:
         retrieval = retrievals[question.qid]
         for cutoff in cutoffs:
@@ -1552,7 +1552,6 @@ def run_qa(
         judge_identity=judge_identity,
         answerer_identity=answerer_identity,
     )
-    clients = _resolve_clients(configs, answerer_client, judge_client)
     selected_qids = [question.qid for question in selection.questions]
     sample_digest_value = journal.sample_digest(selected_qids)
     payload = _config_payload(
@@ -1580,35 +1579,36 @@ def run_qa(
     reference_protocol = REFERENCE_PROTOCOL_QA[request.benchmark]
     if request.evaluate_only:
         predictions_path = _resolve_evaluate_predictions_path(request, out_path)
-        validate_bench_output(
-            predictions_path,
-            live_home=live_home,
-            protected=(manifest_path, dataset_path, out_path),
-        )
-        predictions_doc = _load_predictions(predictions_path)
-        _verify_predictions(
-            predictions_doc,
-            expected_basis=basis,
-            expected_qids=selected_qids,
-        )
-        retrieval_identity = predictions_doc["retrieval_identity"]
-        retrievals = _retrievals_from_predictions(predictions_doc, selection)
-        ingest_record: dict[str, Any] | None = None
-        stage = "evaluate"
-        predictions_digest = str(predictions_doc["digest"])
     else:
         predictions_path = (
             Path(request.predictions_path)
             if request.predictions_path is not None
             else _default_predictions_path(out_path)
         )
-        validate_bench_output(
-            predictions_path,
-            live_home=live_home,
-            protected=(manifest_path, dataset_path, out_path),
+    validate_bench_output(
+        predictions_path,
+        live_home=live_home,
+        protected=(manifest_path, dataset_path, out_path),
+    )
+    predictions_doc: dict[str, Any] | None = None
+    if request.evaluate_only:
+        predictions_doc = _load_predictions(predictions_path)
+        _verify_predictions(
+            predictions_doc,
+            expected_basis=basis,
+            expected_qids=selected_qids,
         )
-        if predictions_path.exists() and predictions_path.stat().st_size > 0:
-            raise BenchmarkError(f"predictions file exists; pass a fresh --out: {predictions_path}")
+    elif predictions_path.exists() and predictions_path.stat().st_size > 0:
+        raise BenchmarkError(f"predictions file exists; pass a fresh --out: {predictions_path}")
+    clients = _resolve_clients(configs, answerer_client, judge_client)
+    if request.evaluate_only:
+        assert predictions_doc is not None
+        retrieval_identity = predictions_doc["retrieval_identity"]
+        retrievals = _retrievals_from_predictions(predictions_doc, selection)
+        ingest_record: dict[str, Any] | None = None
+        stage = "evaluate"
+        predictions_digest = str(predictions_doc["digest"])
+    else:
         retrieval_run = _retrieve(request, plan=plan, selection=selection, embed_override=embed_override)
         retrievals = retrieval_run.retrievals
         ingest_record = retrieval_run.ingest_record
@@ -1678,8 +1678,6 @@ def run_qa(
         predictions_path.parent.mkdir(parents=True, exist_ok=True)
         predictions_path.write_text(canonical_json(artifact) + "\n", encoding="utf-8")
         predictions_digest = str(artifact["digest"])
-    else:
-        predictions_digest = str(predictions_doc["digest"])
     result = _build_result(
         request=request,
         plan=plan,
