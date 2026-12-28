@@ -33,24 +33,29 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, TextIO
 
-from mnemoseed_local import __version__, daemon_state
+from mnemoseed_local import __version__, daemon_state, endpoint
 from mnemoseed_local.daemon.observability import RECALL_FEEDBACK_KINDS, is_iso8601
 from mnemoseed_local.mcp_gateway import instructions
 from mnemoseed_local.mcp_gateway.reliable_client import (
     DAEMON_AUTH_HINT,
     DAEMON_DISABLED_HINT,
+    DAEMON_DOWN_HINT,
     GatewayClient,
 )
 from mnemoseed_local.rest_client import (
+    DEFAULT_BASEURL,
+    DEFAULT_PROFILE_ID,
     DaemonClient,
     DaemonRestError,
     DaemonUnavailableError,
+    requested_base_url,
     resolve_client,
 )
 
@@ -272,14 +277,60 @@ _MISSING: Any = object()
 _ID_TOKEN_RE = re.compile(r'"id"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+)')
 
 
-def build_client(args: Any = None) -> DaemonClient:
+@dataclass(frozen=True)
+class _UnavailableClient:
+    """Duck-typed client for a startup whose endpoint could not be resolved.
+
+    The gateway handshake must work while the daemon is down: every request
+    fails with the down-daemon hint so tools/call reports a structured
+    ``entry_unavailable`` instead of the gateway exiting at startup.
+    """
+
+    base_url: str
+    profile_id: str
+    actor: str = ACTOR
+    reason: str = ""
+
+    def _message(self) -> str:
+        if daemon_state.is_disabled():
+            hint = DAEMON_DISABLED_HINT.format(base_url=self.base_url)
+        else:
+            hint = DAEMON_DOWN_HINT.format(base_url=self.base_url)
+        return f"{hint} ({self.reason})" if self.reason else hint
+
+    def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        del path, params
+        raise DaemonUnavailableError(self._message())
+
+    def post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        del path, body
+        raise DaemonUnavailableError(self._message())
+
+
+def _unavailable_base_url(args: Any) -> str:
+    try:
+        base_url, _ = requested_base_url(args)
+    except ValueError, OSError:
+        return DEFAULT_BASEURL
+    return base_url
+
+
+def build_client(args: Any = None) -> DaemonClient | _UnavailableClient:
     """The gateway's daemon client.
 
     Same resolution as the CLI (``--baseurl`` / config baseurl, profile from
     ``MNEMOSEED_LOCAL_PROFILE_ID`` or ``default``) but with the ``mcp`` audit
-    actor (`_VALID_ACTORS` already trusts it).
+    actor (`_VALID_ACTORS` already trusts it). An endpoint that cannot be
+    resolved yields a down-daemon client rather than a startup failure.
     """
-    return replace(resolve_client(args), actor=ACTOR)
+    try:
+        return replace(resolve_client(args), actor=ACTOR)
+    except (endpoint.StaleEndpointError, DaemonUnavailableError) as exc:
+        return _UnavailableClient(
+            base_url=_unavailable_base_url(args),
+            profile_id=os.environ.get("MNEMOSEED_LOCAL_PROFILE_ID") or DEFAULT_PROFILE_ID,
+            reason=str(exc),
+        )
 
 
 def call_tool(client: DaemonClient, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -531,7 +582,7 @@ def _force_utf8_lane(stream: TextIO, *, newline: bool) -> None:
 def serve(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
-    client: DaemonClient | None = None,
+    client: DaemonClient | _UnavailableClient | None = None,
 ) -> int:
     """Run the gateway loop until EOF (or KeyboardInterrupt); returns 0.
 

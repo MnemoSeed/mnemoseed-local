@@ -285,6 +285,25 @@ def test_off_exits_non_zero_when_the_recorded_process_reads_as_gone(home: Path, 
     assert (home / "daemon.off").exists(), "the marker is written before the lookup"
 
 
+def test_off_stale_record_keeps_manual_stop_guidance(home: Path, monkeypatch, capsys) -> None:
+    """The marker is written before resolution, so an off that cannot resolve
+    the record reports the disabled state and manual-stop guidance instead of
+    pointing back at 'on' as the remedy."""
+    _record(home, pid=4242, base_url="http://127.0.0.1:1")
+    monkeypatch.setattr("mnemoseed_local.endpoint._pid_alive", lambda pid: False)
+
+    assert main(["off"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == (
+        "error: endpoint record pid 4242 is not running; "
+        "memory service disabled; if the daemon is still running, stop it manually"
+    )
+    assert "mnemoseed-local up" not in captured.err
+    assert (home / "daemon.off").exists()
+
+
 def test_off_exits_non_zero_when_the_record_cannot_be_read(home: Path, capsys) -> None:
     """An unparseable record leaves the question open: a daemon may still be there."""
     (home / "endpoint.json").write_text("{ not a record", encoding="utf-8")
