@@ -58,3 +58,96 @@ def test_call_sites_request_fail_closed_resolution(tmp_path: Path, monkeypatch: 
 
     assert len(seen) == 3
     assert all(call["allow_missing"] is not True for call in seen), "no path may opt into a missing record"
+
+
+_STALE_RECORD = endpoint.EndpointRecord(
+    pid=2**31 - 1,
+    instance_id="gone",
+    base_url="http://127.0.0.1:8899",
+    started_at=1_700_000_000.0,
+)
+
+
+def _unwired_home(home: Path, monkeypatch: pytest.MonkeyPatch, *, stale_record: bool) -> None:
+    _config(home)
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", home)
+    monkeypatch.setattr(config_mod, "CONFIG_PATH", home / "config.toml")
+    monkeypatch.delenv("MNEMOSEED_LOCAL_BASEURL", raising=False)
+    if stale_record:
+        endpoint.write_endpoint(_STALE_RECORD)
+
+
+@pytest.mark.parametrize(
+    "stale_record", [pytest.param(True, id="stale-record"), pytest.param(False, id="no-record")]
+)
+def test_cmd_status_with_an_unwired_endpoint_prints_an_honest_error(
+    stale_record: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=stale_record)
+    assert cli.main(["status"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "mnemoseed-local up" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cmd_status_with_the_disabled_marker_points_at_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=True)
+    (tmp_path / "daemon.off").write_text("", encoding="utf-8")
+    assert cli.main(["status"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "mnemoseed-local on" in captured.err
+    assert "mnemoseed-local up" not in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cmd_status_with_a_corrupt_endpoint_prints_an_honest_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=False)
+    (tmp_path / "endpoint.json").write_text("{not-json", encoding="utf-8")
+    assert cli.main(["status"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "not readable JSON" in captured.err
+    assert "mnemoseed-local up" in captured.err
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("override", ["arg", "env"])
+def test_cmd_status_with_a_baseurl_override_and_disabled_marker_points_at_on(
+    override: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    _unwired_home(tmp_path, monkeypatch, stale_record=False)
+    (tmp_path / "daemon.off").write_text("", encoding="utf-8")
+    url = f"http://{LOOPBACK_HOST}:{unused_loopback_port()}"
+    argv = ["status"]
+    if override == "arg":
+        argv += ["--baseurl", url]
+    else:
+        monkeypatch.setenv("MNEMOSEED_LOCAL_BASEURL", url)
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "mnemoseed-local on" in captured.err
+    assert "mnemoseed-local up" not in captured.err
+    assert "Traceback" not in captured.err

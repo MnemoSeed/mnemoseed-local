@@ -63,7 +63,11 @@ from mnemoseed_local.hosts.install import (
     uninstall_command,
 )
 from mnemoseed_local.mcp_gateway import instructions
-from mnemoseed_local.mcp_gateway.reliable_client import DAEMON_AUTH_HINT, DAEMON_DOWN_HINT
+from mnemoseed_local.mcp_gateway.reliable_client import (
+    DAEMON_AUTH_HINT,
+    DAEMON_DISABLED_HINT,
+    DAEMON_DOWN_HINT,
+)
 from mnemoseed_local.rest_client import DaemonClient, DaemonRestError, DaemonUnavailableError
 from mnemoseed_local.util.tombstones import format_tombstones
 
@@ -515,7 +519,7 @@ def cmd_off(args: argparse.Namespace) -> int:
                 print(_OFF_NO_DAEMON_LINE)
             return 0
         except Exception as exc:
-            return _client_error(exc)
+            return _client_error(exc, stopping=True)
         probe = _probe_client(client)
         if not is_disabled():
             # ``on`` may have acquired the transition lock after off wrote
@@ -1105,8 +1109,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     from mnemoseed_local.storage.score_coverage import gap_sentence, measured_coverage
 
-    client = resolve_client(args)
     try:
+        client = resolve_client(args)
         health = client.get("/healthz")
         config = client.get("/api/v1/config")["config"]
     except Exception as exc:
@@ -2985,19 +2989,31 @@ def _emit_json(payload: Any) -> int:
     return 0
 
 
-def _client_error(exc: Exception) -> int:
+def _client_error(exc: Exception, *, stopping: bool = False) -> int:
     """One honest failure line. A refused credential names its real causes
     instead of being reported as a connectivity problem; a down daemon carries
-    the start command instead of a bare connection refusal."""
+    the start command instead of a bare connection refusal; a stop request
+    names the disabled state and manual-stop guidance."""
     if isinstance(exc, DaemonRestError) and exc.status == _HTTP_UNAUTHORIZED:
         print(f"error: {DAEMON_AUTH_HINT}", file=sys.stderr)
         return 1
+    from mnemoseed_local.daemon_state import is_disabled
+
+    disabled = is_disabled()
     if isinstance(exc, DaemonUnavailableError):
         base_url = getattr(exc, "base_url", "the daemon")
-        print(f"error: {DAEMON_DOWN_HINT.format(base_url=base_url)} ({exc})", file=sys.stderr)
+        hint = DAEMON_DISABLED_HINT if disabled else DAEMON_DOWN_HINT
+        print(f"error: {hint.format(base_url=base_url)} ({exc})", file=sys.stderr)
         return 1
     if isinstance(exc, endpoint.StaleEndpointError):
-        print(f"error: {exc}; {DAEMON_DOWN_HINT.format(base_url='the daemon')}", file=sys.stderr)
+        if stopping:
+            print(
+                f"error: {exc}; memory service disabled; if the daemon is still running, stop it manually",
+                file=sys.stderr,
+            )
+            return 1
+        hint = DAEMON_DISABLED_HINT if disabled else DAEMON_DOWN_HINT
+        print(f"error: {exc}; {hint.format(base_url='the daemon')}", file=sys.stderr)
         return 1
     print(f"error: {exc}", file=sys.stderr)
     return 1
