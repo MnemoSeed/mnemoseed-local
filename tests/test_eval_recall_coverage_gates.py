@@ -232,7 +232,19 @@ class _Client:
 
 def _wire_memory(entries: list[str], *, dropped_count: int = 0) -> dict[str, Any]:
     return {
-        "entries": [{"kind": "chunk", "id": chunk_id, "score": 0.7, "text": "text"} for chunk_id in entries],
+        "entries": [
+            {
+                "kind": "chunk",
+                "id": chunk_id,
+                "score": 0.7,
+                "text": "text",
+                "truncated": False,
+                "original_tokens": 10,
+                "delivered_tokens": 10,
+                "tokens": 10,
+            }
+            for chunk_id in entries
+        ],
         "dropped_count": dropped_count,
         "budget_tokens": 800,
         "tokens_used": 100,
