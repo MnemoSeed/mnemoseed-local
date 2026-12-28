@@ -149,7 +149,7 @@ flowchart LR
 **S7 注记（S2 后现状，未改行为）**：
 
 - **T1 `session_recent` 无衰减地板（既有行为）**：`/session/recent` 的会话尾部读取直接经 `list_chunks(ChunkFilter(profile_id))` 按 `ingested_at` 倒序取 chunk，不带 `min_decay`、也不带 `consolidated` 过滤；S7 若要求主动面一致克制，需另行评估。
-- **ACTIVE hybrid 路径现仅供测试/诊断**：S2 之后产品 wire（`MemoryService.recall`/`explain`）恒传 `RecallSurface.EXPLICIT`，`HybridRetriever` 的默认 ACTIVE surface（0.4 地板 + 救援带 + `consolidated=False`）在 `src/` 中已无产品调用方，只由测试与诊断夹具直接驱动；S7 评估主动面或清理旧路径时以此为基线。
+- **ACTIVE hybrid 路径现仅供测试**：S2 之后产品 wire（`MemoryService.recall`/`explain`）恒传 `RecallSurface.EXPLICIT`，`HybridRetriever` 的默认 ACTIVE surface（0.4 地板 + 救援带 + `consolidated=False`）在 `src/` 中已无产品调用方，只由测试直接驱动；S7 评估主动面或清理旧路径时以此为基线。
 
 ### 3.6 索引残迹
 
