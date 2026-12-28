@@ -87,9 +87,7 @@ from typing import Any, cast
 from mnemoseed_local import daemon_state
 from mnemoseed_local.eval.bridge_harness import _MODEL_ARTIFACTS
 from mnemoseed_local.eval.bridge_sweep import (
-    _EXPECTED_HOME_ENTRIES,
     SweepRig,
-    _boot_tolerated_entries,
     _config_toml,
 )
 from mnemoseed_local.eval.corpus_baseline import (
@@ -110,6 +108,7 @@ from mnemoseed_local.eval.corpus_baseline import (
     _recall,
     _recency_cuts,
     _require_copy_home,
+    _require_manifest_root,
     _served_chunks,
     _stage_models,
 )
@@ -309,26 +308,6 @@ def _require_directory(home: Path) -> None:
         raise RuntimeError(f"corpus home {home} is not a directory")
 
 
-def _require_copy_root(home: Path) -> None:
-    """Require the copied store set, tolerating the score store and SQLite sidecars
-    a current-format home carries."""
-    present = {entry.name for entry in home.iterdir()}
-    sidecars = {
-        f"{store}{suffix}"
-        for store in ("meta.db", "isolated.db", "scores.db", "graph.db")
-        for suffix in ("-wal", "-shm", "-journal")
-    }
-    tolerated = set(_boot_tolerated_entries()) | {"scores.db"} | sidecars
-    unexpected = present - set(_EXPECTED_HOME_ENTRIES) - tolerated
-    missing = set(_EXPECTED_HOME_ENTRIES) - present
-    if unexpected or missing:
-        raise RuntimeError(
-            f"corpus home {home} does not match the copy manifest: missing={missing} unexpected={unexpected}"
-        )
-    if not (home / "models" / "bge-m3").is_dir():
-        raise RuntimeError(f"corpus home {home} carries no embedder cache under models/bge-m3")
-
-
 def _copy_state_marker(home: Path, *, marker_root: Path | None = None) -> Path:
     """The fingerprint baseline file for one copy home, keyed by its resolved
     path so two copies never share a baseline."""
@@ -379,7 +358,7 @@ def _require_unwritten_copy(home: Path, *, marker_root: Path | None = None) -> d
         )
     recorded = baseline is None
     if recorded:
-        _require_copy_root(home)
+        _require_manifest_root(home)
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(
             json.dumps({"home": str(home), "digest": digest, "entries": entries}, indent=2),
@@ -1134,7 +1113,7 @@ def run_coverage(home: Path, *, seed: int = 20261127) -> dict[str, Any]:
         home, names=(daemon_state.DAEMON_LOG_NAME, daemon_state.DAEMON_LOG_ARCHIVE_NAME)
     )
     copy_state = _require_unwritten_copy(home)
-    _require_copy_root(home)
+    _require_manifest_root(home)
     staging = _staging_record(home, _stage_models(home))
     (home / "config.toml").write_text(
         _config_toml(home, f"http://{_LOOPBACK_HOST}:{_spare_loopback_port()}"),

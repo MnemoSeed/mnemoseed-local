@@ -126,7 +126,7 @@ def test_run_coverage_neutral_decay_end_to_end(tmp_path: Path, monkeypatch: pyte
         patch.setattr(coverage, "_stage_models", lambda *_args, **_kwargs: {})
         patch.setattr(coverage, "default_temp_root", lambda *_args, **_kwargs: tmp_path)
         patch.setattr(bridge_sweep, "stage_model_cache", lambda *_args, **_kwargs: None)
-        patch.setattr(coverage, "_require_copy_root", lambda *_args, **_kwargs: None)
+        patch.setattr(coverage, "_require_manifest_root", lambda *_args, **_kwargs: None)
         patch.setattr(coverage, "_config_toml", _config_with_base_url)
         for index, clock in enumerate(clocks):
             home = fresh_copy(source, tmp_path / f"run-{index}")

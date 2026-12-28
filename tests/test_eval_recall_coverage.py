@@ -1106,11 +1106,11 @@ def test_copy_root_tolerates_the_score_store_and_sqlite_sidecars(tmp_path: Path)
     )
     for name in names:
         (home / name).write_bytes(b"state")
-    coverage._require_copy_root(home)
+    coverage._require_manifest_root(home)
 
     (home / "foreign.db").write_bytes(b"foreign")
     with pytest.raises(RuntimeError, match="does not match the copy manifest"):
-        coverage._require_copy_root(home)
+        coverage._require_manifest_root(home)
 
 
 def test_copy_root_refuses_a_missing_store(tmp_path: Path) -> None:
@@ -1119,7 +1119,7 @@ def test_copy_root_refuses_a_missing_store(tmp_path: Path) -> None:
     for name in ("chunks.lance", "meta.db", "isolated.db", "scores.db"):
         (home / name).write_bytes(b"state")
     with pytest.raises(RuntimeError, match=r"missing=\{.*'graph\.db'"):
-        coverage._require_copy_root(home)
+        coverage._require_manifest_root(home)
 
 
 def test_copy_state_marker_is_keyed_by_the_home_path(tmp_path: Path) -> None:
