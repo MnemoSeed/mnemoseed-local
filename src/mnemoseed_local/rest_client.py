@@ -43,6 +43,8 @@ def credential_headers(credential: str) -> dict[str, str]:
 #: The local MVP's single profile at the application boundary.
 DEFAULT_PROFILE_ID = "default"
 
+DEFAULT_BASEURL = "http://localhost:7788"
+
 REQUEST_TIMEOUT_SECONDS = 30.0
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -157,6 +159,25 @@ def client_for(
     )
 
 
+def requested_base_url(args: Any) -> tuple[str, bool]:
+    """The requested daemon base URL and whether it overrides endpoint verification.
+
+    Base URL order: ``--baseurl``, then ``MNEMOSEED_LOCAL_BASEURL``, then the
+    config baseurl. The first two are explicit overrides that skip instance
+    verification; the config baseurl is verified.
+    """
+    from mnemoseed_local.config import ConfigError, load_config
+
+    try:
+        config_base = load_config().baseurl
+    except ConfigError:
+        config_base = DEFAULT_BASEURL
+    arg_base = _arg_baseurl(args)
+    env_base = (os.environ.get("MNEMOSEED_LOCAL_BASEURL") or "").strip().rstrip("/") or None
+    override = arg_base is not None or env_base is not None
+    return (arg_base or env_base or config_base.rstrip("/")), override
+
+
 def resolve_client(args: Any, *, require_session: bool = False) -> DaemonClient:
     """Build a client from the CLI args + config.
 
@@ -164,19 +185,8 @@ def resolve_client(args: Any, *, require_session: bool = False) -> DaemonClient:
     config baseurl. The first two skip instance verification with a warning;
     the config baseurl is verified before any credential is attached.
     """
-    from mnemoseed_local.config import ConfigError, load_config
-
-    try:
-        config_base = load_config().baseurl
-    except ConfigError:
-        config_base = "http://localhost:7788"
-    arg_base = _arg_baseurl(args)
-    env_base = (os.environ.get("MNEMOSEED_LOCAL_BASEURL") or "").strip().rstrip("/") or None
-    override = arg_base is not None or env_base is not None
-    base_url = endpoint.resolve(
-        arg_base or env_base or config_base.rstrip("/"),
-        override=override,
-    )
+    requested, override = requested_base_url(args)
+    base_url = endpoint.resolve(requested, override=override)
     profile_id = os.environ.get("MNEMOSEED_LOCAL_PROFILE_ID") or DEFAULT_PROFILE_ID
     if require_session and not profile_id:
         raise DaemonUnavailableError("no profile selected: set MNEMOSEED_LOCAL_PROFILE_ID")

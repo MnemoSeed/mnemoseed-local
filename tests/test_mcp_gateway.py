@@ -9,13 +9,16 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from mnemoseed_local import __version__, cli
+from mnemoseed_local import __version__, cli, endpoint
+from mnemoseed_local import config as config_mod
 from mnemoseed_local.mcp_gateway import server
 from mnemoseed_local.mcp_gateway.reliable_client import DAEMON_AUTH_HINT
 from mnemoseed_local.rest_client import DaemonRestError, DaemonUnavailableError
@@ -646,6 +649,168 @@ def test_build_client_marks_actor_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     client = server.build_client()
     assert client.actor == "mcp"
     assert client.profile_id
+
+
+_DEAD_PID = 2**31 - 1
+
+
+def _unwired_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stale_record: bool) -> None:
+    """A config home whose daemon endpoint cannot resolve: a record naming a
+    dead pid, or no record at all."""
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config_mod, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.delenv("MNEMOSEED_LOCAL_BASEURL", raising=False)
+    monkeypatch.delenv("MNEMOSEED_LOCAL_PROFILE_ID", raising=False)
+    (tmp_path / "config.toml").write_text(
+        'preset = "embedded"\nbaseurl = "http://127.0.0.1:8899"\n', encoding="utf-8"
+    )
+    if stale_record:
+        endpoint.write_endpoint(
+            endpoint.EndpointRecord(
+                pid=_DEAD_PID,
+                instance_id="gone",
+                base_url="http://127.0.0.1:8899",
+                started_at=1_700_000_000.0,
+            )
+        )
+
+
+_UNWIRED_HOMES = [
+    pytest.param(True, id="stale-record"),
+    pytest.param(False, id="no-record"),
+]
+
+
+@pytest.mark.parametrize("stale_record", _UNWIRED_HOMES)
+def test_build_client_with_unresolvable_endpoint_returns_a_down_client(
+    stale_record: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=stale_record)
+    client = server.build_client()
+    assert client.actor == "mcp"
+    assert client.profile_id == "default"
+    assert client.base_url == "http://127.0.0.1:8899"
+    with pytest.raises(DaemonUnavailableError) as excinfo:
+        client.post("/memory/recall", {"query": "x"})
+    message = str(excinfo.value)
+    assert "mnemoseed-local up" in message
+    assert "endpoint" in message
+    with pytest.raises(DaemonUnavailableError) as got:
+        client.get("/healthz")
+    assert "mnemoseed-local up" in str(got.value)
+
+
+def _mcp_cli_roundtrip(monkeypatch: pytest.MonkeyPatch) -> tuple[int, list[dict[str, Any]]]:
+    lines = [
+        _request(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}}),
+        _request(2, "tools/list"),
+        _request(3, "tools/call", {"name": "recall", "arguments": {"query": "x"}}),
+    ]
+    stdin = io.StringIO("".join(line + "\n" for line in lines))
+    stdout = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    code = cli.main(["mcp"])
+    return code, [json.loads(raw) for raw in stdout.getvalue().splitlines() if raw.strip()]
+
+
+def _assert_unavailable_handshake(code: int, responses: list[dict[str, Any]]) -> None:
+    assert code == 0
+    assert [response["id"] for response in responses] == [1, 2, 3]
+    assert responses[0]["result"]["serverInfo"]["name"] == "mnemoseed-local"
+    assert len(responses[1]["result"]["tools"]) == len(server.TOOLS)
+    failure = responses[2]["result"]
+    assert failure["isError"] is True
+    assert failure["entry_failure"]["kind"] == "entry_unavailable"
+    assert "mnemoseed-local up" in failure["content"][0]["text"]
+
+
+def _write_stale_record(tmp_path: Path, kind: str) -> None:
+    if kind == "corrupt-json":
+        (tmp_path / "endpoint.json").write_text("{not-json", encoding="utf-8")
+        return
+    if kind == "not-a-record":
+        (tmp_path / "endpoint.json").write_text("{}", encoding="utf-8")
+        return
+    from _ports import LOOPBACK_HOST, unused_loopback_port
+
+    endpoint.write_endpoint(
+        endpoint.EndpointRecord(
+            pid=os.getpid(),
+            instance_id="nothing-serves-this",
+            base_url=f"http://{LOOPBACK_HOST}:{unused_loopback_port()}",
+            started_at=1_700_000_000.0,
+        )
+    )
+
+
+@pytest.mark.parametrize("stale_record", _UNWIRED_HOMES)
+def test_cli_mcp_serves_the_handshake_and_reports_calls_unavailable(
+    stale_record: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=stale_record)
+    code, responses = _mcp_cli_roundtrip(monkeypatch)
+    _assert_unavailable_handshake(code, responses)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param("corrupt-json", id="corrupt-json"),
+        pytest.param("not-a-record", id="not-a-record"),
+        pytest.param("verification-failure", id="verification-failure"),
+    ],
+)
+def test_cli_mcp_serves_the_handshake_when_the_record_fails_beyond_liveness(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=False)
+    _write_stale_record(tmp_path, kind)
+    code, responses = _mcp_cli_roundtrip(monkeypatch)
+    _assert_unavailable_handshake(code, responses)
+
+
+def test_cli_mcp_survives_a_plain_stale_endpoint_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=False)
+
+    def _mismatch(requested: str, **kwargs: Any) -> str:
+        raise endpoint.StaleEndpointError(
+            "endpoint instance mismatch at http://127.0.0.1:8899/healthz: record 'a', served 'b'"
+        )
+
+    monkeypatch.setattr(endpoint, "resolve", _mismatch)
+    code, responses = _mcp_cli_roundtrip(monkeypatch)
+    _assert_unavailable_handshake(code, responses)
+    assert "instance mismatch" in responses[2]["result"]["content"][0]["text"]
+
+
+def test_build_client_unavailable_honours_the_profile_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=True)
+    monkeypatch.setenv("MNEMOSEED_LOCAL_PROFILE_ID", "work")
+    client = server.build_client()
+    assert client.profile_id == "work"
+
+
+def test_gateway_call_with_the_disabled_marker_points_at_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unwired_home(tmp_path, monkeypatch, stale_record=True)
+    (tmp_path / "daemon.off").write_text("", encoding="utf-8")
+    stdin = io.StringIO(_request(1, "tools/call", {"name": "recall", "arguments": {"query": "x"}}) + "\n")
+    stdout = io.StringIO()
+    code = server.serve(stdin=stdin, stdout=stdout)
+    assert code == 0
+    responses = [json.loads(raw) for raw in stdout.getvalue().splitlines() if raw.strip()]
+    failure = responses[0]["result"]
+    assert failure["isError"] is True
+    assert failure["entry_failure"]["kind"] == "entry_unavailable"
+    text = failure["content"][0]["text"]
+    assert "mnemoseed-local on" in text
+    assert "mnemoseed-local up" not in text
 
 
 # ---------------------------------------------------------------- CLI wiring
