@@ -107,3 +107,17 @@ def test_stage_notes_name_the_explicit_recall_surface() -> None:
     assert "explicit" in notes["wire"].lower()
     assert "explicit" in notes["retriever_only"].lower()
     assert "explicit" in notes["record_hits_only"].lower()
+
+
+def test_explicit_surface_disclosure_names_the_staged_reinforcement_leg() -> None:
+    disclosed = [text for text in drill._DISCLOSURES if "RecallSurface.EXPLICIT" in text]
+
+    assert len(disclosed) == 1
+    assert "staged retriever" in disclosed[0]
+    assert "staged reinforcement" in disclosed[0]
+
+
+def test_disclosure_states_the_staged_reinforcement_dispatch_omits_recall_time_stamps() -> None:
+    disclosed = [text for text in drill._DISCLOSURES if "staged reinforcement" in text and "stamps" in text]
+
+    assert disclosed, "the staged reinforcement leg's missing recall-time stamps must be disclosed"
