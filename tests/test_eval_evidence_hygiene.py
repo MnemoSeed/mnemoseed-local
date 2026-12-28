@@ -81,6 +81,52 @@ def test_sweep_manifest_check_accepts_a_booted_copy(tmp_path: Path) -> None:
     bridge_sweep._require_manifest_root(_booted_copy(tmp_path))
 
 
+@pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
+def test_manifest_check_accepts_a_migrated_home_with_score_store_sidecars(
+    check: Callable[[Path], None], tmp_path: Path
+) -> None:
+    home = _booted_copy(tmp_path)
+    for name in (
+        "scores.db",
+        "meta.db-wal",
+        "meta.db-shm",
+        "graph.db-wal",
+        "graph.db-shm",
+        "graph.db-journal",
+        "isolated.db-wal",
+        "isolated.db-shm",
+        "scores.db-wal",
+        "scores.db-shm",
+        "scores.db-journal",
+    ):
+        (home / name).write_bytes(b"state")
+
+    check(home)
+
+
+@pytest.mark.parametrize("check", _MANIFEST_CHECKS, ids=_MANIFEST_CHECK_IDS)
+@pytest.mark.parametrize(
+    "name",
+    (
+        "scores.db.bak",
+        "scores.db-wal.tmp",
+        "foreign.db-wal",
+        "foreign.db-shm",
+        "chunks.lance-wal",
+        "models-journal",
+    ),
+)
+def test_manifest_check_rejects_an_undeclared_score_store_artifact(
+    check: Callable[[Path], None], name: str, tmp_path: Path
+) -> None:
+    home = _booted_copy(tmp_path)
+    (home / "scores.db").write_bytes(b"state")
+    (home / name).write_bytes(b"state")
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        check(home)
+
+
 def test_boot_tolerated_entries_are_closed() -> None:
     """The tolerated set is exactly the four boot-written entries plus the three
     transient files: a wider set would let contamination through the check."""
@@ -93,6 +139,28 @@ def test_boot_tolerated_entries_are_closed() -> None:
             "daemon.log",
             "daemon.log.1",
             "daemon.coordination.lock",
+        }
+    )
+
+
+def test_score_tolerated_entries_are_closed() -> None:
+    """The score-store tolerated set is the score store plus the three SQLite
+    sidecars of each store file: a wider set would let contamination through."""
+    assert bridge_sweep._score_tolerated_entries() == frozenset(
+        {
+            "scores.db",
+            "meta.db-wal",
+            "meta.db-shm",
+            "meta.db-journal",
+            "graph.db-wal",
+            "graph.db-shm",
+            "graph.db-journal",
+            "isolated.db-wal",
+            "isolated.db-shm",
+            "isolated.db-journal",
+            "scores.db-wal",
+            "scores.db-shm",
+            "scores.db-journal",
         }
     )
 

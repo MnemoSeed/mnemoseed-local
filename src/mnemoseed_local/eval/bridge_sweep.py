@@ -44,6 +44,7 @@ from mnemoseed_local.eval.recall_harness import (
     rig_client,
 )
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
+from mnemoseed_local.storage.factory import SCORE_DB_NAME
 from mnemoseed_local.storage.ports import ChunkFilter, Page
 
 #: The pinned query sample. kind: paraphrase | disjoint | exact.
@@ -94,6 +95,10 @@ class QueryRecord:
     zero_sparse_signature: bool | None  # disjoint probes only
 
 
+_SQLITE_STORE_ENTRIES: tuple[str, ...] = ("meta.db", "graph.db", "isolated.db", SCORE_DB_NAME)
+_SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
+
+
 def _boot_tolerated_entries() -> frozenset[str]:
     """Entries a daemon boot may add to a copied home; tolerated, not required."""
     return frozenset(
@@ -101,10 +106,19 @@ def _boot_tolerated_entries() -> frozenset[str]:
     )
 
 
+def _score_tolerated_entries() -> frozenset[str]:
+    """Score-store files a current-format home may carry; tolerated, not required."""
+    return frozenset(
+        {SCORE_DB_NAME}
+        | {f"{store}{suffix}" for store in _SQLITE_STORE_ENTRIES for suffix in _SQLITE_SIDECAR_SUFFIXES}
+    )
+
+
 def _require_manifest_entries(home: Path, *, label: str) -> None:
     """Classify a copied home's entries against the expected and tolerated sets."""
     present = {entry.name for entry in home.iterdir()}
-    unexpected = present - _EXPECTED_HOME_ENTRIES - _boot_tolerated_entries()
+    tolerated = _boot_tolerated_entries() | _score_tolerated_entries()
+    unexpected = present - _EXPECTED_HOME_ENTRIES - tolerated
     missing = _EXPECTED_HOME_ENTRIES - present
     if unexpected or missing:
         raise RuntimeError(
