@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from enum import StrEnum
@@ -695,7 +695,12 @@ class Assembler:
         )
 
     def _profile_chunk_count(self, vector_store: VectorStore, profile_id: str) -> int:
-        page = vector_store.list_chunks(ChunkFilter(profile_id=profile_id), Page(offset=0, limit=1))
+        chunk_filter = ChunkFilter(profile_id=profile_id)
+        candidate = getattr(vector_store, "count_chunks", None)
+        counter: Callable[[ChunkFilter], int] | None = candidate if callable(candidate) else None
+        if counter is not None:
+            return counter(chunk_filter)
+        page = vector_store.list_chunks(chunk_filter, Page(offset=0, limit=1))
         return page.total
 
     @staticmethod
