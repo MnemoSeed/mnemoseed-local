@@ -313,6 +313,7 @@ _dedup_lookahead_exhausted_count = 0
 _dedup_failure_count = 0
 _dedup_shortfall_count = 0
 _dedup_exhausted_warned = False
+_dedup_shortfall_warned = False
 _sparse_union_failure_count = 0
 _sparse_union_added_count = 0
 
@@ -1943,7 +1944,7 @@ class LanceDbEmbeddedStore:
         on_duplicate: Callable[[Any, str], None] | None = None,
     ) -> _UniqueWalk:
         global _dedup_collapsed_count, _dedup_lookahead_exhausted_count
-        global _dedup_exhausted_warned, _dedup_shortfall_count
+        global _dedup_exhausted_warned, _dedup_shortfall_count, _dedup_shortfall_warned
         if not ordered:
             return _UniqueWalk([], {})
         cap = (
@@ -1970,11 +1971,19 @@ class LanceDbEmbeddedStore:
                 missing = [chunk_id for chunk_id in batch_ids if chunk_id not in texts]
                 if missing:
                     _dedup_shortfall_count += 1
-                    logger.warning(
-                        "content dedup projection missed %d of %d rows; keeping them unique",
-                        len(missing),
-                        len(batch_ids),
-                    )
+                    if not _dedup_shortfall_warned:
+                        _dedup_shortfall_warned = True
+                        logger.warning(
+                            "content dedup projection missed %d of %d rows; keeping them unique",
+                            len(missing),
+                            len(batch_ids),
+                        )
+                    else:
+                        logger.debug(
+                            "content dedup projection missed %d of %d rows; keeping them unique",
+                            len(missing),
+                            len(batch_ids),
+                        )
             for entry in batch:
                 row = entry[0]
                 scanned += 1
