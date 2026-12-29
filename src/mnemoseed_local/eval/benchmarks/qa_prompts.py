@@ -22,8 +22,8 @@ ANSWERER_NAME = "mnemoseed-qa-answerer"
 ANSWERER_VERSION = "1"
 ANSWERER_SOURCE = "mnemoseed_local.eval.benchmarks.qa_prompts (Mode Q answerer)"
 
-# Transcribed from xiaowu0162/LongMemEval main; no pinned upstream commit is recorded.
-# Exact templates from xiaowu0162/LongMemEval src/evaluation/evaluate_qa.py get_anscheck_prompt.
+# Transcribed from xiaowu0162/LongMemEval main (no pinned upstream commit) at
+# src/evaluation/evaluate_qa.py get_anscheck_prompt.
 LONGMEMEVAL_OFFICIAL_TEMPLATES: dict[str, str] = {
     "default": (
         "I will give you a question, a correct answer, and a response from a model. Please answer yes "
@@ -70,7 +70,8 @@ LONGMEMEVAL_OFFICIAL_TEMPLATES: dict[str, str] = {
 LONGMEMEVAL_OFFICIAL_NAME = "longmemeval-official-yesno"
 LONGMEMEVAL_OFFICIAL_VERSION = "official-evaluate_qa@get_anscheck_prompt"
 LONGMEMEVAL_OFFICIAL_SOURCE = (
-    "xiaowu0162/LongMemEval src/evaluation/evaluate_qa.py get_anscheck_prompt (exact template)"
+    "xiaowu0162/LongMemEval src/evaluation/evaluate_qa.py get_anscheck_prompt "
+    "(transcribed from main; commit not pinned)"
 )
 _OFFICIAL_TASK_KEYS = {
     "single-session-user": "default",
