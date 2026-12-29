@@ -367,6 +367,7 @@ def test_the_row_address_cache_follows_a_rewritten_chunk(stack: _Stack) -> None:
 def test_a_projection_shortfall_is_counted_logged_and_keeps_the_row_unique(
     stack: _Stack, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    monkeypatch.setattr(driver_module, "_dedup_shortfall_warned", False)
     stack.write("d0", 0.9, text="same body")
     stack.write("d1", 0.8, text="same body")
     stack.write("u0", 0.7, text="unique body")
@@ -389,6 +390,39 @@ def test_a_projection_shortfall_is_counted_logged_and_keeps_the_row_unique(
     assert _ids(hits) == ["d0", "d1"]
     assert driver_module.dedup_shortfalls() == before + 1
     assert any("projection missed 1 of 3 rows" in record.message for record in caplog.records)
+
+
+def test_a_projection_shortfall_warns_once_and_logs_later_reads_at_debug(
+    stack: _Stack, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(driver_module, "_dedup_shortfall_warned", False)
+    stack.write("d0", 0.9, text="same body")
+    stack.write("d1", 0.8, text="same body")
+    stack.write("u0", 0.7, text="unique body")
+    stack.select()
+    stack.search(top_k=2)
+
+    real = LanceDbEmbeddedStore._row_ids
+
+    def stale(self: LanceDbEmbeddedStore) -> dict[str, int]:
+        mapping = dict(real(self))
+        mapping["d1"] = mapping["d0"]
+        return mapping
+
+    monkeypatch.setattr(LanceDbEmbeddedStore, "_row_ids", stale)
+    before = driver_module.dedup_shortfalls()
+
+    with caplog.at_level("DEBUG", logger="mnemoseed_local.storage.drivers.lancedb_embedded"):
+        first = stack.search(top_k=2)
+        second = stack.search(top_k=2)
+
+    assert _ids(first) == _ids(second) == ["d0", "d1"]
+    assert driver_module.dedup_shortfalls() == before + 2
+    missed = [record for record in caplog.records if "content dedup projection missed" in record.message]
+    warnings = [record for record in missed if record.levelname == "WARNING"]
+    debugs = [record for record in missed if record.levelname == "DEBUG"]
+    assert len(warnings) == 1
+    assert len(debugs) == 1
 
 
 def test_a_text_less_row_stays_a_unique_candidate(stack: _Stack) -> None:
