@@ -112,6 +112,14 @@ class CueStage:
 
 
 @dataclass(frozen=True)
+class ExplicitFilterStage:
+    """The store filter the profile's searches use, plus the surface it came from."""
+
+    surface: str
+    store_filter: ChunkFilter
+
+
+@dataclass(frozen=True)
 class ProbeProfile:
     """One probe's per-stage and derived latency samples."""
 
@@ -184,12 +192,32 @@ def _cue_stage(state: Any) -> CueStage:
     return CueStage(surface="mnemoseed_local.retrieve.cues.extract_cues", extract=extract_cues)
 
 
-def _live_explicit_filter(state: Any) -> ChunkFilter | None:
-    """The live retriever's explicit recall surface filter when the state exposes
-    the factory, else None for the plain profile filter."""
-    retriever = getattr(getattr(state, "memory", None), "retriever", None)
+def _explicit_filter_stage(state: Any) -> ExplicitFilterStage:
+    """The explicit recall store filter the route's searches use, resolved from
+    the live retriever's factory; a plain profile filter is only a disclosed
+    fallback, and a memory service without a retriever is an error."""
+    memory = getattr(state, "memory", None)
+    if memory is None:
+        return ExplicitFilterStage(
+            surface="fallback: plain ChunkFilter(profile_id) (daemon state exposes no memory)",
+            store_filter=ChunkFilter(profile_id=_PROFILE_ID),
+        )
+    retriever = getattr(memory, "retriever", None)
+    if retriever is None:
+        raise RuntimeError(
+            "daemon state exposes memory without a retriever; "
+            "cannot resolve the explicit recall filter surface"
+        )
     factory = getattr(retriever, "explicit_filter", None)
-    return cast(ChunkFilter, factory(_PROFILE_ID)) if callable(factory) else None
+    if callable(factory):
+        return ExplicitFilterStage(
+            surface="daemon state retriever explicit_filter (.explicit_filter)",
+            store_filter=cast(ChunkFilter, factory(_PROFILE_ID)),
+        )
+    return ExplicitFilterStage(
+        surface="fallback: plain ChunkFilter(profile_id) (retriever exposes no callable explicit_filter)",
+        store_filter=ChunkFilter(profile_id=_PROFILE_ID),
+    )
 
 
 # ---------------------------------------------------------------- instrumentation
@@ -202,11 +230,18 @@ def _timed(call: Callable[[], Any]) -> tuple[float, Any]:
     return (time.perf_counter() - start) * 1000.0, value
 
 
-def _stage_timings(rig: SweepRig, query: str, cue: Callable[[str], Any]) -> dict[str, float]:
+def _stage_timings(
+    rig: SweepRig,
+    query: str,
+    cue: Callable[[str], Any],
+    *,
+    explicit_filter: ExplicitFilterStage | None = None,
+) -> dict[str, float]:
     """One pass over the recall stages, each timed in isolation on the live
     state (the searches consume the timed embed's own embedding)."""
     state = rig.state
-    store_filter = _live_explicit_filter(state) or ChunkFilter(profile_id=_PROFILE_ID)
+    stage = explicit_filter if explicit_filter is not None else _explicit_filter_stage(state)
+    store_filter = stage.store_filter
     search = state.stores.vector.search
     timings: dict[str, float] = {}
     timings["cue_extract"], _ = _timed(lambda: cue(query))
@@ -236,13 +271,14 @@ def _profile_probe(
     *,
     repeats: int,
     cold: dict[str, float],
+    explicit_filter: ExplicitFilterStage,
 ) -> ProbeProfile:
     """One probe: the warmup passes over every stage, then the measured
     repeats (the run's first warmup pass fills ``cold``)."""
     stage_samples: dict[str, list[float]] = {stage: [] for stage in _STAGES}
     derived_samples: dict[str, list[float]] = {name: [] for name in _DERIVED}
     for index in range(_WARMUP_PASSES + repeats):
-        timings = _stage_timings(rig, probe.query, cue)
+        timings = _stage_timings(rig, probe.query, cue, explicit_filter=explicit_filter)
         if index < _WARMUP_PASSES:
             for stage, value in timings.items():
                 cold.setdefault(stage, value)
@@ -384,8 +420,17 @@ def run_profile(home: Path, *, seed: int = _SEED) -> dict[str, Any]:
         cuts = _recency_cuts(epochs)
         plan = _plan_probes(chunks, rng, cuts, probes=_PROBES)
         cue = _cue_stage(state)
+        explicit_filter = _explicit_filter_stage(state)
         profiles = [
-            _profile_probe(rig, probe, cue.extract, repeats=_REPEATS, cold=cold) for probe in plan.probes
+            _profile_probe(
+                rig,
+                probe,
+                cue.extract,
+                repeats=_REPEATS,
+                cold=cold,
+                explicit_filter=explicit_filter,
+            )
+            for probe in plan.probes
         ]
         runtime = _runtime_profile(state)
     stages = {stage: _latency_stats(_stage_samples(profiles, stage)) for stage in _STAGES}
@@ -407,6 +452,7 @@ def run_profile(home: Path, *, seed: int = _SEED) -> dict[str, Any]:
         "boot_artifacts_removed": cleaned,
         "onnxruntime": runtime,
         "cue_surface": cue.surface,
+        "explicit_filter_surface": explicit_filter.surface,
         "cold_start": dict(cold),
         "stages": stages,
         "derived": derived,
@@ -462,6 +508,7 @@ def _render_markdown(record: Mapping[str, Any]) -> str:
     append(f"- dimension: {runtime['dimension']}")
     append(f"- max_length: {runtime['max_length']}")
     append(f"- cue surface: {record['cue_surface']}")
+    append(f"- explicit filter surface: {record['explicit_filter_surface']}")
     append("")
     append("## Cold start (first call per stage, excluded from the statistics)")
     append("")
