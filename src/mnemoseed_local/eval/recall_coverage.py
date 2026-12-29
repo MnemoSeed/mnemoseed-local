@@ -115,6 +115,7 @@ from mnemoseed_local.eval.corpus_baseline import (
 from mnemoseed_local.eval.corpus_latency_profile import _clean_boot_artifacts
 from mnemoseed_local.eval.realcorpus_recall.corpus import default_temp_root
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun, _sha256_file
+from mnemoseed_local.eval.realcorpus_recall.replay import validate_truncation_entries
 from mnemoseed_local.eval.recall_harness import _LOOPBACK_HOST, _spare_loopback_port
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 from mnemoseed_local.retrieve.hybrid import HybridConfig
@@ -296,6 +297,9 @@ class FunnelResult:
     relaxed_depths: tuple[DepthMeasurement, ...] = ()
     relaxed_first_depth: str | None = None
     relaxed_present_at_window: bool = False
+    truncated_entries: int = 0
+    truncated_ratio: float = 0.0
+    hit_truncated: bool = False
 
 
 # ---------------------------------------------------------------- home
@@ -752,6 +756,18 @@ def _require_gate_counters(memory: Mapping[str, Any]) -> None:
     _require_evidence(memory, _GATE_COUNTERS, "wire recall")
 
 
+def _validated_entries(memory: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    """Every delivered entry after truncation wire validation; a malformed
+    entry refuses the wire rather than feeding the record."""
+    raw_entries = memory.get("entries")
+    if not isinstance(raw_entries, Sequence) or isinstance(raw_entries, (str, bytes)):
+        raise RuntimeError("wire recall entries is not a list")
+    try:
+        return validate_truncation_entries(raw_entries)
+    except ValueError as exc:
+        raise RuntimeError(f"wire recall entries invalid: {exc}") from exc
+
+
 def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
     """One probe's wire recall plus its source's fate at every measured window."""
     source_id = probe.source_chunk_id
@@ -762,10 +778,11 @@ def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
     assembler = _live_assembler_config(rig)
     gate = _target_gate_facts(rig, live_config, probe, source_id)
     memory = _recall(rig, probe.query)
-    served = _served_chunks(memory)
     coverage = dict(memory["coverage"])
     _require_coverage_counters(coverage)
     _require_gate_counters(memory)
+    entries = _validated_entries(memory)
+    served = _served_chunks(memory)
     settled = settle.settle(rig)
     window = _probe_window(live_config)
     store = cast(LanceDbEmbeddedStore, rig.state.stores.vector)
@@ -782,6 +799,13 @@ def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
     cap_full_at_end = _cap_full_at_end(served_entries, top_k)
     first_depth = next((measure.label for measure in depths if measure.present), None)
     relaxed_first_depth = next((measure.label for measure in relaxed_depths if measure.present), None)
+    truncated_entries = sum(1 for entry in entries if entry["truncated"])
+    truncated_ratio = truncated_entries / len(entries) if entries else 0.0
+    hit_entry = next(
+        (entry for entry in entries if entry.get("kind") == "chunk" and str(entry.get("id")) == source_id),
+        None,
+    )
+    hit_truncated = bool(hit_entry["truncated"]) if hit_entry is not None else False
     above_floor = _above_floor(source_score, live_config.min_similarity)
     fate, reason = _classify_fate(
         served_rank=served_rank,
@@ -838,6 +862,9 @@ def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
         relaxed_depths=relaxed_depths,
         relaxed_first_depth=relaxed_first_depth,
         relaxed_present_at_window=relaxed_depths[0].present,
+        truncated_entries=truncated_entries,
+        truncated_ratio=truncated_ratio,
+        hit_truncated=hit_truncated,
     )
 
 
@@ -973,6 +1000,9 @@ def _family_metrics(family: str, results: Sequence[FunnelResult]) -> dict[str, A
     fates = Counter(result.fate for result in results)
     ranks = Counter(result.served_rank for result in results if result.served_rank is not None)
     served_in_window = _served_in_window(results)
+    served_entries = sum(result.served_entries for result in results)
+    truncated_entries = sum(result.truncated_entries for result in results)
+    truncated_probes = sum(1 for result in results if result.truncated_entries > 0)
     losses = {fate: fates.get(fate, 0) for fate in _LOSS_FATES}
     dominant: str | None = None
     if any(losses.values()):
@@ -987,6 +1017,12 @@ def _family_metrics(family: str, results: Sequence[FunnelResult]) -> dict[str, A
         "hit_rate_at_8": _hit_rate(served_in_window, total),
         "median_served_count": _median([float(result.served_count) for result in results]),
         "median_tokens_used": _median([float(result.tokens_used) for result in results]),
+        "served_entries": served_entries,
+        "truncated_entries": truncated_entries,
+        "truncated_probes": truncated_probes,
+        "truncated_ratio": _percentage(truncated_entries, served_entries),
+        "truncated_probe_ratio": _percentage(truncated_probes, total),
+        "truncated_hits": sum(1 for result in results if result.hit_truncated),
         "ann_depth_curve": _depth_curve(results),
         "ann_depth_recovery": _depth_recovery(results),
         "gate_relaxed": _gate_relaxed_metrics(results),
@@ -1013,6 +1049,9 @@ def _aggregate_metrics(families: Mapping[str, Mapping[str, Any]]) -> dict[str, A
     for fate in _FATES:
         fates[fate] = sum(int(families[family]["fates"][fate]) for family in _SOURCE_FAMILIES)
     served_in_window = sum(int(families[family]["served_in_window"]) for family in _SOURCE_FAMILIES)
+    served_entries = sum(int(families[family]["served_entries"]) for family in _SOURCE_FAMILIES)
+    truncated_entries = sum(int(families[family]["truncated_entries"]) for family in _SOURCE_FAMILIES)
+    truncated_probes = sum(int(families[family]["truncated_probes"]) for family in _SOURCE_FAMILIES)
     losses = {fate: fates[fate] for fate in _LOSS_FATES}
     dominant: str | None = None
     if any(losses.values()):
@@ -1031,6 +1070,12 @@ def _aggregate_metrics(families: Mapping[str, Mapping[str, Any]]) -> dict[str, A
         "fate_rates": {fate: _percentage(count, probes) for fate, count in fates.items()},
         "served_in_window": served_in_window,
         "hit_rate_at_8": _hit_rate(served_in_window, probes),
+        "served_entries": served_entries,
+        "truncated_entries": truncated_entries,
+        "truncated_probes": truncated_probes,
+        "truncated_ratio": _percentage(truncated_entries, served_entries),
+        "truncated_probe_ratio": _percentage(truncated_probes, probes),
+        "truncated_hits": sum(int(families[family]["truncated_hits"]) for family in _SOURCE_FAMILIES),
         "dominant_loss": dominant,
         "dominant_loss_by_family": by_family,
         "gate_relaxed": {
@@ -1261,6 +1306,12 @@ def _render_markdown(record: Mapping[str, Any]) -> str:
         append(f"- gate-relaxed: {metrics['gate_relaxed']}")
         append(f"- source similarity: {metrics['source_similarity']}")
         append(f"- median served: {metrics['median_served_count']}")
+        append(
+            f"- truncation: entries={metrics['truncated_entries']}"
+            f" ratio={metrics['truncated_ratio']}"
+            f" probes={metrics['truncated_probes']}"
+            f" hit={metrics['truncated_hits']}"
+        )
         append(f"- verdict: dominant loss = {verdict['dominant_loss']} {verdict['loss_rates']}")
         append("")
     append("## Aggregate")

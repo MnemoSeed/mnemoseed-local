@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +40,20 @@ def parse_truncation_wire(entry: Mapping[str, Any]) -> tuple[bool, int, int]:
     if not truncated and delivered_tokens != original_tokens:
         raise ValueError("entry untruncated requires delivered_tokens == original_tokens")
     return truncated, original_tokens, delivered_tokens
+
+
+def validate_truncation_entries(entries: Sequence[Any]) -> tuple[Mapping[str, Any], ...]:
+    """Validate every delivered entry's truncation fields, refusing non-objects."""
+    validated: list[Mapping[str, Any]] = []
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"entry {index} is not an object")
+        try:
+            parse_truncation_wire(entry)
+        except ValueError as exc:
+            raise ValueError(f"entry {index}: {exc}") from exc
+        validated.append(entry)
+    return tuple(validated)
 
 
 @dataclass(frozen=True)
