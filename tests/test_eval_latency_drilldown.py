@@ -109,15 +109,27 @@ def test_stage_notes_name_the_explicit_recall_surface() -> None:
     assert "explicit" in notes["record_hits_only"].lower()
 
 
+_EXPLICIT_SURFACE_DISCLOSURE = (
+    "the wire, the staged retriever leg and the staged reinforcement leg profile the explicit "
+    "recall surface (``RecallSurface.EXPLICIT``); the assembler and ledger legs use the "
+    "service's own collaborators. Only the wire sample carries the HTTP round trip and the "
+    "response parse."
+)
+
+_STAGED_REINFORCEMENT_STAMPS_DISCLOSURE = (
+    "the route hands its reinforcement dispatch the recall-time chunk stamps; the staged "
+    "reinforcement leg calls the same dispatch without stamps, so the background worker "
+    "re-reads each served chunk instead of taking the recall-time stamp."
+)
+
+
 def test_explicit_surface_disclosure_names_the_staged_reinforcement_leg() -> None:
     disclosed = [text for text in drill._DISCLOSURES if "RecallSurface.EXPLICIT" in text]
 
-    assert len(disclosed) == 1
-    assert "staged retriever" in disclosed[0]
-    assert "staged reinforcement" in disclosed[0]
+    assert disclosed == [_EXPLICIT_SURFACE_DISCLOSURE]
 
 
 def test_disclosure_states_the_staged_reinforcement_dispatch_omits_recall_time_stamps() -> None:
     disclosed = [text for text in drill._DISCLOSURES if "staged reinforcement" in text and "stamps" in text]
 
-    assert disclosed, "the staged reinforcement leg's missing recall-time stamps must be disclosed"
+    assert disclosed == [_STAGED_REINFORCEMENT_STAMPS_DISCLOSURE]
