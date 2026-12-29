@@ -555,7 +555,7 @@ def _locomo_unit(sample: locomo.LocomoSample, profile_id: str) -> QaIngestUnit:
     chunk_size = max(observed_sizes) if observed_sizes else 0
     chunking = {
         "chunk_size": chunk_size,
-        "content": "Speaker: text" if content_ok else "unprefixed",
+        "content": "Speaker: text" if content_ok else "invalid-speaker-label",
         "role_mapping": "speaker_a->user" if role_ok and speaker_a_seen else "mismatch",
         "observed_events_per_chunk": observed_sizes,
         "content_prefixed": content_ok,
@@ -835,7 +835,7 @@ def _derive_chunking(benchmark: str, units: Sequence[QaIngestUnit]) -> dict[str,
         )
         return {
             "chunk_size": max(sorted_sizes) if sorted_sizes else 0,
-            "content": "Speaker: text" if content_ok else "unprefixed",
+            "content": "Speaker: text" if content_ok else "invalid-speaker-label",
             "role_mapping": "speaker_a->user" if role_ok else "mismatch",
             "observed_events_per_chunk": sorted_sizes,
             "content_prefixed": content_ok,
