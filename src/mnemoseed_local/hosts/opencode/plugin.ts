@@ -58,8 +58,8 @@
 // The single switch is ctx.options.enabled === false (the V2
 // { package, options } entry): setup registers nothing.
 
-import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises"
-import { readFileSync, realpathSync } from "node:fs"
+import { appendFile, copyFile, mkdir, readFile, readdir, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises"
+import { readdirSync, readFileSync, realpathSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { dirname, join, sep } from "node:path"
@@ -80,6 +80,31 @@ const CONFIG_DIR: string =
   join(homedir(), ".mnemoseed-local")
 const ENDPOINT_PATH: string = join(CONFIG_DIR, "endpoint.json")
 const STALE_ENDPOINT_MESSAGE = "mnemoseed-local: daemon endpoint is stale; no credential was sent"
+const SIGNAL_THROTTLE_MS = 60 * 1000
+const signalLastAt = new Map<string, number>()
+
+function shortError(error: unknown): string {
+  let text = ""
+  if (typeof error === "string") text = error
+  else if (error !== null && typeof error === "object") {
+    const record = error as { code?: unknown; message?: unknown }
+    const code = typeof record.code === "string" ? record.code : ""
+    const message = typeof record.message === "string" ? record.message : ""
+    text = code && message ? `${code}: ${message}` : message || code || "error"
+  } else {
+    text = String(error)
+  }
+  return text.slice(0, 200)
+}
+
+function logSignal(level: "error" | "debug", key: string, message: string): void {
+  const now = Date.now()
+  const last = signalLastAt.get(key)
+  if (last !== undefined && now - last < SIGNAL_THROTTLE_MS) return
+  signalLastAt.set(key, now)
+  if (level === "error") console.error(message)
+  else console.debug(message)
+}
 
 // The daemon's per-start endpoint record gates every bearer-carrying fetch:
 // a cheap PID pre-filter, then the unauthenticated /healthz instance id. The
@@ -116,7 +141,7 @@ async function verifyEndpoint(): Promise<string> {
 
 function effectiveBaseUrl(): Promise<string> {
   return verifyEndpoint().catch((error: unknown) => {
-    console.error(STALE_ENDPOINT_MESSAGE + ":", error)
+    logSignal("error", "endpoint-stale", `${STALE_ENDPOINT_MESSAGE}: ${shortError(error)}`)
     throw error
   })
 }
@@ -454,6 +479,13 @@ const OUTBOX_TAG = "hook-outbox"
 const OUTBOX_MAX_AGE_MS = 24 * 60 * 60 * 1000
 // Read-lane spool lines are dropped at flush; only capture writes are re-POSTed.
 const OUTBOX_READ_ENDPOINTS = ["/session/recent", "/session/recall-pending"]
+const OUTBOX_MUTATION_LOCK_PATH = join(DATA_DIR, "hook-outbox.lock")
+const OUTBOX_CONSUMER_LEASE_PATH = join(DATA_DIR, "hook-outbox.lease")
+const OUTBOX_PENDING_DIR_PATH = join(DATA_DIR, "hook-outbox.pending")
+const OUTBOX_LOCK_WAIT_MS = 750
+const OUTBOX_LOCK_STEP_MS = 10
+const OUTBOX_BACKOFF_BASE_MS = 100
+const OUTBOX_BACKOFF_MAX_MS = 5000
 
 interface OutboxEntry {
   endpoint: string
@@ -466,10 +498,33 @@ interface OutboxEntry {
 // load; spoolFailure arms it in-process; a full flush clears it.
 let outboxPending = false
 let spoolSeq = 0
+let flushInFlight: Promise<boolean> | null = null
+let flushFailures = 0
+let flushBackoffUntil = 0
+let outageCooldownUntil = 0
 try {
-  outboxPending = readFileSync(DEBUG_LOG_PATH, "utf8").includes('"tag":"hook-outbox"')
+  outboxPending = readdirSync(OUTBOX_PENDING_DIR_PATH).some((name) => name.endsWith(".jsonl"))
 } catch {
   outboxPending = false
+}
+if (!outboxPending) {
+  try {
+    outboxPending = readFileSync(DEBUG_LOG_PATH, "utf8").includes('"tag":"hook-outbox"')
+  } catch {
+    outboxPending = false
+  }
+}
+if (outboxPending) {
+  queueMicrotask(() => {
+    void mergeDeferredOutbox()
+      .then((drained) => {
+        if (!drained) scheduleOutboxDeferredRetry()
+      })
+      .catch(() => {
+        logSignal("error", "outbox-merge-failed", "mnemoseed-local: deferred outbox merge failed")
+        scheduleOutboxDeferredRetry()
+      })
+  })
 }
 
 // ---- daemon credential (design/04 trust boundary): the daemon HTTP surface
@@ -580,20 +635,38 @@ function installMcpEntry(editor: any): void {
 }
 
 async function rotateDebugLogIfOversized(): Promise<void> {
+  let tmp: string | null = null
   try {
     const info = await stat(DEBUG_LOG_PATH)
     if (info.size <= _HOOK_DEBUG_LOG_MAX_BYTES) return
-    await rename(DEBUG_LOG_PATH, DEBUG_LOG_ARCHIVE_PATH)
+    const lines = (await readFile(DEBUG_LOG_PATH, "utf8"))
+      .split("\n")
+      .filter((line) => parseOutboxLine(line) !== null)
+    const kept: string[] = []
+    let bytes = 0
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const lineBytes = Buffer.byteLength(lines[index] + "\n", "utf8")
+      if (bytes + lineBytes > _HOOK_DEBUG_LOG_MAX_BYTES) break
+      kept.push(lines[index])
+      bytes += lineBytes
+    }
+    kept.reverse()
+    const pending = kept.length > 0 ? kept.join("\n") + "\n" : ""
+    tmp = join(dirname(DEBUG_LOG_PATH), `.hook-debug.${process.pid}.${randomUUID()}.tmp`)
+    await writeFile(tmp, pending, "utf8")
+    await copyFile(DEBUG_LOG_PATH, DEBUG_LOG_ARCHIVE_PATH)
+    await rename(tmp, DEBUG_LOG_PATH)
+    tmp = null
   } catch {
+    if (tmp !== null) {
+      try {
+        await unlink(tmp)
+      } catch {}
+    }
     // missing sink or a held handle: nothing to rotate, append proceeds
   }
 }
 
-// Serialize the sink within the process so two concurrent debug lines cannot
-// both observe the oversized file and double-rotate (the second rename would
-// clobber the archive with the freshly-truncated file). Concurrent processes
-// sharing DATA_DIR can still interleave on the stat/rename; the on-disk bound
-// itself is unaffected since the max cap is still ~2x per process rotation.
 // Fail-open by construction: a rejected link is swallowed and the next line
 // retries.
 let debugSinkChain: Promise<void> = Promise.resolve()
@@ -603,12 +676,19 @@ function debugLog(tag: string, payload: unknown): void {
   if (!DEBUG) return
   console.error(`mnemoseed-local: ${tag}:`, payload)
   const line = JSON.stringify({ ts: new Date().toISOString(), tag, payload })
-  debugSinkChain = debugSinkChain
-    .catch(() => {})
-    .then(() => mkdir(dirname(DEBUG_LOG_PATH), { recursive: true }))
-    .then(() => rotateDebugLogIfOversized())
-    .then(() => appendFile(DEBUG_LOG_PATH, line + "\n", "utf8"))
-    .catch((error: unknown) => console.debug("mnemoseed-local: debug sink failed:", error))
+  void enqueueSinkMutation(async () => {
+    try {
+      await mkdir(dirname(DEBUG_LOG_PATH), { recursive: true })
+    } catch {}
+    const lock = await claimReadySink()
+    if (lock === null) return
+    try {
+      await rotateDebugLogIfOversized()
+      await appendFile(DEBUG_LOG_PATH, line + "\n", "utf8")
+    } finally {
+      await releaseSinkLock(lock)
+    }
+  }).catch((error: unknown) => console.debug("mnemoseed-local: debug sink failed:", error))
 }
 
 function outboxLine(entry: OutboxEntry): string {
@@ -632,87 +712,427 @@ function parseOutboxLine(line: string): OutboxEntry | null {
   }
 }
 
+interface SinkLock {
+  path: string
+  token: string
+}
+
+function pidDefinitelyDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error: any) {
+    return error?.code === "ESRCH"
+  }
+}
+
+async function claimSinkLock(path: string, waitMs: number): Promise<SinkLock | null> {
+  const token = randomUUID()
+  const markerName = `${process.pid}-${token}`
+  const stage = `${path}.tmp.${token}`
+  const markerPattern = /^[1-9]\d*-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const deadline = Date.now() + Math.max(0, waitMs)
+  try {
+    await mkdir(dirname(path), { recursive: true })
+  } catch {}
+  for (;;) {
+    try {
+      await mkdir(stage)
+      await writeFile(join(stage, markerName), "")
+      await rename(stage, path)
+      return { path, token }
+    } catch {
+      try {
+        await unlink(join(stage, markerName))
+      } catch {}
+      try {
+        await rmdir(stage)
+      } catch {}
+    }
+    let markers: string[] = []
+    let listed = false
+    try {
+      markers = await readdir(path)
+      listed = true
+    } catch {}
+    if (listed && markers.length === 0) {
+      try {
+        await rmdir(path)
+      } catch {}
+    }
+    const marker = markers.find((name) => markerPattern.test(name))
+    if (marker) {
+      const ownerPid = Number(marker.slice(0, marker.indexOf("-")))
+      if (pidDefinitelyDead(ownerPid)) {
+        try {
+          await unlink(join(path, marker))
+          try {
+            await rmdir(path)
+          } catch {}
+        } catch {}
+      }
+    }
+    if (waitMs <= 0 || Date.now() >= deadline) return null
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return null
+    await delayMs(Math.min(OUTBOX_LOCK_STEP_MS, remaining))
+  }
+}
+
+async function releaseSinkLock(lock: SinkLock): Promise<void> {
+  try {
+    await unlink(join(lock.path, `${process.pid}-${lock.token}`))
+  } catch {
+    return
+  }
+  try {
+    await rmdir(lock.path)
+  } catch {}
+}
+
+function enqueueSinkMutation<T>(task: () => Promise<T>): Promise<T> {
+  const run = debugSinkChain.catch(() => {}).then(task)
+  debugSinkChain = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+async function claimReadySink(): Promise<SinkLock | null> {
+  const lock = await claimSinkLock(OUTBOX_MUTATION_LOCK_PATH, OUTBOX_LOCK_WAIT_MS)
+  if (lock === null) {
+    scheduleOutboxDeferredRetry()
+    return null
+  }
+  let drained = false
+  let failure: unknown = null
+  try {
+    drained = await drainDeferredOutbox()
+  } catch (error) {
+    failure = error
+  }
+  if (!drained) {
+    logSignal(
+      "error",
+      "outbox-drain-failed",
+      `mnemoseed-local: deferred outbox merge failed${failure ? `: ${shortError(failure)}` : ""}`,
+    )
+    await releaseSinkLock(lock)
+    scheduleOutboxDeferredRetry()
+    return null
+  }
+  return lock
+}
+
+async function drainDeferredOutbox(): Promise<boolean> {
+  let names: string[]
+  try {
+    names = (await readdir(OUTBOX_PENDING_DIR_PATH))
+      .filter((name) => name.endsWith(".jsonl"))
+      .sort()
+  } catch (error: any) {
+    return error?.code === "ENOENT"
+  }
+  for (const name of names) {
+    const path = join(OUTBOX_PENDING_DIR_PATH, name)
+    let content: string
+    try {
+      content = await readFile(path, "utf8")
+    } catch (error: any) {
+      if (error?.code === "ENOENT") continue
+      return false
+    }
+    if (content.length > 0) {
+      try {
+        await mkdir(dirname(DEBUG_LOG_PATH), { recursive: true })
+        await rotateDebugLogIfOversized()
+        await appendFile(DEBUG_LOG_PATH, content.endsWith("\n") ? content : `${content}\n`, "utf8")
+      } catch {
+        return false
+      }
+      outboxPending = true
+    }
+    try {
+      await unlink(path)
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") return false
+    }
+  }
+  return true
+}
+
+function mergeDeferredOutbox(): Promise<boolean> {
+  return enqueueSinkMutation(async () => {
+    const lock = await claimReadySink()
+    if (lock === null) return false
+    await releaseSinkLock(lock)
+    return true
+  })
+}
+
+let outboxDeferredRetryTimer: ReturnType<typeof setTimeout> | null = null
+let outboxDeferredRetryAttempt = 0
+let outboxDeferredSeq = 0
+
+function scheduleOutboxDeferredRetry(): void {
+  if (outboxDeferredRetryTimer !== null) return
+  const backoff = Math.min(
+    OUTBOX_BACKOFF_MAX_MS,
+    OUTBOX_BACKOFF_BASE_MS * 2 ** Math.min(outboxDeferredRetryAttempt, 16),
+  )
+  outboxDeferredRetryAttempt = Math.min(outboxDeferredRetryAttempt + 1, 16)
+  outboxDeferredRetryTimer = setTimeout(() => {
+    outboxDeferredRetryTimer = null
+    void mergeDeferredOutbox()
+      .then((drained) => {
+        if (drained) outboxDeferredRetryAttempt = 0
+        else scheduleOutboxDeferredRetry()
+      })
+      .catch(() => scheduleOutboxDeferredRetry())
+  }, backoff)
+}
+
+async function deferOutboxLine(line: string): Promise<void> {
+  const token = `${Date.now()}-${String(++outboxDeferredSeq).padStart(6, "0")}-${randomUUID()}`
+  const tmpPath = join(dirname(OUTBOX_PENDING_DIR_PATH), `.outbox-pending-${token}.tmp`)
+  const targetPath = join(OUTBOX_PENDING_DIR_PATH, `${token}.jsonl`)
+  await mkdir(dirname(OUTBOX_PENDING_DIR_PATH), { recursive: true })
+  await writeFile(tmpPath, line + "\n", "utf8")
+  await mkdir(OUTBOX_PENDING_DIR_PATH, { recursive: true })
+  await rename(tmpPath, targetPath)
+  outboxPending = true
+  scheduleOutboxDeferredRetry()
+}
+
+function appendOutboxLine(line: string): void {
+  void enqueueSinkMutation(async () => {
+    try {
+      await mkdir(dirname(DEBUG_LOG_PATH), { recursive: true })
+    } catch {}
+    const lock = await claimReadySink()
+    if (lock === null) {
+      await deferOutboxLine(line)
+      return
+    }
+    try {
+      await rotateDebugLogIfOversized()
+      await appendFile(DEBUG_LOG_PATH, line + "\n", "utf8")
+    } catch {
+      await deferOutboxLine(line)
+    } finally {
+      await releaseSinkLock(lock)
+    }
+  }).catch((error: unknown) => {
+    console.debug("mnemoseed-local: outbox sink failed:", shortError(error))
+    logSignal("error", "outbox-sink-failed", `mnemoseed-local: outbox sink failed: ${shortError(error)}`)
+  })
+}
+
 // Always-on warning: a failed hook POST is visible even without the debug env.
 function spoolFailure(endpoint: string, body: JsonRecord): void {
   const entry: OutboxEntry = { endpoint, body, ts: Date.now() }
   outboxPending = true
   spoolSeq++
-  console.error(`mnemoseed-local: daemon unreachable; ${endpoint} turn spooled for recovery`)
-  debugSinkChain = debugSinkChain
-    .catch(() => {})
-    .then(() => mkdir(dirname(DEBUG_LOG_PATH), { recursive: true }))
-    .then(() => rotateDebugLogIfOversized())
-    .then(() => appendFile(DEBUG_LOG_PATH, outboxLine(entry) + "\n", "utf8"))
-    .catch((error: unknown) => console.debug("mnemoseed-local: outbox sink failed:", error))
+  logSignal("error", "outbox-spooled", `mnemoseed-local: daemon unreachable; ${endpoint} turn spooled for recovery`)
+  appendOutboxLine(outboxLine(entry))
+}
+
+interface OutboxSnapshot {
+  ok: boolean
+  missing: boolean
+  lines: string[]
+}
+
+interface OutboxCommit {
+  ok: boolean
+  hasOutbox: boolean
+  wrote: boolean
+}
+
+function snapshotOutbox(): Promise<OutboxSnapshot> {
+  return enqueueSinkMutation(async () => {
+    const lock = await claimReadySink()
+    if (lock === null) return { ok: false, missing: false, lines: [] }
+    try {
+      let raw: string
+      try {
+        raw = await readFile(DEBUG_LOG_PATH, "utf8")
+      } catch (error: any) {
+        if (error?.code === "ENOENT") return { ok: true, missing: true, lines: [] }
+        return { ok: false, missing: false, lines: [] }
+      }
+      return { ok: true, missing: false, lines: raw.split("\n").filter(Boolean) }
+    } finally {
+      await releaseSinkLock(lock)
+    }
+  })
+}
+
+function commitOutbox(removals: Map<string, number>): Promise<OutboxCommit> {
+  return enqueueSinkMutation(async () => {
+    const lock = await claimReadySink()
+    if (lock === null) return { ok: false, hasOutbox: true, wrote: false }
+    let tmp = ""
+    try {
+      let raw = ""
+      try {
+        raw = await readFile(DEBUG_LOG_PATH, "utf8")
+      } catch (error: any) {
+        if (error?.code !== "ENOENT") return { ok: false, hasOutbox: true, wrote: false }
+      }
+      const latest = raw.split("\n").filter(Boolean)
+      const kept: string[] = []
+      let applied = 0
+      for (const line of latest) {
+        const count = removals.get(line) ?? 0
+        if (count > 0) {
+          removals.set(line, count - 1)
+          applied += 1
+          continue
+        }
+        kept.push(line)
+      }
+      if (applied > 0) {
+        tmp = join(dirname(DEBUG_LOG_PATH), `.hook-debug.${process.pid}.${randomUUID()}.tmp`)
+        await writeFile(tmp, kept.length > 0 ? kept.join("\n") + "\n" : "", "utf8")
+        await rename(tmp, DEBUG_LOG_PATH)
+      }
+      const hasOutbox = kept.some((line) => parseOutboxLine(line) !== null)
+      return { ok: true, hasOutbox, wrote: applied > 0 }
+    } catch (error: unknown) {
+      if (tmp) {
+        try {
+          await unlink(tmp)
+        } catch {}
+      }
+      logSignal("debug", "outbox-commit-failed", `mnemoseed-local: outbox flush write failed: ${shortError(error)}`)
+      return { ok: false, hasOutbox: true, wrote: false }
+    } finally {
+      await releaseSinkLock(lock)
+    }
+  })
+}
+
+function resetFlushHealth(): void {
+  flushFailures = 0
+  flushBackoffUntil = 0
+  outageCooldownUntil = 0
+  signalLastAt.clear()
+}
+
+function noteFlushFailure(): void {
+  flushFailures += 1
+  if (flushFailures < 2) return
+  const backoff = Math.min(OUTBOX_BACKOFF_MAX_MS, OUTBOX_BACKOFF_BASE_MS * 2 ** (flushFailures - 2))
+  const until = Date.now() + backoff
+  flushBackoffUntil = until
+  outageCooldownUntil = until
+}
+
+async function runFlushOutbox(): Promise<boolean> {
+  const seen = spoolSeq
+  const lease = await claimSinkLock(OUTBOX_CONSUMER_LEASE_PATH, 0)
+  if (lease === null) return false
+  try {
+    const snapshot = await snapshotOutbox()
+    if (!snapshot.ok) {
+      outboxPending = true
+      logSignal("debug", "outbox-snapshot-failed", "mnemoseed-local: hook outbox snapshot unavailable")
+      return false
+    }
+    if (snapshot.missing) {
+      const drained = spoolSeq === seen
+      outboxPending = !drained
+      if (drained) resetFlushHealth()
+      return drained
+    }
+    const cutoff = Date.now() - OUTBOX_MAX_AGE_MS
+    const removals = new Map<string, number>()
+    const addRemoval = (line: string): void => {
+      removals.set(line, (removals.get(line) ?? 0) + 1)
+    }
+    const deliverable: Array<{ raw: string; entry: OutboxEntry }> = []
+    let droppedStale = 0
+    for (const line of snapshot.lines) {
+      const entry = parseOutboxLine(line)
+      if (entry === null) continue
+      if (entry.ts < cutoff) {
+        droppedStale += 1
+        addRemoval(line)
+        continue
+      }
+      if (OUTBOX_READ_ENDPOINTS.includes(entry.endpoint)) {
+        addRemoval(line)
+        continue
+      }
+      deliverable.push({ raw: line, entry })
+    }
+    if (droppedStale > 0) {
+      logSignal("error", "outbox-stale-dropped", `mnemoseed-local: hook outbox overflow: dropped ${droppedStale} stale turn(s)`)
+    }
+    let retryableFailure = false
+    let droppedRejected = 0
+    for (const item of deliverable) {
+      try {
+        const base = await effectiveBaseUrl()
+        const response = await fetch(base + item.entry.endpoint, {
+          method: "POST",
+          headers: daemonHeaders(),
+          body: JSON.stringify(item.entry.body),
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        })
+        if (response.ok) {
+          addRemoval(item.raw)
+          continue
+        }
+        if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+          droppedRejected += 1
+          addRemoval(item.raw)
+          continue
+        }
+        retryableFailure = true
+        break
+      } catch {
+        retryableFailure = true
+        break
+      }
+    }
+    if (droppedRejected > 0) {
+      logSignal("error", "outbox-rejected-dropped", `mnemoseed-local: hook outbox dropped ${droppedRejected} non-retryable line(s)`)
+    }
+    if (retryableFailure) noteFlushFailure()
+    const commit = await commitOutbox(removals)
+    if (!commit.ok) {
+      outboxPending = true
+      return false
+    }
+    if (!retryableFailure) resetFlushHealth()
+    const drained = !commit.hasOutbox && spoolSeq === seen
+    outboxPending = !drained
+    return drained
+  } catch (error: unknown) {
+    logSignal("debug", "outbox-flush-failed", `mnemoseed-local: hook outbox flush failed: ${shortError(error)}`)
+    outboxPending = true
+    return false
+  } finally {
+    await releaseSinkLock(lease)
+  }
 }
 
 // Re-POST spooled turns in order before the next live POST; the daemon's
 // ordinal dedupe absorbs duplicates. True only when the spool is fully drained.
-async function flushOutbox(): Promise<boolean> {
-  if (!outboxPending) return true
-  const seen = spoolSeq
-  await debugSinkChain.catch(() => {})
-  let raw: string
-  try {
-    raw = await readFile(DEBUG_LOG_PATH, "utf8")
-  } catch {
-    outboxPending = false
-    return true
-  }
-  const lines = raw.split("\n").filter(Boolean)
-  const outbox: OutboxEntry[] = []
-  const others: string[] = []
-  const cutoff = Date.now() - OUTBOX_MAX_AGE_MS
-  let dropped = 0
-  for (const line of lines) {
-    const entry = parseOutboxLine(line)
-    if (entry === null) {
-      others.push(line)
-      continue
-    }
-    if (entry.ts < cutoff) {
-      dropped++
-      continue
-    }
-    outbox.push(entry)
-  }
-  if (dropped > 0) console.error(`mnemoseed-local: hook outbox overflow: dropped ${dropped} stale turn(s)`)
-  const remaining: string[] = []
-  let rejected = 0
-  for (const entry of outbox) {
-    if (OUTBOX_READ_ENDPOINTS.includes(entry.endpoint)) continue
-    try {
-      const base = await effectiveBaseUrl()
-      const response = await fetch(base + entry.endpoint, {
-        method: "POST",
-        headers: daemonHeaders(),
-        body: JSON.stringify(entry.body),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      })
-      if (response.ok) continue
-      if (response.status >= 400 && response.status < 500) {
-        rejected++
-        continue
-      }
-      remaining.push(outboxLine(entry))
-    } catch {
-      remaining.push(outboxLine(entry))
-    }
-  }
-  if (rejected > 0) {
-    console.error(`mnemoseed-local: hook outbox dropped ${rejected} non-retryable line(s)`)
-  }
-  if (outbox.length > 0 || dropped > 0) {
-    const kept = others.concat(remaining)
-    debugSinkChain = debugSinkChain
-      .catch(() => {})
-      .then(() => writeFile(DEBUG_LOG_PATH, kept.length ? kept.join("\n") + "\n" : "", "utf8"))
-      .catch((error: unknown) => console.debug("mnemoseed-local: outbox flush write failed:", error))
-    await debugSinkChain.catch(() => {})
-  }
-  const drained = remaining.length === 0
-  outboxPending = !drained || spoolSeq !== seen
-  return drained
+function flushOutbox(): Promise<boolean> {
+  if (!outboxPending) return Promise.resolve(true)
+  if (flushInFlight !== null) return flushInFlight
+  if (Date.now() < flushBackoffUntil) return Promise.resolve(false)
+  let run: Promise<boolean>
+  run = runFlushOutbox().finally(() => {
+    if (flushInFlight === run) flushInFlight = null
+  })
+  flushInFlight = run
+  return run
 }
 
 type JsonRecord = { [key: string]: unknown }
@@ -745,10 +1165,11 @@ function post(endpoint: string, body: JsonRecord, ack?: () => void, nack?: () =>
         if (nack !== undefined) nack()
         return
       }
+      resetFlushHealth()
       if (ack !== undefined) ack()
     } catch (error) {
-      console.debug("mnemoseed-local: POST", endpoint, "failed:", error)
-      debugLog("daemon POST failed", { endpoint, error: String(error) })
+      console.debug("mnemoseed-local: POST", endpoint, "failed:", shortError(error))
+      debugLog("daemon POST failed", { endpoint, error: shortError(error) })
       spoolFailure(endpoint, body)
       if (nack !== undefined) nack()
     }
@@ -1395,8 +1816,8 @@ async function fetchSessionTails(sessionID: string): Promise<TailResult> {
       typeof selection === "string" && selection !== "matched" ? "no_matching_selection" : "none"
     return { data, failure }
   } catch (error) {
-    console.debug("mnemoseed-local: session/recent failed:", error)
-    debugLog("session/recent failed", { sessionID, error: String(error) })
+    console.debug("mnemoseed-local: session/recent failed:", shortError(error))
+    debugLog("session/recent failed", { sessionID, error: shortError(error) })
     spoolFailure("/session/recent", body)
     return { data: null, failure: "daemon_unreachable" }
   }
@@ -1508,8 +1929,8 @@ async function pullPendingRecall(sessionID: string): Promise<any | null> {
     }
     return data
   } catch (error) {
-    console.debug("mnemoseed-local: session/recall-pending failed:", error)
-    debugLog("session/recall-pending failed", { sessionID, error: String(error) })
+    console.debug("mnemoseed-local: session/recall-pending failed:", shortError(error))
+    debugLog("session/recall-pending failed", { sessionID, error: shortError(error) })
     spoolFailure("/session/recall-pending", body)
     return null
   }
@@ -2624,6 +3045,7 @@ function enqueueForSession(sessionID: string, task: () => unknown): void {
 async function reconcileSession(ctx: any, sessionID: string): Promise<void> {
   if (!sessionID) return
   if (reconciledSessions.has(sessionID)) return
+  if (Date.now() < outageCooldownUntil) return
   try {
     const marks = await loadWatermarks()
     const mark = marks[sessionID]
