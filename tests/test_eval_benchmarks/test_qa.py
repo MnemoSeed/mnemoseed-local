@@ -871,6 +871,7 @@ def test_qa_ledger_doc_discloses_mode_q_format_and_judge_caveats() -> None:
     assert "Mode Q" in text
     assert "43.67%" in text
     assert "86.33%" in text
+    assert "4 UTF-8 字节" in text
     for field in ("approver", "budget", "answerer_model", "judge_model", "prompt", "caveat"):
         assert field in text
     assert "cutoff" in text
@@ -908,6 +909,8 @@ def test_qa_official_prompt_templates_per_type_abstention_and_parse(tmp_path: Pa
         assert identity["sha256"] == sha256_text(default_template)
         assert identity["version"].endswith(":default")
         assert identity["source"].startswith("xiaowu0162/LongMemEval")
+        assert "commit not pinned" in identity["source"]
+        assert "exact" not in identity["source"].lower()
     assert (
         qa_prompts.judge_template("longmemeval", "official", question_type="temporal-reasoning") == temporal
     )
@@ -1033,7 +1036,18 @@ def test_qa_budget_prompt_upper_bound_cjk_and_code() -> None:
     )
     assert qa_llm.prompt_token_upper_bound(messages) >= expected_bytes
     assert qa_llm.prompt_token_upper_bound(messages) > sum(len(m["content"]) for m in messages) // 4
-    assert qa_llm.completion_utf8_bytes_reserve(10) == (10 * qa_llm.COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN)
+    assert qa_llm.PER_MESSAGE_OVERHEAD_TOKENS == 16
+    assert qa_llm.PROMPT_OVERHEAD_TOKENS == 16
+    assert qa_llm.prompt_token_upper_bound([{"role": "user", "content": "abc"}]) == 16 + 3 + 4 + 16
+    two_messages = [
+        {"role": "system", "content": "ab"},
+        {"role": "user", "content": "汉字"},
+    ]
+    assert qa_llm.prompt_token_upper_bound(two_messages) == (
+        16 + (len(b"ab") + len(b"system") + 16) + (len("汉字".encode()) + len(b"user") + 16)
+    )
+    assert qa_llm.COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN == 4
+    assert qa_llm.completion_utf8_bytes_reserve(10) == 40
     assert qa_llm.completion_utf8_bytes_reserve(10) >= 10
 
 
@@ -1107,6 +1121,89 @@ def test_qa_preflight_cjk_budget_uses_byte_upper_bound(
     assert client_judge.calls == []
     assert not ns.out.exists()
     assert "qa_preflight" in capsys.readouterr().out
+
+
+def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
+    assert qa_llm.COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN == 4
+    assert qa_llm.completion_utf8_bytes_reserve(10) == 40
+    request = SimpleNamespace(
+        benchmark="longmemeval",
+        judge_mode="answerer+judge",
+        with_evidence=False,
+    )
+    question = qa.QaQuestion(
+        qid="q-plan",
+        question="where is alpha",
+        answer="alpha answer",
+        profile_id="qa-profile",
+        unit_key="q-plan",
+        clock=0.0,
+        item_static={},
+        question_type="single-session-user",
+    )
+    selection = qa.QaSelection(
+        questions=(question,),
+        units=(),
+        sampling={},
+        now_basis="fixed_run_clock",
+    )
+    retrievals = {"q-plan": qa.QaRetrieval(served_ids=("chunk-1",), contexts=("user: alpha marker",))}
+    prompt_identity = {"name": "p", "version": "1", "source": "s", "sha256": "a" * 64}
+    answerer_config = qa_llm.RoleConfig(
+        role="answerer",
+        provider="fake",
+        base_url="https://example.invalid/v1",
+        model="answerer",
+        api_key_ref="env:QA_KEY",
+        temperature=0.0,
+        max_tokens=10,
+        price=qa_llm.Price(input_per_mtok=1.0, output_per_mtok=0.0),
+        prompt_identity=prompt_identity,
+        seed=1,
+    )
+    judge_config = qa_llm.RoleConfig(
+        role="judge",
+        provider="fake",
+        base_url="https://example.invalid/v1",
+        model="judge",
+        api_key_ref="env:QA_KEY",
+        temperature=0.0,
+        max_tokens=64,
+        price=qa_llm.Price(input_per_mtok=1.0, output_per_mtok=0.0),
+        prompt_identity=prompt_identity,
+        seed=1,
+    )
+    total, planned = qa._plan_calls(
+        request,
+        selection,
+        retrievals,
+        (10,),
+        {"answerer": answerer_config, "judge": judge_config},
+        "official",
+        do_answerer=True,
+        do_judge=True,
+    )
+    assert planned == 2
+    answerer_upper = qa_llm.prompt_token_upper_bound(
+        qa_prompts.build_answerer_messages("where is alpha", "user: alpha marker")
+    )
+    judge_messages = qa_prompts.build_judge_messages(
+        "longmemeval",
+        "official",
+        question="where is alpha",
+        answer="alpha answer",
+        response="",
+        question_type="single-session-user",
+    )
+    judge_upper_with_reserve = qa_llm.prompt_token_upper_bound(judge_messages) + 40
+    assert total == pytest.approx(
+        qa_llm.planned_call_cost(answerer_config, answerer_upper)
+        + qa_llm.planned_call_cost(judge_config, judge_upper_with_reserve)
+    )
+    assert total > (
+        qa_llm.planned_call_cost(answerer_config, answerer_upper)
+        + qa_llm.planned_call_cost(judge_config, qa_llm.prompt_token_upper_bound(judge_messages))
+    )
 
 
 def test_qa_in_call_budget_guards_pre_and_post(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1367,7 +1464,7 @@ def test_qa_ingest_events_locomo_speaker_prefix_role_timestamp_and_chunks(
     assert qa_module.QA_DEFAULT_CATEGORIES == (1, 2, 3, 4)
 
 
-def test_qa_locomo_chunking_flags_blank_speaker_prefix(tmp_path: Path) -> None:
+def test_qa_locomo_chunking_flags_blank_speaker_label(tmp_path: Path) -> None:
     sample = make_locomo_sample(
         "conv-blank-speaker",
         [
@@ -1390,8 +1487,37 @@ def test_qa_locomo_chunking_flags_blank_speaker_prefix(tmp_path: Path) -> None:
     )
     chunking = run.result["qa_protocol"]["chunking"]
     assert chunking["content_prefixed"] is False
-    assert chunking["content"] == "unprefixed"
+    assert chunking["content"] == "invalid-speaker-label"
     assert run.result["qa_protocol"]["ingest"]["chunking"]["content_prefixed"] is False
+    assert run.result["qa_protocol"]["ingest"]["chunking"]["content"] == "invalid-speaker-label"
+
+
+def test_qa_locomo_chunking_flags_padded_speaker_label(tmp_path: Path) -> None:
+    sample = make_locomo_sample(
+        "conv-padded-speaker",
+        [
+            (
+                "1:56 pm on 8 May, 2023",
+                [
+                    ("Alice", "D1:1", "alpha evidence"),
+                    (" Alice ", "D1:2", "padded line"),
+                ],
+            )
+        ],
+        [make_locomo_qa("where is alpha", ["D1:1"], category=1)],
+    )
+    run = run_qa_fake(
+        tmp_path,
+        benchmark="locomo",
+        samples=[sample],
+        top_k=10,
+        top_k_cutoffs=(10,),
+    )
+    chunking = run.result["qa_protocol"]["chunking"]
+    assert chunking["content_prefixed"] is False
+    assert chunking["content"] == "invalid-speaker-label"
+    assert run.result["qa_protocol"]["ingest"]["chunking"]["content_prefixed"] is False
+    assert run.result["qa_protocol"]["ingest"]["chunking"]["content"] == "invalid-speaker-label"
 
 
 def test_qa_cutoff_context_slicing_10_20_50_200_and_wrong_verdict(tmp_path: Path) -> None:
