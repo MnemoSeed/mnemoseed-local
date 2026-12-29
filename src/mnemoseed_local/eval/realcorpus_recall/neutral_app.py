@@ -31,6 +31,7 @@ from mnemoseed_local.eval.realcorpus_recall.neutral import (
     writable_state_digest,
 )
 from mnemoseed_local.eval.realcorpus_recall.normalize import text_sha256
+from mnemoseed_local.eval.realcorpus_recall.replay import validate_truncation_entries
 from mnemoseed_local.rest_client import credential_headers
 from mnemoseed_local.retrieve.hybrid import _chunk_cue_overlap
 from mnemoseed_local.schema.stamp import ChunkStamp, is_explicit_pin
@@ -403,12 +404,20 @@ class ProbeOutcome:
     rank: int | None
     tokens_used: int
     served_ids: tuple[str, ...]
+    truncated_entries: int = 0
+    truncated_ratio: float = 0.0
+    hit_truncated: bool = False
 
 
 @dataclass(frozen=True)
 class ProbePass:
     outcomes: tuple[ProbeOutcome, ...]
     digest_b: DigestReport
+    truncated_entries: int = 0
+    truncated_probes: int = 0
+    truncated_ratio: float = 0.0
+    truncated_probe_ratio: float = 0.0
+    truncated_hits: int = 0
 
 
 @dataclass(frozen=True)
@@ -538,6 +547,10 @@ def _parse_recall_body(body: Any) -> tuple[list[dict[str, Any]], int]:
         elif entry.get("kind") == "chunk":
             raise InvalidRun("neutral recall: malformed entry text")
         parsed.append(entry)
+    try:
+        validate_truncation_entries(entries)
+    except ValueError as exc:
+        raise InvalidRun(f"neutral recall: malformed entry truncation: {exc}") from exc
     return parsed, tokens
 
 
@@ -579,6 +592,10 @@ def serve_probe_pass(
     except InvalidRun as exc:
         raise _refusal("neutral probe pass refused", resolved, stderr_path, str(exc)) from exc
     outcomes: list[ProbeOutcome] = []
+    served_entries = 0
+    truncated_entries = 0
+    truncated_probes = 0
+    truncated_hits = 0
     try:
         headers = credential_headers(read_credential_at(resolved))
         exit_code = handle.process.poll()
@@ -600,6 +617,12 @@ def serve_probe_pass(
                     raise InvalidRun(f"neutral recall: malformed JSON for {probe.qid}") from exc
                 entries, tokens_used = _parse_recall_body(body)
                 rank = _first_family_rank(entries, probe.family_ids, probe.family_hashes)
+                truncated = sum(1 for entry in entries if entry["truncated"])
+                hit_truncated = rank is not None and bool(entries[rank - 1]["truncated"])
+                served_entries += len(entries)
+                truncated_entries += truncated
+                truncated_probes += 1 if truncated else 0
+                truncated_hits += 1 if hit_truncated else 0
                 outcomes.append(
                     ProbeOutcome(
                         qid=probe.qid,
@@ -607,11 +630,22 @@ def serve_probe_pass(
                         rank=rank,
                         tokens_used=tokens_used,
                         served_ids=tuple(str(entry.get("id")) for entry in entries),
+                        truncated_entries=truncated,
+                        truncated_ratio=truncated / len(entries) if entries else 0.0,
+                        hit_truncated=hit_truncated,
                     )
                 )
     finally:
         clean_stop(handle)
-    return ProbePass(outcomes=tuple(outcomes), digest_b=writable_state_digest(resolved))
+    return ProbePass(
+        outcomes=tuple(outcomes),
+        digest_b=writable_state_digest(resolved),
+        truncated_entries=truncated_entries,
+        truncated_probes=truncated_probes,
+        truncated_ratio=truncated_entries / served_entries if served_entries else 0.0,
+        truncated_probe_ratio=truncated_probes / len(outcomes) if outcomes else 0.0,
+        truncated_hits=truncated_hits,
+    )
 
 
 def replay_home(
