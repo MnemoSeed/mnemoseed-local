@@ -17,6 +17,7 @@ identical packages.
 from __future__ import annotations
 
 import asyncio
+import types
 from dataclasses import dataclass, field, replace
 
 import pytest
@@ -48,7 +49,7 @@ from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStor
 from mnemoseed_local.storage.drivers.sqlite_graph import SqliteGraphDriver
 from mnemoseed_local.storage.drivers.sqlite_meta import SqliteMetaDriver
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
-from mnemoseed_local.storage.ports import TurnRange
+from mnemoseed_local.storage.ports import ChunkFilter, Page, TurnRange
 from mnemoseed_local.storage.registry import GRAPH_DRIVERS, META_DRIVERS, VECTOR_DRIVERS, register
 from mnemoseed_local.storage.score_store import ScoreStore
 
@@ -1249,6 +1250,122 @@ def test_honest_empty_when_everything_dropped(stack) -> None:
     assert result.entries == ()
     assert result.dropped_count == 1
     assert result.coverage.pool_size == 1
+
+
+def _coverage_count(
+    stack: _Stack,
+    profile: str,
+    recall: HybridRecall,
+    *,
+    vector_store: object | None = None,
+) -> int:
+    assembled = Assembler().assemble(
+        recall,
+        profile_id=profile,
+        meta_store=stack.meta,
+        vector_store=stack.vector if vector_store is None else vector_store,
+        graph_store=stack.graph,
+    )
+    return assembled.coverage.profile_chunks
+
+
+def test_profile_chunk_count_matches_profile_foreign_empty_and_after_insert(stack) -> None:
+    _write(stack, _chunk("c_a1", "first alice fragment"))
+    _write(stack, _chunk("c_a2", "second alice fragment"))
+    _write(stack, _chunk("c_b1", "only bob fragment", profile="bob"))
+    alice = ChunkFilter(profile_id=_PROFILE)
+    bob = ChunkFilter(profile_id="bob")
+    carol = ChunkFilter(profile_id="carol")
+
+    listing_before = stack.vector.list_chunks(alice, Page(0, 10))
+    assert stack.vector.count_chunks(alice) == 2
+    assert stack.vector.count_chunks(bob) == 1
+    assert stack.vector.count_chunks(carol) == 0
+    assert stack.vector.list_chunks(alice, Page(0, 10)).total == listing_before.total == 2
+    assert stack.vector.list_chunks(bob, Page(0, 10)).total == 1
+
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+    assert _coverage_count(stack, _PROFILE, recall) == 2
+    assert _coverage_count(stack, "bob", recall) == 1
+    assert _coverage_count(stack, "carol", recall) == 0
+
+    _write(stack, _chunk("c_a3", "third alice fragment"))
+    assert stack.vector.count_chunks(alice) == 3
+    assert stack.vector.count_chunks(bob) == 1
+    assert _coverage_count(stack, _PROFILE, recall) == 3
+    assert _coverage_count(stack, "bob", recall) == 1
+    assert stack.vector.list_chunks(alice, Page(0, 10)).total == 3
+
+
+def _forbid(*args, **kwargs):
+    raise AssertionError("profile count must not materialize a page")
+
+
+def test_profile_chunk_count_skips_page_materialization(stack, monkeypatch) -> None:
+    _write(stack, _chunk("c_a1", "first stored fragment"))
+    _write(stack, _chunk("c_a2", "second stored fragment"))
+    _write(stack, _chunk("c_b1", "foreign stored fragment", profile="bob"))
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+    monkeypatch.setattr(stack.vector, "list_chunks", _forbid)
+    monkeypatch.setattr(stack.vector, "_stamps", _forbid)
+    monkeypatch.setattr(stack.vector._table, "search", _forbid)
+
+    assert _coverage_count(stack, _PROFILE, recall) == 2
+    assert _coverage_count(stack, "carol", recall) == 0
+
+
+_MISSING = object()
+
+
+class _LegacyVectorStore:
+    def __init__(self, total: int, count_chunks_attr: object = _MISSING) -> None:
+        self.total = total
+        self.calls: list[tuple[ChunkFilter, Page]] = []
+        if count_chunks_attr is not _MISSING:
+            self.count_chunks = count_chunks_attr
+
+    def list_chunks(self, chunk_filter: ChunkFilter, page: Page) -> types.SimpleNamespace:
+        self.calls.append((chunk_filter, page))
+        return types.SimpleNamespace(total=self.total)
+
+
+def test_profile_chunk_count_legacy_store_probes_single_row_page(stack) -> None:
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+    for legacy in (
+        _LegacyVectorStore(total=4),
+        _LegacyVectorStore(total=4, count_chunks_attr=None),
+    ):
+        assert _coverage_count(stack, _PROFILE, recall, vector_store=legacy) == 4
+        assert len(legacy.calls) == 1
+        chunk_filter, page = legacy.calls[0]
+        assert chunk_filter.profile_id == _PROFILE
+        assert page == Page(0, 1)
+
+
+def test_profile_chunk_count_failure_propagates_without_fallback(stack, monkeypatch) -> None:
+    def _failing_count(*args, **kwargs):
+        raise RuntimeError("profile count failed")
+
+    def _unexpected_listing(*args, **kwargs):
+        raise AssertionError("list_chunks must not stand in for a failing count")
+
+    monkeypatch.setattr(stack.vector, "count_chunks", _failing_count, raising=False)
+    monkeypatch.setattr(stack.vector, "list_chunks", _unexpected_listing)
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+
+    with pytest.raises(RuntimeError, match="profile count failed"):
+        _coverage_count(stack, _PROFILE, recall)
+
+
+def test_profile_chunk_count_legacy_listing_failure_propagates(stack) -> None:
+    class _FailingLegacyStore:
+        def list_chunks(self, chunk_filter, page):
+            raise RuntimeError("legacy listing failed")
+
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+
+    with pytest.raises(RuntimeError, match="legacy listing failed"):
+        _coverage_count(stack, _PROFILE, recall, vector_store=_FailingLegacyStore())
 
 
 # ------------------------------------------------------------ determinism

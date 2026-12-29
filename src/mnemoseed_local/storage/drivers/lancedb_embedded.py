@@ -1209,7 +1209,7 @@ class LanceDbEmbeddedStore:
         for the same offset.
         """
         where = self._filter_sql(filter)
-        total = self._table.count_rows(filter=where)
+        total = self._count_where(where)
         rows = (
             self._table.search()
             .where(where)
@@ -1229,6 +1229,13 @@ class LanceDbEmbeddedStore:
             offset=page.offset,
             limit=page.limit,
         )
+
+    def count_chunks(self, filter: ChunkFilter) -> int:
+        """Exact filtered total, without materializing a page."""
+        total = self._count_where(self._filter_sql(filter))
+        if total and self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
+            self._require_scores_attached()
+        return total
 
     def read_score_page(self, offset: int, limit: int) -> list[dict[str, Any]]:
         """Projection scan of the five score columns, one page at a time.
@@ -2733,13 +2740,7 @@ class LanceDbEmbeddedStore:
             return [self._to_stamp(row) for row in rows]
         if not rows:
             return []
-        scores = self._scores
-        if scores is None:
-            raise StorageVersionError(
-                f"{self._uri} was rebuilt without its score columns by 'mnemoseed-local migrate',"
-                " so its weights live in scores.db and this store has no score store attached:"
-                " a read here would have to invent them"
-            )
+        scores = self._require_scores_attached()
         ids = [str(row["chunk_id"]) for row in rows]
         found = scores.get_many(ids)
         now = time.time()
@@ -2749,6 +2750,19 @@ class LanceDbEmbeddedStore:
         ]
 
     # ------------------------------------------------------------- helpers
+
+    def _require_scores_attached(self) -> Any:
+        scores = self._scores
+        if scores is None:
+            raise StorageVersionError(
+                f"{self._uri} was rebuilt without its score columns by 'mnemoseed-local migrate',"
+                " so its weights live in scores.db and this store has no score store attached:"
+                " a read here would have to invent them"
+            )
+        return scores
+
+    def _count_where(self, where: str) -> int:
+        return int(self._table.count_rows(filter=where))
 
     def _event_to_row(self, event: ProvenanceEvent) -> dict[str, Any]:
         return {

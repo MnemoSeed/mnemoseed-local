@@ -23,6 +23,7 @@ from mnemoseed_local.storage.ports import (
     ChunkFilter,
     Page,
     SparseVector,
+    StorageError,
     WeightUpdate,
 )
 from mnemoseed_local.storage.registry import VECTOR_DRIVERS, register
@@ -894,6 +895,35 @@ def test_list_chunks_respects_filter_and_profile_isolation(store, embedder):
 
     bob_only = store.list_chunks(ChunkFilter(profile_id="bob"), Page(limit=10))
     assert [chunk.chunk_id for chunk in bob_only.items] == ["b1"]
+
+
+def test_count_chunks_matches_listing_across_filters(store, embedder):
+    _write(store, embedder, _make("a1", "alpha beta gamma", entities=("math",)))
+    _write(store, embedder, _make("a2", "alpha beta delta", consolidated=True))
+    _write(store, embedder, _make("b1", "alpha beta gamma", profile_id="bob"))
+    _write(store, embedder, _make("q1", "alpha beta gamma", profile_id="o'brien x"))
+    filters = (
+        ChunkFilter(profile_id="alice", entities=("math",)),
+        ChunkFilter(profile_id="alice", consolidated=True),
+        ChunkFilter(profile_id="o'brien x"),
+        ChunkFilter(profile_id="nobody"),
+    )
+    for flt in filters:
+        assert store.count_chunks(flt) == store.list_chunks(flt, Page(limit=10)).total
+    assert store.count_chunks(ChunkFilter(profile_id="alice", entities=("math",))) == 1
+    with pytest.raises(StorageError):
+        store.count_chunks(ChunkFilter(profile_id="alice", min_decay=0.5))
+
+
+def test_count_chunks_score_split_requires_scores(store, embedder, monkeypatch):
+    _write(store, embedder, _make("a1", "alpha beta gamma"))
+    monkeypatch.setattr(store, "_vector_schema_version", _lancedb_embedded.VECTOR_SCHEMA_SCORE_SPLIT)
+    monkeypatch.setattr(store, "_scores", None)
+    with pytest.raises(StorageVersionError):
+        store.count_chunks(ChunkFilter(profile_id="alice"))
+    with pytest.raises(StorageVersionError):
+        store.list_chunks(ChunkFilter(profile_id="alice"), Page(limit=10))
+    assert store.count_chunks(ChunkFilter(profile_id="nobody")) == 0
 
 
 # ---------------------------------------------------------------- concurrent writes
