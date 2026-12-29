@@ -566,6 +566,20 @@ def _stub_rig(memory: dict[str, Any], chunk_ids: Sequence[str], service: _StubMe
     )
 
 
+def _wire_entry(kind: str, ident: str, **overrides: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "kind": kind,
+        "id": ident,
+        "score": 0.7,
+        "truncated": False,
+        "original_tokens": 10,
+        "delivered_tokens": 10,
+        "tokens": 10,
+    }
+    entry.update(overrides)
+    return entry
+
+
 def _wire_memory(
     chunk_ids: Sequence[str],
     *,
@@ -573,8 +587,8 @@ def _wire_memory(
     coverage_payload: dict[str, Any] | None = None,
     dropped_count: int = 0,
 ) -> dict[str, Any]:
-    entries = [{"kind": "chunk", "id": chunk_id, "score": 0.7} for chunk_id in chunk_ids]
-    entries += [{"kind": "graph", "id": entry_id, "score": 0.7} for entry_id in graph_entries]
+    entries = [_wire_entry("chunk", chunk_id) for chunk_id in chunk_ids]
+    entries += [_wire_entry("graph", entry_id) for entry_id in graph_entries]
     return {
         "entries": entries,
         "dropped_count": dropped_count,
@@ -693,6 +707,81 @@ def test_funnel_refuses_a_wire_that_drops_a_gate_counter() -> None:
         coverage._funnel(rig, _source_probe("c5"), coverage._SettleLog())
 
 
+def test_funnel_surfaces_truncation_counts_for_a_truncated_hit() -> None:
+    memory = _wire_memory(["c1", "c2"])
+    memory["entries"][0] = _wire_entry(
+        "chunk", "c1", truncated=True, original_tokens=2000, delivered_tokens=800, tokens=800
+    )
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    result = coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+    assert result.truncated_entries == 1
+    assert result.truncated_ratio == pytest.approx(0.5)
+    assert result.hit_truncated is True
+
+
+def test_funnel_hit_truncated_is_false_when_the_hit_is_untruncated() -> None:
+    memory = _wire_memory(["c1", "c2"])
+    memory["entries"][1] = _wire_entry(
+        "chunk", "c2", truncated=True, original_tokens=2000, delivered_tokens=800, tokens=800
+    )
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    result = coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+    assert result.truncated_entries == 1
+    assert result.truncated_ratio == pytest.approx(0.5)
+    assert result.hit_truncated is False
+
+
+def test_funnel_reports_no_truncation_for_an_untruncated_wire() -> None:
+    rig = _stub_rig(_wire_memory(["c1", "c2"]), [f"c{index}" for index in range(1, 31)], _StubMemory())
+    result = coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+    assert result.truncated_entries == 0
+    assert result.truncated_ratio == 0.0
+    assert result.hit_truncated is False
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("truncated", 0),
+        ("truncated", "false"),
+        ("truncated", None),
+        ("original_tokens", -1),
+        ("delivered_tokens", "10"),
+        ("tokens", -1),
+    ],
+)
+def test_funnel_refuses_malformed_truncation_field(field: str, value: Any) -> None:
+    memory = _wire_memory(["c1"])
+    memory["entries"][0][field] = value
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    with pytest.raises(RuntimeError, match="wire recall entries invalid"):
+        coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+
+
+def test_funnel_refuses_missing_truncation_field() -> None:
+    memory = _wire_memory(["c1"])
+    del memory["entries"][0]["delivered_tokens"]
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    with pytest.raises(RuntimeError, match="wire recall entries invalid"):
+        coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"truncated": True, "original_tokens": 10, "delivered_tokens": 10, "tokens": 10},
+        {"truncated": False, "original_tokens": 10, "delivered_tokens": 9, "tokens": 9},
+        {"truncated": False, "original_tokens": 10, "delivered_tokens": 10, "tokens": 9},
+    ],
+)
+def test_funnel_refuses_inconsistent_truncation_fields(fields: dict[str, Any]) -> None:
+    memory = _wire_memory(["c1"])
+    memory["entries"][0].update(fields)
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    with pytest.raises(RuntimeError, match="wire recall entries invalid"):
+        coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+
+
 # ---------------------------------------------------------------- depth curve
 
 
@@ -778,6 +867,54 @@ def test_family_metrics_is_null_safe_for_an_empty_family() -> None:
     assert metrics["hit_rate_at_8"] is None
     assert metrics["verdict"]["dominant_loss"] is None
     assert metrics["ann_depth_curve"]["k"]["rate"] is None
+    assert metrics["truncated_entries"] == 0
+    assert metrics["truncated_probes"] == 0
+    assert metrics["truncated_ratio"] is None
+    assert metrics["truncated_probe_ratio"] is None
+    assert metrics["truncated_hits"] == 0
+
+
+def test_family_metrics_and_aggregate_surface_truncation_counts() -> None:
+    metrics = _family_metrics(
+        "paraphrase",
+        [
+            _probe(
+                probe_id="a",
+                served_rank=1,
+                served_entries=2,
+                truncated_entries=1,
+                truncated_ratio=0.5,
+                hit_truncated=True,
+            ),
+            _probe(probe_id="b", served_rank=None, fate="BUDGET_KILLED", served_entries=2),
+        ],
+    )
+    assert metrics["served_entries"] == 4
+    assert metrics["truncated_entries"] == 1
+    assert metrics["truncated_probes"] == 1
+    assert metrics["truncated_ratio"] == pytest.approx(0.25)
+    assert metrics["truncated_probe_ratio"] == pytest.approx(0.5)
+    assert metrics["truncated_hits"] == 1
+    exact = _family_metrics(
+        "exact",
+        [
+            _probe(
+                probe_id="e",
+                family="exact",
+                served_entries=3,
+                truncated_entries=2,
+                truncated_ratio=2 / 3,
+                hit_truncated=False,
+            )
+        ],
+    )
+    aggregate = _aggregate_metrics({"paraphrase": metrics, "exact": exact})
+    assert aggregate["served_entries"] == 7
+    assert aggregate["truncated_entries"] == 3
+    assert aggregate["truncated_probes"] == 2
+    assert aggregate["truncated_ratio"] == pytest.approx(3 / 7)
+    assert aggregate["truncated_probe_ratio"] == pytest.approx(2 / 3)
+    assert aggregate["truncated_hits"] == 1
 
 
 def test_aggregate_metrics_ignores_non_source_families() -> None:
@@ -1255,6 +1392,29 @@ def test_the_summary_reports_the_embedder_the_run_wound_up_on() -> None:
     assert "embedder after run: version=bge-m3@deadbeef00000000" in summary
     assert "changed=False" in summary
     assert "resolved=True" in summary
+
+
+def test_the_summary_reports_aggregate_and_family_truncation() -> None:
+    probes = [
+        _probe(
+            probe_id="p1",
+            served_rank=1,
+            served_entries=2,
+            truncated_entries=1,
+            truncated_ratio=0.5,
+            hit_truncated=True,
+            wire_pool_size=12,
+        ),
+        _probe(probe_id="p2", family="exact", served_rank=2, wire_pool_size=14),
+    ]
+    families = {
+        "paraphrase": _family_metrics("paraphrase", [probes[0]]),
+        "exact": _family_metrics("exact", [probes[1]]),
+    }
+    summary = coverage._render_markdown(_record(families, probes))
+    assert "- truncated_entries: 1" in summary
+    assert "- truncated_probes: 1" in summary
+    assert "- truncation: entries=1 ratio=0.5 probes=1 hit=1" in summary
 
 
 def test_a_render_failure_leaves_no_json_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
