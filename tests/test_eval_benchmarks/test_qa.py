@@ -872,6 +872,10 @@ def test_qa_ledger_doc_discloses_mode_q_format_and_judge_caveats() -> None:
     assert "43.67%" in text
     assert "86.33%" in text
     assert "4 UTF-8 字节" in text
+    assert "该 4 字节/token 只是假设" in text
+    assert "preflight 不是端到端严格 fail-closed 上界" in text
+    assert "调用后守卫只比较累计实际成本与 `max_budget`" in text
+    assert "不校验单次上报 usage 是否超出预留最坏值" in text
     for field in ("approver", "budget", "answerer_model", "judge_model", "prompt", "caveat"):
         assert field in text
     assert "cutoff" in text
@@ -1205,6 +1209,36 @@ def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
         + qa_llm.planned_call_cost(judge_config, qa_llm.prompt_token_upper_bound(judge_messages))
     )
 
+    retrieval_request = SimpleNamespace(
+        benchmark="longmemeval",
+        judge_mode="retrieval-judge",
+        with_evidence=False,
+    )
+    retrieval_total, retrieval_planned = qa._plan_calls(
+        retrieval_request,
+        selection,
+        retrievals,
+        (10,),
+        {"answerer": answerer_config, "judge": judge_config},
+        "official",
+        do_answerer=False,
+        do_judge=True,
+    )
+    retrieval_judge_messages = qa_prompts.build_judge_messages(
+        "longmemeval",
+        "official",
+        question="where is alpha",
+        answer="alpha answer",
+        response="user: alpha marker",
+        question_type="single-session-user",
+    )
+    retrieval_judge_upper = qa_llm.prompt_token_upper_bound(retrieval_judge_messages)
+    assert retrieval_planned == 1
+    assert retrieval_total == pytest.approx(qa_llm.planned_call_cost(judge_config, retrieval_judge_upper))
+    assert retrieval_total < qa_llm.planned_call_cost(
+        judge_config, retrieval_judge_upper + qa_llm.completion_utf8_bytes_reserve(10)
+    )
+
 
 def test_qa_in_call_budget_guards_pre_and_post(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dataclasses import replace
@@ -1464,24 +1498,37 @@ def test_qa_ingest_events_locomo_speaker_prefix_role_timestamp_and_chunks(
     assert qa_module.QA_DEFAULT_CATEGORIES == (1, 2, 3, 4)
 
 
-def test_qa_locomo_chunking_flags_blank_speaker_label(tmp_path: Path) -> None:
-    sample = make_locomo_sample(
+def test_qa_locomo_chunking_flags_blank_speaker_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from mnemoseed_local.eval.benchmarks import locomo
+
+    doc = make_locomo_sample(
         "conv-blank-speaker",
         [
             (
                 "1:56 pm on 8 May, 2023",
                 [
                     ("Alice", "D1:1", "alpha evidence"),
-                    ("   ", "D1:2", "unnamed line"),
+                    ("placeholder", "D1:2", "unnamed line"),
                 ],
             )
         ],
         [make_locomo_qa("where is alpha", ["D1:1"], category=1)],
     )
+    parsed = locomo.parse_samples([doc])[0]
+    session = parsed.sessions[0]
+    dialogs = tuple(
+        replace(dialog, speaker="") if dialog.dia_id == "D1:2" else dialog for dialog in session.dialogs
+    )
+    sample = replace(parsed, sessions=(replace(session, dialogs=dialogs),))
+    monkeypatch.setattr(locomo, "load_samples", lambda _path: (sample,))
     run = run_qa_fake(
         tmp_path,
         benchmark="locomo",
-        samples=[sample],
+        samples=[doc],
         top_k=10,
         top_k_cutoffs=(10,),
     )
