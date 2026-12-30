@@ -438,6 +438,24 @@ def test_fake_product_embedder_registration_is_released() -> None:
     assert not EMBED_DRIVERS.contains(PRODUCT_EMBEDDER_NAME)
 
 
+def test_fake_product_embedder_registers_into_embed_registry() -> None:
+    from bench_support import PRODUCT_EMBEDDER_NAME, ensure_product_fake_registered
+
+    from mnemoseed_local.storage.registry import EMBED_DRIVERS
+
+    ensure_product_fake_registered()
+    assert EMBED_DRIVERS.contains(PRODUCT_EMBEDDER_NAME)
+
+
+def test_fake_product_embedder_is_released_after_each_test() -> None:
+    from bench_support import PRODUCT_EMBEDDER_NAME
+
+    from mnemoseed_local.storage.registry import EMBED_DRIVERS
+
+    # Ordered after the registration test; the autouse conftest fixture releases the fake.
+    assert not EMBED_DRIVERS.contains(PRODUCT_EMBEDDER_NAME)
+
+
 def test_product_arm_default_embed_settings_target_bge_m3_config(tmp_path: Path) -> None:
     from bench_support import write_model_cache
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from mnemoseed_local.eval.benchmarks import longmemeval, metrics
-from mnemoseed_local.eval.benchmarks.clock import FIXED_NOW_EPOCH
+from mnemoseed_local.eval.benchmarks.clock import FIXED_NOW_EPOCH, combine_clock_basis
 from mnemoseed_local.eval.benchmarks.errors import DatasetError
 from mnemoseed_local.eval.benchmarks.longmemeval import DenseEmbedder
 from mnemoseed_local.eval.realcorpus_recall.manifest import InvalidRun, load_strict_json
@@ -418,15 +418,6 @@ def empty_evidence_disclosure(questions: Sequence[LocomoQuestion]) -> dict[str, 
     }
 
 
-def _combine_basis(bases: Sequence[str]) -> str:
-    values = set(bases)
-    if not values or values == {"session_date"}:
-        return "session_date"
-    if values == {"fixed_run_clock"}:
-        return "fixed_run_clock"
-    return "session_date_or_fixed_run_clock"
-
-
 def event_kind(sample: LocomoSample, speaker: str) -> str:
     return "user_prompt" if speaker == sample.speaker_a else "assistant_message"
 
@@ -463,5 +454,5 @@ def ingest_payloads(sample: LocomoSample, profile_id: str) -> LocomoIngestPayloa
         ingested_sessions=tuple(ingested_sessions),
         dropped_sessions=len(sample.sessions) - len(ingested_sessions),
         skipped_turns=0,
-        ts_basis=_combine_basis(bases),
+        ts_basis=combine_clock_basis(bases, dated="session_date"),
     )

@@ -19,7 +19,7 @@ from mnemoseed_local import config as config_module
 from mnemoseed_local.credential import issue_credential, read_credential_at
 from mnemoseed_local.daemon.app import create_app
 from mnemoseed_local.eval.benchmarks import cost, envelope, journal, longmemeval, schema, telemetry
-from mnemoseed_local.eval.benchmarks.clock import FIXED_NOW_EPOCH
+from mnemoseed_local.eval.benchmarks.clock import FIXED_NOW_EPOCH, combine_clock_basis
 from mnemoseed_local.eval.benchmarks.datasets import (
     SPLIT_NAMES,
     VerifiedDataset,
@@ -209,16 +209,11 @@ def ingest_session_id(profile_id: str, session_id: str) -> str:
 
 
 def _combine_clock_basis(bases: Sequence[str], *, dated: str) -> str:
-    values = set(bases)
-    if not values or values == {"fixed_run_clock"}:
-        return "fixed_run_clock"
-    if values == {dated}:
-        return dated
-    return f"{dated}_or_fixed_run_clock"
+    return combine_clock_basis(bases, dated=dated)
 
 
 def _combine_basis(bases: Sequence[str]) -> str:
-    return _combine_clock_basis(bases, dated="session_date")
+    return combine_clock_basis(bases, dated="session_date")
 
 
 def ingest_payloads(entry: longmemeval.LongMemEvalEntry, profile_id: str) -> IngestPayloads:
@@ -830,6 +825,18 @@ def _entry_counts(entry: _EntryIngest) -> dict[str, int]:
     }
 
 
+def _parse_unit_counts(value: object) -> dict[str, int] | None:
+    if not isinstance(value, Mapping):
+        return None
+    parsed: dict[str, int] = {}
+    for field in _UNIT_COUNT_FIELDS:
+        raw = value.get(field)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            return None
+        parsed[field] = raw
+    return parsed
+
+
 def _empty_ingest_record(adapter: ProductAdapter) -> dict[str, Any]:
     return {
         "adapter_version": adapter.ingest_adapter_version,
@@ -959,9 +966,18 @@ def _resumed_unit_counts(
     if not path.exists() or path.stat().st_size == 0:
         return {}
     selected = {unit.unit_key for unit in units}
-    counts: dict[str, dict[str, int]] = {}
+    result_counts: dict[str, dict[str, int]] = {}
+    item_counts: dict[str, dict[str, int]] = {}
     for record in journal.read_jsonl(path):
-        if record.get("schema") != schema.RESULT_SCHEMA or record.get("config_digest") != config_digest:
+        if record.get("config_digest") != config_digest:
+            continue
+        if record.get("record") == "item":
+            unit_key = record.get("unit_key")
+            parsed = _parse_unit_counts(record.get("unit_counts"))
+            if isinstance(unit_key, str) and unit_key in selected and parsed is not None:
+                item_counts[unit_key] = parsed
+            continue
+        if record.get("schema") != schema.RESULT_SCHEMA:
             continue
         params = record.get("retrieval_params")
         ingest = params.get("ingest") if isinstance(params, dict) else None
@@ -969,16 +985,13 @@ def _resumed_unit_counts(
         if not isinstance(per_unit, dict):
             continue
         for key, value in per_unit.items():
-            if not isinstance(key, str) or key not in selected or not isinstance(value, dict):
+            if not isinstance(key, str) or key not in selected:
                 continue
-            parsed: dict[str, int] = {}
-            for field in _UNIT_COUNT_FIELDS:
-                raw = value.get(field)
-                if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-                    break
-                parsed[field] = raw
-            else:
-                counts[key] = parsed
+            parsed = _parse_unit_counts(value)
+            if parsed is not None:
+                result_counts[key] = parsed
+    counts = dict(item_counts)
+    counts.update(result_counts)
     return counts
 
 
@@ -989,6 +1002,7 @@ def _merge_ingest_record(
     units: Sequence[IngestUnit],
     resumed_unit_keys: frozenset[str],
     resumed_qids: Sequence[str],
+    require_complete: bool = True,
 ) -> dict[str, Any]:
     raw_per_unit = record.get("per_unit")
     per_unit: dict[str, dict[str, int]] = {}
@@ -1001,6 +1015,8 @@ def _merge_ingest_record(
             continue
         if unit.unit_key in resumed_unit_keys and unit.unit_key in prior_unit_counts:
             per_unit[unit.unit_key] = dict(prior_unit_counts[unit.unit_key])
+        elif require_complete and unit.unit_key in resumed_unit_keys:
+            raise BenchmarkError(f"resumed unit {unit.unit_key} has no recorded ingest counts")
     merged = dict(record)
     merged["per_unit"] = per_unit
     for field in _UNIT_COUNT_FIELDS:
@@ -1027,7 +1043,7 @@ def _recall_pass(
     request: RunRequest,
     fusion_digest: str,
     restore_index: int,
-    on_item: Callable[[dict[str, Any]], None] | None,
+    on_item: Callable[[dict[str, Any], str, _EntryIngest], None] | None,
 ) -> _RestorePass:
     items: list[dict[str, Any]] = []
     with _open_app(home, neutral=True) as (app, client):
@@ -1072,7 +1088,7 @@ def _recall_pass(
             item.update(task.item_static)
             items.append(item)
             if on_item is not None:
-                on_item(item)
+                on_item(item, task.unit_key, ingest)
         after = writable_state_digest(home).digest
         require_neutral_state_unchanged(before, after)
     return _RestorePass(restore=restore_index, items=tuple(items), state_digest=after)
@@ -1208,6 +1224,7 @@ def run_product_engine(
             units=units,
             resumed_unit_keys=resumed_unit_keys,
             resumed_qids=resumed_qids,
+            require_complete=False,
         )
         restores_done: list[dict[str, Any]] = []
         failure: Exception | None = None
@@ -1215,7 +1232,7 @@ def run_product_engine(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("a", encoding="utf-8", newline="\n") as handle:
 
-            def _on_item(item: dict[str, Any]) -> None:
+            def _on_item(item: dict[str, Any], unit_key: str, unit_ingest: _EntryIngest) -> None:
                 items_by_qid[str(item["qid"])] = item
                 journal.append_line(
                     handle,
@@ -1224,6 +1241,8 @@ def run_product_engine(
                         "config_digest": config_digest,
                         "run_id": run_id,
                         "timestamp": telemetry.utc_now_iso(),
+                        "unit_key": unit_key,
+                        "unit_counts": _entry_counts(unit_ingest),
                         "item": item,
                     },
                 )
@@ -1290,8 +1309,10 @@ def run_product_engine(
                 restores_for_result = [entry for entry in restores_done if entry["digest"] == final_digest]
             result_params = {**params, "ingest": ingest_record}
             ingest_ms = ingest_record.get("elapsed_ms")
+            elapsed_detail = f"{ingest_ms:.1f} ms" if isinstance(ingest_ms, int | float) else "not measured"
             detail = (
-                f"{ingest_record['events']} events, {ingest_record['chunk_count']} chunks; "
+                f"cumulative {ingest_record['events']} events, {ingest_record['chunk_count']} chunks; "
+                f"this-run ingest {elapsed_detail}; "
                 f"{identity.driver} seeded, uncached product embeddings; "
                 f"adapter {adapter.ingest_adapter_version}"
             )

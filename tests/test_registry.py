@@ -151,6 +151,18 @@ def test_register_duplicate_name_rejected():
         register(VECTOR_DRIVERS)(FakeVector)
 
 
+def test_driver_registry_discard_removes_and_is_idempotent():
+    register(VECTOR_DRIVERS)(FakeVector)
+    assert VECTOR_DRIVERS.contains("fake_vector")
+    VECTOR_DRIVERS.discard("fake_vector")
+    assert not VECTOR_DRIVERS.contains("fake_vector")
+    assert "fake_vector" not in VECTOR_DRIVERS.names()
+    VECTOR_DRIVERS.discard("fake_vector")
+    VECTOR_DRIVERS.discard("never_registered")
+    register(VECTOR_DRIVERS)(FakeVector)
+    assert VECTOR_DRIVERS.contains("fake_vector")
+
+
 def test_register_requires_info_name():
     class NoInfo:
         pass
