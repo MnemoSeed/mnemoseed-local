@@ -497,7 +497,6 @@ def _longmemeval_unit(entry: longmemeval.LongMemEvalEntry, profile_id: str) -> Q
         "message_pair_size": pair_size,
         "observed_pair_sizes": observed_sizes,
         "rule": "ingest 2 messages per pair",
-        "content": "raw turn text",
     }
     return QaIngestUnit(
         unit_key=entry.qid,

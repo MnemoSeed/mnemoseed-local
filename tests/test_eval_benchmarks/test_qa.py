@@ -1128,6 +1128,8 @@ def test_qa_preflight_cjk_budget_uses_byte_upper_bound(
 
 
 def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
+    from dataclasses import replace
+
     assert qa_llm.COMPLETION_UTF8_BYTES_BOUND_PER_TOKEN == 4
     assert qa_llm.completion_utf8_bytes_reserve(10) == 40
     request = SimpleNamespace(
@@ -1160,7 +1162,7 @@ def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
         model="answerer",
         api_key_ref="env:QA_KEY",
         temperature=0.0,
-        max_tokens=10,
+        max_tokens=7,
         price=qa_llm.Price(input_per_mtok=1.0, output_per_mtok=0.0),
         prompt_identity=prompt_identity,
         seed=1,
@@ -1173,7 +1175,7 @@ def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
         api_key_ref="env:QA_KEY",
         temperature=0.0,
         max_tokens=64,
-        price=qa_llm.Price(input_per_mtok=1.0, output_per_mtok=0.0),
+        price=qa_llm.Price(input_per_mtok=3.0, output_per_mtok=0.0),
         prompt_identity=prompt_identity,
         seed=1,
     )
@@ -1199,7 +1201,8 @@ def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
         response="",
         question_type="single-session-user",
     )
-    judge_upper_with_reserve = qa_llm.prompt_token_upper_bound(judge_messages) + 40
+    answerer_reserve = qa_llm.completion_utf8_bytes_reserve(answerer_config.max_tokens)
+    judge_upper_with_reserve = qa_llm.prompt_token_upper_bound(judge_messages) + answerer_reserve
     assert total == pytest.approx(
         qa_llm.planned_call_cost(answerer_config, answerer_upper)
         + qa_llm.planned_call_cost(judge_config, judge_upper_with_reserve)
@@ -1208,6 +1211,26 @@ def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
         qa_llm.planned_call_cost(answerer_config, answerer_upper)
         + qa_llm.planned_call_cost(judge_config, qa_llm.prompt_token_upper_bound(judge_messages))
     )
+
+    larger_answerer = replace(answerer_config, max_tokens=9)
+    larger_total, larger_planned = qa._plan_calls(
+        request,
+        selection,
+        retrievals,
+        (10,),
+        {"answerer": larger_answerer, "judge": judge_config},
+        "official",
+        do_answerer=True,
+        do_judge=True,
+    )
+    assert larger_planned == 2
+    assert qa_llm.planned_call_cost(larger_answerer, answerer_upper) == pytest.approx(
+        qa_llm.planned_call_cost(answerer_config, answerer_upper)
+    )
+    reserve_delta = qa_llm.completion_utf8_bytes_reserve(9) - answerer_reserve
+    assert reserve_delta > 0
+    judge_input_unit_cost = judge_config.price.input_per_mtok / 1_000_000.0
+    assert (larger_total - total) / judge_input_unit_cost == pytest.approx(reserve_delta)
 
     retrieval_request = SimpleNamespace(
         benchmark="longmemeval",
@@ -1235,9 +1258,7 @@ def test_qa_plan_calls_judge_input_includes_completion_reserve() -> None:
     retrieval_judge_upper = qa_llm.prompt_token_upper_bound(retrieval_judge_messages)
     assert retrieval_planned == 1
     assert retrieval_total == pytest.approx(qa_llm.planned_call_cost(judge_config, retrieval_judge_upper))
-    assert retrieval_total < qa_llm.planned_call_cost(
-        judge_config, retrieval_judge_upper + qa_llm.completion_utf8_bytes_reserve(10)
-    )
+    assert retrieval_total < qa_llm.planned_call_cost(judge_config, retrieval_judge_upper + answerer_reserve)
 
 
 def test_qa_in_call_budget_guards_pre_and_post(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1308,6 +1329,29 @@ def test_qa_in_call_budget_guards_pre_and_post(tmp_path: Path, monkeypatch: pyte
     with pytest.raises(BenchmarkError, match="max_budget exceeded"):
         post_runtime.call("answerer", messages)
     assert len(post_client.calls) == 1
+
+    # Cumulative post-call guard: each call stays below max_budget, their sum does not.
+    cumulative_price = Price(input_per_mtok=1_000_000.0, output_per_mtok=0.0)
+    cumulative_config = replace(config("answerer"), price=cumulative_price)
+    cumulative_worst = worst_call_cost(cumulative_config, messages)
+    cumulative_budget = cumulative_worst * 2.25
+    per_call_tokens = int(worst_tokens * 1.2)
+    per_call_cost = cumulative_price.cost(per_call_tokens, 0)
+    assert per_call_cost < cumulative_budget
+    assert per_call_cost * 2.0 > cumulative_budget
+    assert cumulative_budget - per_call_cost >= cumulative_worst
+    cumulative_client = ScriptedLlm([(per_call_tokens, 0), (per_call_tokens, 0)])
+    cumulative_runtime = CallRuntime(
+        answerer=cumulative_config,
+        judge=config("judge"),
+        clients={"answerer": cumulative_client, "judge": ScriptedLlm([(0, 0)])},
+        max_budget=cumulative_budget,
+    )
+    cumulative_runtime.call("answerer", messages)
+    with pytest.raises(BenchmarkError, match="max_budget exceeded by answerer"):
+        cumulative_runtime.call("answerer", messages)
+    assert len(cumulative_client.calls) == 2
+    assert cumulative_runtime.spent_cost == pytest.approx(per_call_cost * 2.0)
 
     # E2E post-call guard: no output or predictions file is written and no further call occurs.
     ns = make_qa_request(tmp_path / "e2e-post", answerer_price="1:0", judge_price="1:0")
@@ -1524,6 +1568,9 @@ def test_qa_locomo_chunking_flags_blank_speaker_label(
         replace(dialog, speaker="") if dialog.dia_id == "D1:2" else dialog for dialog in session.dialogs
     )
     sample = replace(parsed, sessions=(replace(session, dialogs=dialogs),))
+    assert doc["conversation"]["session_1"][1]["speaker"] == "placeholder"
+    assert next(dialog for dialog in session.dialogs if dialog.dia_id == "D1:2").speaker == "placeholder"
+    assert next(dialog for dialog in sample.sessions[0].dialogs if dialog.dia_id == "D1:2").speaker == ""
     monkeypatch.setattr(locomo, "load_samples", lambda _path: (sample,))
     run = run_qa_fake(
         tmp_path,
