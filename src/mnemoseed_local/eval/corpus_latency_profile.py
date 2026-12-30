@@ -235,13 +235,12 @@ def _stage_timings(
     query: str,
     cue: Callable[[str], Any],
     *,
-    explicit_filter: ExplicitFilterStage | None = None,
+    explicit_filter: ExplicitFilterStage,
 ) -> dict[str, float]:
     """One pass over the recall stages, each timed in isolation on the live
     state (the searches consume the timed embed's own embedding)."""
     state = rig.state
-    stage = explicit_filter if explicit_filter is not None else _explicit_filter_stage(state)
-    store_filter = stage.store_filter
+    store_filter = explicit_filter.store_filter
     search = state.stores.vector.search
     timings: dict[str, float] = {}
     timings["cue_extract"], _ = _timed(lambda: cue(query))

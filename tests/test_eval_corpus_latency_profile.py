@@ -67,9 +67,8 @@ def _state_without_memory() -> SimpleNamespace:
     )
 
 
-def _state(retriever: object | None, *, with_retriever: bool = True) -> SimpleNamespace:
-    memory = SimpleNamespace(retriever=retriever) if with_retriever else SimpleNamespace()
-    return _state_with_memory(memory)
+def _state(retriever: object | None) -> SimpleNamespace:
+    return _state_with_memory(SimpleNamespace(retriever=retriever))
 
 
 def _fake_runtime_profile() -> dict[str, object]:
@@ -102,13 +101,28 @@ _RETRIEVER_ERROR_MEMORIES = [
 ]
 
 
+def test_stage_timings_requires_the_explicit_filter_stage() -> None:
+    state = _state(_Retriever())
+    rig = SimpleNamespace(state=state)
+    supplied = profile.ExplicitFilterStage(
+        surface="supplied stage",
+        store_filter=ChunkFilter(profile_id=profile._PROFILE_ID, min_decay=0.5),
+    )
+
+    with pytest.raises(TypeError):
+        profile._stage_timings(rig, "query", _cue)
+    with pytest.raises(TypeError):
+        profile._stage_timings(rig, "query", _cue, supplied)
+
+
 def test_stage_timings_uses_the_live_explicit_filter_factory(monkeypatch) -> None:
     retriever = _Retriever()
     state = _state(retriever)
     rig = SimpleNamespace(state=state)
+    explicit_filter = profile._explicit_filter_stage(state)
     monkeypatch.setattr(profile, "_recall", lambda rig, query: {"memory": {}})
 
-    profile._stage_timings(rig, "query", _cue)
+    profile._stage_timings(rig, "query", _cue, explicit_filter=explicit_filter)
 
     filters = state.stores.vector.filters
     assert retriever.profile_ids == [profile._PROFILE_ID]
@@ -120,9 +134,10 @@ def test_stage_timings_uses_the_live_explicit_filter_factory(monkeypatch) -> Non
 def test_stage_timings_falls_back_to_the_profile_filter_without_a_factory(monkeypatch) -> None:
     state = _state(SimpleNamespace())
     rig = SimpleNamespace(state=state)
+    explicit_filter = profile._explicit_filter_stage(state)
     monkeypatch.setattr(profile, "_recall", lambda rig, query: {"memory": {}})
 
-    profile._stage_timings(rig, "query", _cue)
+    profile._stage_timings(rig, "query", _cue, explicit_filter=explicit_filter)
 
     filters = state.stores.vector.filters
     assert len(filters) == 2
@@ -150,13 +165,11 @@ def test_stage_timings_uses_the_supplied_explicit_filter_stage(monkeypatch) -> N
 
 
 @pytest.mark.parametrize("memory", _RETRIEVER_ERROR_MEMORIES)
-def test_stage_timings_rejects_memory_without_a_retriever(monkeypatch, memory) -> None:
+def test_explicit_filter_stage_rejects_memory_without_a_retriever(memory) -> None:
     state = _state_with_memory(memory)
-    rig = SimpleNamespace(state=state)
-    monkeypatch.setattr(profile, "_recall", lambda rig, query: {"memory": {}})
 
     with pytest.raises(RuntimeError) as excinfo:
-        profile._stage_timings(rig, "query", _cue)
+        profile._explicit_filter_stage(state)
 
     assert str(excinfo.value) == _RETRIEVER_ERROR
 
