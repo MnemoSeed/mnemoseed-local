@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _home_probe import probe_home_untouched
 
 from mnemoseed_local.eval import m5prep_bar
 from mnemoseed_local.eval import m5prep_oracle as oracle
@@ -872,12 +873,10 @@ class TestIsolation:
             http.client.HTTPConnection.request = real_request  # type: ignore[method-assign]
         assert hits == []
 
-    def test_home_untouched(self) -> None:
-        marker = Path.home() / ".mnemoseed-local"
-        before = set(marker.iterdir()) if marker.exists() else set()
-        oracle.normalize_oracle("home probe.")
-        after = set(marker.iterdir()) if marker.exists() else set()
-        assert before == after
+    def test_home_untouched(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        import mnemoseed_local.config as config
+
+        probe_home_untouched(monkeypatch, tmp_path, config, lambda: oracle.normalize_oracle("home probe."))
 
     def test_fresh_interpreter_loads_no_guarded_modules(self) -> None:
         probe = (
