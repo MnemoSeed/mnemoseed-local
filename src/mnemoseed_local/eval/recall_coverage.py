@@ -872,7 +872,8 @@ def _funnel(rig: SweepRig, probe: Probe, settle: _SettleLog) -> FunnelResult:
 
 
 def _percentage(count: int, total: int) -> float | None:
-    """The count as a fraction of the total (None for an empty sample)."""
+    """The count as a fraction of the total (None for an empty sample; the
+    neutral pass ratios report 0.0 for an empty sample)."""
     return count / total if total else None
 
 
