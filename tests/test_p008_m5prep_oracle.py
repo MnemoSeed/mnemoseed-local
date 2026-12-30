@@ -9,6 +9,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from _home_probe import probe_home_untouched
 
 from mnemoseed_local.eval import m5prep_oracle as oracle
 
@@ -965,9 +966,7 @@ class TestIsolation:
         _read_json(DEV_INPUTS)
         assert hits == []
 
-    def test_home_dir_untouched(self) -> None:
-        home_marker = Path.home() / ".mnemoseed-local"
-        before = set(home_marker.iterdir()) if home_marker.exists() else set()
-        oracle.normalize_oracle("home probe.")
-        after = set(home_marker.iterdir()) if home_marker.exists() else set()
-        assert before == after
+    def test_home_dir_untouched(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        import mnemoseed_local.config as config
+
+        probe_home_untouched(monkeypatch, tmp_path, config, lambda: oracle.normalize_oracle("home probe."))
