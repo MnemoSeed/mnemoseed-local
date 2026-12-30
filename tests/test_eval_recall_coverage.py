@@ -782,6 +782,27 @@ def test_funnel_refuses_inconsistent_truncation_fields(fields: dict[str, Any]) -
         coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
 
 
+def test_funnel_refuses_a_malformed_truncation_entry_after_the_first() -> None:
+    memory = _wire_memory(["c1", "c2"])
+    memory["entries"][1]["truncated"] = 0
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    with pytest.raises(RuntimeError, match=r"wire recall entries invalid: entry 2: "):
+        coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+
+
+def test_funnel_truncation_ratio_counts_every_served_entry_kind() -> None:
+    memory = _wire_memory(["c1"], graph_entries=["g1", "g2"])
+    memory["entries"][0] = _wire_entry(
+        "chunk", "c1", truncated=True, original_tokens=2000, delivered_tokens=800, tokens=800
+    )
+    rig = _stub_rig(memory, [f"c{index}" for index in range(1, 31)], _StubMemory())
+    result = coverage._funnel(rig, _source_probe("c1"), coverage._SettleLog())
+    assert result.served_count == 1
+    assert result.served_entries == 3
+    assert result.truncated_entries == 1
+    assert result.truncated_ratio == pytest.approx(1 / 3)
+
+
 # ---------------------------------------------------------------- depth curve
 
 

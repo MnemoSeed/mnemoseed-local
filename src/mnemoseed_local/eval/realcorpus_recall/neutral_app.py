@@ -411,6 +411,9 @@ class ProbeOutcome:
 
 @dataclass(frozen=True)
 class ProbePass:
+    """One probe pass's outcomes, digest and truncation aggregates; the replay
+    proof consumes only the outcomes and the digest."""
+
     outcomes: tuple[ProbeOutcome, ...]
     digest_b: DigestReport
     truncated_entries: int = 0

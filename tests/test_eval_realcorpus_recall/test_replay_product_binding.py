@@ -11,6 +11,7 @@ from mnemoseed_local.eval.realcorpus_recall.replay import (
     ProductRecallReplay,
     RecallObservation,
     parse_truncation_wire,
+    validate_truncation_entries,
 )
 from mnemoseed_local.retrieve.assemble import AssembleConfig
 
@@ -240,6 +241,21 @@ def test_entry_observation_requires_truncation_fields() -> None:
 def test_parse_truncation_wire_rejects_negative_token_counts(entry: dict[str, Any], field: str) -> None:
     with pytest.raises(ValueError, match=rf"{field}.*non-negative"):
         parse_truncation_wire(entry)
+
+
+def _valid_wire_entry() -> dict[str, Any]:
+    return {"truncated": False, "original_tokens": 10, "delivered_tokens": 10, "tokens": 10}
+
+
+def test_validate_truncation_entries_prefixes_the_failing_entry_index() -> None:
+    malformed = {"truncated": 0, "original_tokens": 10, "delivered_tokens": 10, "tokens": 10}
+    with pytest.raises(ValueError, match=r"^entry 3: "):
+        validate_truncation_entries([_valid_wire_entry(), _valid_wire_entry(), malformed])
+
+
+def test_validate_truncation_entries_refuses_a_non_object_entry() -> None:
+    with pytest.raises(ValueError, match=r"^entry 2 is not an object$"):
+        validate_truncation_entries([_valid_wire_entry(), "not an object"])
 
 
 def test_parse_truncation_wire_requires_tokens() -> None:

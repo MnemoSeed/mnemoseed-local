@@ -1413,6 +1413,59 @@ def test_serve_probe_pass_surfaces_truncation_counts(tmp_path: Path, monkeypatch
     assert served.truncated_hits == 1
 
 
+def test_serve_probe_pass_accumulates_truncation_across_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _ready_home(tmp_path)
+    body: dict[str, object] = {
+        "memory": {
+            "entries": [
+                {
+                    "kind": "chunk",
+                    "id": "golden-target",
+                    "text": GOLDEN_QUERY,
+                    "truncated": True,
+                    "original_tokens": 2000,
+                    "delivered_tokens": 800,
+                    "tokens": 800,
+                },
+                {
+                    "kind": "graph",
+                    "id": "g1",
+                    "truncated": False,
+                    "original_tokens": 5,
+                    "delivered_tokens": 5,
+                    "tokens": 5,
+                },
+            ],
+            "tokens_used": 42,
+        }
+    }
+    _stub_neutral_server(monkeypatch, recall_body=body)
+    probe_request = _neutral_app().ProbeRequest
+    probes = (
+        probe_request(
+            qid="p1",
+            profile_id=PROFILE,
+            query=GOLDEN_QUERY,
+            family_ids=("golden-target",),
+            family_hashes=(),
+        ),
+        probe_request(
+            qid="p2",
+            profile_id=PROFILE,
+            query=GOLDEN_QUERY,
+            family_ids=("golden-target",),
+            family_hashes=(),
+        ),
+    )
+    served = _neutral_app().serve_probe_pass(home, probes, timeout_s=60.0)
+    assert served.truncated_entries == 2
+    assert served.truncated_probes == 2
+    assert served.truncated_hits == 2
+    assert served.truncated_ratio == pytest.approx(0.5)
+
+
 def test_serve_probe_pass_untruncated_hit_with_truncated_competitor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
