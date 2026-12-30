@@ -123,13 +123,25 @@ _STAGED_REINFORCEMENT_STAMPS_DISCLOSURE = (
 )
 
 
-def test_explicit_surface_disclosure_names_the_staged_reinforcement_leg() -> None:
-    disclosed = [text for text in drill._DISCLOSURES if "RecallSurface.EXPLICIT" in text]
-
-    assert disclosed == [_EXPLICIT_SURFACE_DISCLOSURE]
-
-
-def test_disclosure_states_the_staged_reinforcement_dispatch_omits_recall_time_stamps() -> None:
-    disclosed = [text for text in drill._DISCLOSURES if "staged reinforcement" in text and "stamps" in text]
-
-    assert disclosed == [_STAGED_REINFORCEMENT_STAMPS_DISCLOSURE]
+def test_disclosures_pin_the_exact_live_reporting_order() -> None:
+    assert drill._DISCLOSURES == (
+        "/memory/recall and the staged replica both reinforce what they serve and append served "
+        "rows on the copy, so decay weights, last_reinforced stamps and the consumption ledger "
+        "drift while the drilldown runs.",
+        _EXPLICIT_SURFACE_DISCLOSURE,
+        _STAGED_REINFORCEMENT_STAMPS_DISCLOSURE,
+        "residual is a subtraction (wire minus the five staged calls): it carries the payload "
+        "build, the serve-id mint, transport and request parsing, and turns negative when the "
+        "staged calls run dearer than the route that contains them.",
+        "wire is sampled first in every round, so a round's staged calls never perturb that "
+        "round's wire sample; the reinforcement they apply reaches the next round's route.",
+        "retriever_only carries the cue extraction its argument expression performs, because the "
+        "route extracts cues inside the same stage boundary it hands to the retriever.",
+        "the four-probe trim reuses the baseline's seeded source selection, but the per-probe "
+        "query windows are drawn from a shorter random stream than the ninety-probe baseline, so "
+        "a probe's query can differ from the baseline run's query for the same source.",
+        "the model cache is staged read-only from the installed runtime, and neither port 7788 "
+        "nor the installed runtime is ever touched by the run.",
+        "cold_start holds the first round of each stage in the run (the first probe's warmup "
+        "round) and is excluded from every stage statistic.",
+    )
