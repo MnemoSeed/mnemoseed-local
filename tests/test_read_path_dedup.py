@@ -423,6 +423,7 @@ def test_a_projection_shortfall_warns_once_and_logs_later_reads_at_debug(
     debugs = [record for record in missed if record.levelname == "DEBUG"]
     assert len(warnings) == 1
     assert len(debugs) == 1
+    assert [record.levelname for record in missed] == ["WARNING", "DEBUG"]
 
 
 def test_a_text_less_row_stays_a_unique_candidate(stack: _Stack) -> None:
