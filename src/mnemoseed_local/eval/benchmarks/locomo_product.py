@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from mnemoseed_local.eval.benchmarks import locomo, longmemeval, product_arm, runner
-from mnemoseed_local.eval.benchmarks.clock import FIXED_NOW_EPOCH
+from mnemoseed_local.eval.benchmarks.clock import FIXED_NOW_EPOCH, combine_clock_basis
 from mnemoseed_local.eval.benchmarks.datasets import VerifiedDataset, select_split
 from mnemoseed_local.eval.benchmarks.errors import BenchmarkError, DatasetError, UnsupportedBenchmarkError
 from mnemoseed_local.eval.benchmarks.hashing import sha256_text
@@ -74,19 +74,6 @@ def _dialog_hash_index(sample: locomo.LocomoSample) -> dict[str, str]:
     return {digest: next(iter(ids)) for digest, ids in candidates.items() if len(ids) == 1}
 
 
-def _resolve_provenance(
-    raw_session_id: str | None,
-    session_ids: frozenset[str],
-    prefix: str,
-) -> tuple[bool, str | None]:
-    if not isinstance(raw_session_id, str) or not raw_session_id:
-        return False, None
-    if not raw_session_id.startswith(prefix):
-        return True, None
-    candidate = raw_session_id[len(prefix) :]
-    return True, candidate if candidate in session_ids else None
-
-
 def map_served(
     sample: locomo.LocomoSample,
     entries: Sequence[ProductEntry],
@@ -109,7 +96,7 @@ def map_served(
             served.append(f"{product_arm.NOISE_PREFIX}{product_entry.kind}::{rank}")
             noise_entries += 1
             continue
-        has_provenance, provenance_session = _resolve_provenance(
+        has_provenance, provenance_session = product_arm._resolve_provenance_session(
             provenance_lookup(product_entry.id), session_ids, prefix
         )
         if granularity == "session":
@@ -152,7 +139,7 @@ def question_recall_clock(question: locomo.LocomoQuestion) -> tuple[float, str]:
 
 def now_basis_for(questions: Sequence[locomo.LocomoQuestion]) -> str:
     bases = [question_recall_clock(question)[1] for question in questions]
-    return product_arm._combine_clock_basis(bases, dated="question_date")
+    return combine_clock_basis(bases, dated="question_date")
 
 
 class LocomoProductAdapter:

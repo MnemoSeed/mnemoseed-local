@@ -47,6 +47,10 @@ class DriverRegistry:
     def contains(self, name: str) -> bool:
         return name in self._drivers
 
+    def discard(self, name: str) -> None:
+        """Remove a registered driver by name; a missing name is ignored."""
+        self._drivers.pop(name, None)
+
     def build(self, name: str, params: Mapping[str, Any]) -> Any:
         """Instantiate a registered driver with the given params."""
         cls = self._drivers.get(name)

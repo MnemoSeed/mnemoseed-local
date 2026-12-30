@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 from bench_support import (
     PRODUCT_STATE,
+    leave_item_journal_lines,
     make_entry,
     product_embed_override,
     r2_entries,
@@ -372,6 +374,105 @@ def test_r2_two_fresh_runs_have_equal_determinism_digest(tmp_path: Path) -> None
     assert first["config_digest"] == second["config_digest"]
     assert first["run_id"] != second["run_id"]
     assert first["timestamp"] != second["timestamp"]
+
+
+def test_r2_crash_journal_item_lines_resume_to_fresh_ingest_counts(tmp_path: Path) -> None:
+    base = tmp_path / "crash-journal"
+    model_cache = write_model_cache(base / "model-cache")
+    fixture = write_manifest(base / "workspace", entries=r2_entries(), split=r2_split())
+    out = base / "out.jsonl"
+    failing_override = product_embed_override(r2_vectors(), fail_on="where is gamma")
+    request = runner.RunRequest(
+        dataset_path=fixture.dataset_path,
+        out_path=out,
+        manifest_path=fixture.manifest_path,
+        temp_root=base / "temp",
+        model_cache_dir=model_cache,
+        split="dev",
+        arm="r2-default",
+        code_revision="rev-a",
+    )
+    with pytest.raises(BenchmarkError, match="incomplete"):
+        product_arm.run_product(request, embed_override=failing_override)
+    item_lines = leave_item_journal_lines(out)
+    assert [line["item"]["qid"] for line in item_lines] == ["cc06de0d"]
+    assert all("unit_counts" in line for line in item_lines)
+
+    PRODUCT_STATE.fail_on = None
+    resumed = product_arm.run_product(
+        runner.RunRequest(
+            dataset_path=fixture.dataset_path,
+            out_path=out,
+            manifest_path=fixture.manifest_path,
+            temp_root=base / "temp-resume",
+            model_cache_dir=model_cache,
+            split="dev",
+            arm="r2-default",
+            code_revision="rev-a",
+            resume=True,
+        ),
+        embed_override=failing_override,
+    )
+    schema.validate_result(resumed)
+    assert resumed["status"] == "complete"
+    assert resumed["n"] == 2
+    fresh = run_product_fake(base / "fresh", split="dev", arm="r2-default", code_revision="rev-a").result
+    resumed_ingest = resumed["retrieval_params"]["ingest"]
+    fresh_ingest = fresh["retrieval_params"]["ingest"]
+    assert resumed_ingest["resumed_qids"] == ["cc06de0d"]
+    assert resumed_ingest["per_unit"] == fresh_ingest["per_unit"]
+    for field in ("events", "sessions", "chunk_count", "dropped_sessions", "skipped_turns", "ts_basis"):
+        assert resumed_ingest[field] == fresh_ingest[field]
+    assert resumed["determinism_digest"] == fresh["determinism_digest"]
+    assert resumed["aggregates"] == fresh["aggregates"]
+    detail = resumed["cost_model"][2]["detail"]
+    assert detail.startswith("cumulative 8 events, 7 chunks; this-run ingest ")
+
+
+def test_r2_resume_rejects_item_journal_without_unit_counts(tmp_path: Path) -> None:
+    base = tmp_path / "legacy-item-journal"
+    model_cache = write_model_cache(base / "model-cache")
+    fixture = write_manifest(base / "workspace", entries=r2_entries(), split=r2_split())
+    out = base / "out.jsonl"
+    failing_override = product_embed_override(r2_vectors(), fail_on="where is gamma")
+    request = runner.RunRequest(
+        dataset_path=fixture.dataset_path,
+        out_path=out,
+        manifest_path=fixture.manifest_path,
+        temp_root=base / "temp",
+        model_cache_dir=model_cache,
+        split="dev",
+        arm="r2-default",
+        code_revision="rev-a",
+    )
+    with pytest.raises(BenchmarkError, match="incomplete"):
+        product_arm.run_product(request, embed_override=failing_override)
+    legacy_lines = leave_item_journal_lines(out)
+    out.write_text(
+        "".join(
+            json.dumps({k: v for k, v in line.items() if k != "unit_counts"}) + "\n" for line in legacy_lines
+        ),
+        encoding="utf-8",
+    )
+
+    PRODUCT_STATE.fail_on = None
+    with pytest.raises(BenchmarkError, match="cc06de0d"):
+        product_arm.run_product(
+            runner.RunRequest(
+                dataset_path=fixture.dataset_path,
+                out_path=out,
+                manifest_path=fixture.manifest_path,
+                temp_root=base / "temp-legacy",
+                model_cache_dir=model_cache,
+                split="dev",
+                arm="r2-default",
+                code_revision="rev-a",
+                resume=True,
+            ),
+            embed_override=failing_override,
+        )
+    result_lines = [line for line in read_jsonl(out) if line.get("schema") == schema.RESULT_SCHEMA]
+    assert all(line.get("status") != "complete" for line in result_lines)
 
 
 def test_r2_resume_after_partial_recall_failure_completes_with_equal_digest(tmp_path: Path) -> None:

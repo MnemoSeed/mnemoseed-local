@@ -168,6 +168,7 @@ def determinism_digest(items: Sequence[Mapping[str, Any]]) -> str:
                 "served_ids": served_ids,
                 "hit_rank": hit_rank,
                 "metrics": {key: metrics[key] for key in sorted(metrics)},
+                "fallback_matches": item.get("fallback_matches"),
             }
         )
     return sha256_text(canonical_json(projection))

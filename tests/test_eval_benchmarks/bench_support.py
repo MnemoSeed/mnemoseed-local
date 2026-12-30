@@ -17,6 +17,12 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def leave_item_journal_lines(out: Path) -> list[dict[str, Any]]:
+    lines = [line for line in read_jsonl(out) if line.get("record") == "item"]
+    out.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    return lines
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -403,7 +409,7 @@ def ensure_product_fake_registered() -> None:
 
 
 def release_product_fake() -> None:
-    EMBED_DRIVERS._drivers.pop(PRODUCT_EMBEDDER_NAME, None)
+    EMBED_DRIVERS.discard(PRODUCT_EMBEDDER_NAME)
 
 
 def product_embed_override(

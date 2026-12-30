@@ -137,7 +137,9 @@ def test_validate_result_rejects_mismatched_determinism_digest(tmp_path: Path) -
         schema.validate_result(doc)
 
 
-def test_determinism_digest_covers_qid_served_ids_ranks_and_metrics_only(tmp_path: Path) -> None:
+def test_determinism_digest_covers_qid_served_ids_ranks_metrics_and_fallback_matches(
+    tmp_path: Path,
+) -> None:
     result = _result(tmp_path)
     items = copy.deepcopy(result["items"])
     baseline = schema.determinism_digest(items)
@@ -165,6 +167,10 @@ def test_determinism_digest_covers_qid_served_ids_ranks_and_metrics_only(tmp_pat
     changed_qid = copy.deepcopy(items)
     changed_qid[0]["qid"] = "other"
     assert schema.determinism_digest(changed_qid) != baseline
+
+    changed_fallback = copy.deepcopy(items)
+    changed_fallback[0]["fallback_matches"] = int(changed_fallback[0]["fallback_matches"]) + 1
+    assert schema.determinism_digest(changed_fallback) != baseline
 
 
 def test_r1_items_and_cells_report_tokens_floor_and_returned_counters(tmp_path: Path) -> None:

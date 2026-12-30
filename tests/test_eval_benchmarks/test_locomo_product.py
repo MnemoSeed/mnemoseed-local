@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from bench_support import (
     PRODUCT_STATE,
+    leave_item_journal_lines,
     locomo_matched_k_sample,
     locomo_matched_k_vectors,
     locomo_product_sample,
@@ -75,6 +76,34 @@ def test_ingest_payloads_use_session_epochs_roles_and_namespaced_sessions() -> N
     fallback = locomo_product.ingest_payloads(parsed, profile_id)
     assert fallback.ts_basis == "fixed_run_clock"
     assert fallback.events[0]["ts"] == product_arm.FIXED_NOW_EPOCH
+
+
+def test_locomo_ingest_payloads_empty_sample_falls_back_to_fixed_run_clock() -> None:
+    empty = locomo.LocomoSample(
+        sample_id="conv-empty",
+        speaker_a="Alice",
+        speaker_b="Bob",
+        sessions=(),
+        questions=(),
+    )
+    payloads = locomo.ingest_payloads(empty, locomo_product.profile_id_for_sample("conv-empty"))
+    assert payloads.events == ()
+    assert payloads.session_ends == ()
+    assert payloads.ts_basis == "fixed_run_clock"
+
+    mixed = make_locomo_sample(
+        "conv-mixed",
+        [
+            ("1:56 pm on 8 May, 2023", [("Alice", "D1:1", "dated line")]),
+            ("not a date", [("Alice", "D2:1", "undated line")]),
+        ],
+        [make_locomo_qa("q", ["D1:1"])],
+    )
+    parsed = locomo.parse_samples([mixed])[0]
+    mixed_payloads = locomo.ingest_payloads(parsed, locomo_product.profile_id_for_sample("conv-mixed"))
+    assert mixed_payloads.ts_basis == "session_date_or_fixed_run_clock"
+    assert mixed_payloads.events[0]["ts"] == locomo.parse_locomo_timestamp("1:56 pm on 8 May, 2023")
+    assert mixed_payloads.events[1]["ts"] == product_arm.FIXED_NOW_EPOCH
 
 
 def test_map_served_marks_graph_duplicate_unmapped_and_uses_hash_fallback() -> None:
@@ -291,11 +320,116 @@ def test_r2_default_end_to_end_reports_ingest_mapping_metrics_and_restores(tmp_p
     assert rows[1]["status"] == "skipped"
     assert rows[2]["status"] == "measured"
     assert "5 events, 4 chunks" in rows[2]["detail"]
+    assert rows[2]["detail"].startswith("cumulative 5 events, 4 chunks; this-run ingest ")
+    this_run_ms = rows[2]["detail"].split("this-run ingest ", 1)[1].split(" ms;", 1)[0]
+    assert float(this_run_ms) >= 0.0
     assert locomo_product.INGEST_ADAPTER_VERSION in rows[2]["detail"]
 
     written = read_jsonl(run.out)
     result_lines = [line for line in written if line.get("schema") == schema.RESULT_SCHEMA]
     assert result_lines[-1] == result
+
+
+def test_r2_locomo_crash_journal_multi_question_unit_resumes_with_fresh_counts(
+    tmp_path: Path,
+) -> None:
+    base = tmp_path / "locomo-crash-journal"
+    model_cache = write_model_cache(base / "model-cache")
+    sample_a = locomo_product_sample()
+    sample_b = make_locomo_sample(
+        "conv-p2",
+        [("10:00 am on 9 May, 2023", [("Alice", "D1:1", "omega answer")])],
+        [make_locomo_qa("where is omega", ["D1:1"], category=1)],
+    )
+    split_doc = {
+        "dev": [
+            "conv-p1:q0",
+            "conv-p1:q1",
+            "conv-p1:q2",
+            "conv-p1:q3",
+            "conv-p2:q0",
+        ],
+        "held_out": ["conv-other:q0"],
+        "seed": 0,
+        "dev_size": 5,
+    }
+    vectors = {
+        **locomo_product_vectors(),
+        "where is omega": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "user: Alice: omega answer": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    fixture = write_manifest(
+        base / "workspace",
+        dataset_id="locomo",
+        entries=[sample_a, sample_b],
+        split=split_doc,
+    )
+    out = base / "out.jsonl"
+    failing_override = product_embed_override(vectors, fail_on="where is omega")
+    request = runner.RunRequest(
+        dataset_path=fixture.dataset_path,
+        out_path=out,
+        manifest_path=fixture.manifest_path,
+        temp_root=base / "temp",
+        model_cache_dir=model_cache,
+        benchmark="locomo",
+        split="dev",
+        arm="r2-default",
+        code_revision="rev-c",
+    )
+    with pytest.raises(BenchmarkError, match="incomplete"):
+        locomo_product.run_locomo_product(request, embed_override=failing_override)
+    item_lines = leave_item_journal_lines(out)
+    assert [line["item"]["qid"] for line in item_lines] == [
+        "conv-p1:q0",
+        "conv-p1:q1",
+        "conv-p1:q2",
+        "conv-p1:q3",
+    ]
+    assert {line["unit_key"] for line in item_lines} == {"conv-p1"}
+    assert all("unit_counts" in line for line in item_lines)
+
+    PRODUCT_STATE.fail_on = None
+    resumed = locomo_product.run_locomo_product(
+        runner.RunRequest(
+            dataset_path=fixture.dataset_path,
+            out_path=out,
+            manifest_path=fixture.manifest_path,
+            temp_root=base / "temp-resume",
+            model_cache_dir=model_cache,
+            benchmark="locomo",
+            split="dev",
+            arm="r2-default",
+            code_revision="rev-c",
+            resume=True,
+        ),
+        embed_override=failing_override,
+    )
+    schema.validate_result(resumed)
+    assert resumed["status"] == "complete"
+    assert resumed["n"] == 5
+    fresh = run_locomo_product_fake(
+        base / "fresh",
+        samples=[sample_a, sample_b],
+        split_doc=split_doc,
+        vectors=vectors,
+        split="dev",
+        arm="r2-default",
+        code_revision="rev-c",
+    ).result
+    resumed_ingest = resumed["retrieval_params"]["ingest"]
+    fresh_ingest = fresh["retrieval_params"]["ingest"]
+    assert resumed_ingest["resumed_qids"] == [
+        "conv-p1:q0",
+        "conv-p1:q1",
+        "conv-p1:q2",
+        "conv-p1:q3",
+    ]
+    assert resumed_ingest["per_unit"] == fresh_ingest["per_unit"]
+    for field in ("events", "sessions", "chunk_count", "dropped_sessions", "skipped_turns", "ts_basis"):
+        assert resumed_ingest[field] == fresh_ingest[field]
+    assert resumed["determinism_digest"] == fresh["determinism_digest"]
+    assert resumed["aggregates"] == fresh["aggregates"]
 
 
 def test_r2_dialog_granularity_text_hash_mapping_and_merged_chunk_noise(tmp_path: Path) -> None:
