@@ -25,7 +25,7 @@ from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Proven
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
 from mnemoseed_local.storage.ports import ChunkFilter, StorageError
 from mnemoseed_local.storage.score_store import ScoreSeedIncompleteError, ScoreStore
-from mnemoseed_local.storage.vector_face import FaceRow
+from mnemoseed_local.storage.vector_face import FaceRow, VectorFace
 
 _DIM = 16
 _PROFILE = "alice"
@@ -77,7 +77,7 @@ def _focal_score(store: LanceDbEmbeddedStore, chunk_id: str) -> float:
     raise AssertionError(f"{chunk_id} is not in the face")
 
 
-def _face_row(chunk_id: str) -> FaceRow:
+def _face_row(chunk_id: str, *, profile_id: str = "") -> FaceRow:
     return FaceRow(
         chunk_id=chunk_id,
         explicit_pin=False,
@@ -85,6 +85,7 @@ def _face_row(chunk_id: str) -> FaceRow:
         confidence=1.0,
         ingested_at=1.0,
         consolidated=False,
+        profile_id=profile_id,
     )
 
 
@@ -480,3 +481,75 @@ def test_every_write_path_keeps_the_tripwire_satisfied(tmp_path: Path) -> None:
         clock.now += 5.0
         _search(store)
         assert store.face_rebuilds == 1, f"{name} forgot to record the version it produced"
+
+
+# ------------------------------------------------------- profile counts
+
+
+def _vector_for(cosine: float) -> numpy.ndarray:
+    return numpy.asarray([cosine, max(0.0, 1.0 - cosine * cosine)] + [0.0] * 2, dtype=numpy.float32)
+
+
+def test_count_profile_counts_only_live_slots_of_one_profile() -> None:
+    face = VectorFace(dimensions=4)
+    face.load(
+        [
+            (_face_row("a1", profile_id="alice"), _vector_for(0.9)),
+            (_face_row("a2", profile_id="alice"), _vector_for(0.8)),
+            (_face_row("b1", profile_id="bob"), _vector_for(0.7)),
+        ]
+    )
+
+    assert face.count_profile("alice") == 2
+    assert face.count_profile("bob") == 1
+    assert face.count_profile("nobody") == 0
+    assert face.count_profile("") == 0
+
+
+def test_count_profile_drops_tombstones_and_survives_compaction() -> None:
+    face = VectorFace(dimensions=4)
+    face.load(
+        [
+            (_face_row("a1", profile_id="alice"), _vector_for(0.9)),
+            (_face_row("a2", profile_id="alice"), _vector_for(0.8)),
+            (_face_row("b1", profile_id="bob"), _vector_for(0.7)),
+        ]
+    )
+
+    face.add([(_face_row("a1", profile_id="alice"), _vector_for(0.1))])
+    assert face.count_profile("alice") == 2
+
+    face.discard(["a2"])
+    assert face.count_profile("alice") == 1
+
+    for _ in range(70):
+        face.add([(_face_row("a1", profile_id="alice"), _vector_for(0.1))])
+    assert face.used < 16
+    assert face.count_profile("alice") == 1
+    assert face.count_profile("bob") == 1
+
+    face.add([(_face_row("a1", profile_id="bob"), _vector_for(0.5))])
+    assert face.count_profile("alice") == 0
+    assert face.count_profile("bob") == 2
+
+    face.discard(["b1", "a1"])
+    assert face.count_profile("bob") == 0
+
+
+def test_count_profile_reads_the_columns_under_the_lock() -> None:
+    face = VectorFace(dimensions=4)
+    face.load([(_face_row("a1", profile_id="alice"), _vector_for(0.9))])
+    entered: list[int] = []
+    real_lock = face._lock  # noqa: SLF001
+
+    class _SpyLock:
+        def __enter__(self) -> None:
+            entered.append(1)
+            real_lock.__enter__()
+
+        def __exit__(self, *exc: object) -> None:
+            real_lock.__exit__(None, None, None)
+
+    face._lock = _SpyLock()  # type: ignore[assignment]  # noqa: SLF001
+    assert face.count_profile("alice") == 1
+    assert entered

@@ -1231,11 +1231,41 @@ class LanceDbEmbeddedStore:
         )
 
     def count_chunks(self, filter: ChunkFilter) -> int:
-        """Exact filtered total, without materializing a page."""
-        total = self._count_where(self._filter_sql(filter))
+        """Filtered total, answered from the face snapshot recall served.
+
+        The default profile filter counts the face's live slots when the face is
+        serving and covers the admission; every other filter, a degraded face and
+        any failed check along the face path fall back to the table's exact SQL
+        count. The face re-checks its store at most once a second, so a foreign
+        writer's rows are counted after at most that window. The score-split
+        guard applies to both paths.
+        """
+        total = self._face_profile_count(filter)
+        if total is None:
+            total = self._count_where(self._filter_sql(filter))
         if total and self._vector_schema_version >= VECTOR_SCHEMA_SCORE_SPLIT:
             self._require_scores_attached()
         return total
+
+    def _face_profile_count(self, filter: ChunkFilter) -> int | None:
+        """The face's count for the default profile filter, or ``None`` for SQL.
+
+        ``None`` covers every filter with another field set and the empty profile
+        id, and every state where the face cannot prove it is current: degraded,
+        with the band having failed, a failed store check, or a serving handle
+        ahead of the face.
+        """
+        if filter != ChunkFilter(profile_id=filter.profile_id) or filter.profile_id == "":
+            return None
+        if self._face is None or self._band_failures != 0:
+            return None
+        try:
+            face = self._current_face()
+            if int(self._face_version) != int(self._table.version):
+                return None
+            return face.count_profile(filter.profile_id)
+        except Exception:
+            return None
 
     def read_score_page(self, offset: int, limit: int) -> list[dict[str, Any]]:
         """Projection scan of the five score columns, one page at a time.
