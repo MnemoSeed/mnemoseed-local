@@ -108,7 +108,8 @@ DEFAULT_DREAM_HARD_DEADLINE_SEC: float = 86400.0
 #: (core triples below it are deterministically routed to the isolated graph);
 #: ``delta_budget_ceiling_tokens`` is the dynamic delta clamp's ceiling, whose
 #: module constant in dream/delta.py is the value source (mirror + pin test);
-#: ``pool_forced_cap`` is the ScorePool forced-consolidation cap, >= the floor.
+#: ``pool_forced_cap`` is the ScorePool forced-consolidation cap,
+#: >= ``core_confidence_floor``.
 DEFAULT_DREAM_HARDWARE_TIER: str = "standard"
 DEFAULT_DREAM_ENSEMBLE: str = "off"
 DEFAULT_DREAM_CORE_CONFIDENCE_FLOOR: float = 0.0

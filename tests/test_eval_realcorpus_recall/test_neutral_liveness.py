@@ -269,6 +269,28 @@ def test_liveness_default_scheduler_tick_writes(tmp_path: Path) -> None:
     assert rows[0][2] == 0 and rows[0][3] == 3
 
 
+def test_liveness_neutral_dream_config_pins_forced_cap_over_floor(tmp_path: Path) -> None:
+    home = _make_fixture(tmp_path, FixtureOptions(dream_auto_trigger=True, pool_due=True))
+    config = config_module.load_config(home / "config.toml")
+    assert config.dream.floor_pool_points == 1_000_000
+    assert config.dream.pool_forced_cap == 50.0
+    assert config.dream.floor_pool_points > config.dream.pool_forced_cap
+    assert config.dream.idle_min_sec == 0.0
+    with (
+        mock.patch.object(DreamScheduler, "run_forever", new=_noop_run_forever),
+        _boot(home) as (app, _client),
+    ):
+        app.state.stores.meta.pool_credit(PROFILE, 50.0, TurnRange(0, 2))
+        at_cap = app.state.scheduler.eligibility(PROFILE)
+        assert at_cap is not None
+        assert at_cap.reason == "forced_cap"
+        assert at_cap.pool_points == 50.0
+        app.state.stores.meta.pool_credit(PROFILE, 1_000_000.0, TurnRange(0, 2))
+        at_floor = app.state.scheduler.eligibility(PROFILE)
+        assert at_floor is not None
+        assert at_floor.reason == "forced_cap"
+
+
 def test_liveness_default_maintenance_tick_writes(tmp_path: Path) -> None:
     home = _make_fixture(tmp_path)
     before = writable_state_digest(home)
