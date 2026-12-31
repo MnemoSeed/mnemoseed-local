@@ -103,6 +103,10 @@ def _config_text(options: FixtureOptions) -> str:
         "dimension = 64\n"
         "[dream]\n"
         f"auto_trigger = {auto_trigger}\n"
+        # Floor rule disabled so the floor rule can never fire; the default
+        # pool_forced_cap (50) still fires at balance >= 50, and because the
+        # floor exceeds the cap (forced_cap is checked before floor_idle),
+        # floor_idle is unreachable in this fixture by construction.
         "floor_pool_points = 1000000\n"
         f"idle_min_sec = {idle_min}\n"
         "[dream.llm.dream]\n"
