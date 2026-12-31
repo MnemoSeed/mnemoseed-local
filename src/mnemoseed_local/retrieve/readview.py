@@ -194,7 +194,10 @@ class ScoreReader:
     ``RecallVectorView``.
 
     All other port methods pass through unchanged, including the writers: the
-    score write path is explicit at its call sites.
+    score write path is explicit at its call sites. Optional non-port
+    capabilities such as ``count_chunks`` are mirrored, and any future
+    ``VectorStore`` decorator must mirror the capabilities it intends to
+    preserve.
     """
 
     def __init__(
@@ -285,6 +288,13 @@ class ScoreReader:
             offset=result.offset,
             limit=result.limit,
         )
+
+    def count_chunks(self, filter: ChunkFilter) -> int:
+        """Exact filtered total; an inner store without counting falls back to listing."""
+        counter = getattr(self._inner, "count_chunks", None)
+        if callable(counter):
+            return int(counter(filter))
+        return self.list_chunks(filter, Page(offset=0, limit=1)).total
 
     def snapshot_read(self, filter: ChunkFilter) -> list[ChunkStamp]:
         return self._overlaid(self._inner.snapshot_read(filter), _SNAPSHOT_BATCH)

@@ -43,6 +43,7 @@ from mnemoseed_local.retrieve.hybrid import (
     HybridRecall,
     ScoreBreakdown,
 )
+from mnemoseed_local.retrieve.readview import ScoreReader
 from mnemoseed_local.schema.graph import Edge, GraphNode, NodeType, RelType
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, Provenance
 from mnemoseed_local.storage.drivers.lancedb_embedded import LanceDbEmbeddedStore
@@ -1318,6 +1319,8 @@ _MISSING = object()
 
 
 class _LegacyVectorStore:
+    info = LanceDbEmbeddedStore.info
+
     def __init__(self, total: int, count_chunks_attr: object = _MISSING) -> None:
         self.total = total
         self.calls: list[tuple[ChunkFilter, Page]] = []
@@ -1326,7 +1329,27 @@ class _LegacyVectorStore:
 
     def list_chunks(self, chunk_filter: ChunkFilter, page: Page) -> types.SimpleNamespace:
         self.calls.append((chunk_filter, page))
-        return types.SimpleNamespace(total=self.total)
+        return types.SimpleNamespace(total=self.total, items=[], offset=page.offset, limit=page.limit)
+
+
+class _CountingVectorStore:
+    """A driver-like inner store advertising the optional exact-count capability."""
+
+    info = LanceDbEmbeddedStore.info
+
+    def __init__(self, total: int, *, error: Exception | None = None) -> None:
+        self.total = total
+        self.error = error
+        self.count_filters: list[ChunkFilter] = []
+
+    def count_chunks(self, chunk_filter: ChunkFilter) -> int:
+        self.count_filters.append(chunk_filter)
+        if self.error is not None:
+            raise self.error
+        return self.total
+
+    def list_chunks(self, chunk_filter, page):
+        raise AssertionError("profile count must stand in for listing")
 
 
 def test_profile_chunk_count_legacy_store_probes_single_row_page(stack) -> None:
@@ -1366,6 +1389,39 @@ def test_profile_chunk_count_legacy_listing_failure_propagates(stack) -> None:
 
     with pytest.raises(RuntimeError, match="legacy listing failed"):
         _coverage_count(stack, _PROFILE, recall, vector_store=_FailingLegacyStore())
+
+
+def test_profile_chunk_count_reaches_inner_count_through_the_score_seam(stack, monkeypatch) -> None:
+    inner = _CountingVectorStore(5)
+    reader = ScoreReader(inner, stack.scores)
+    monkeypatch.setattr(reader, "list_chunks", _forbid)
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+
+    assert _coverage_count(stack, _PROFILE, recall, vector_store=reader) == 5
+    assert inner.count_filters == [ChunkFilter(profile_id=_PROFILE)]
+
+
+def test_profile_chunk_count_falls_back_through_the_score_seam_when_inner_cannot_count(stack) -> None:
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+    for legacy in (
+        _LegacyVectorStore(total=4),
+        _LegacyVectorStore(total=4, count_chunks_attr=None),
+        _LegacyVectorStore(total=4, count_chunks_attr=9),
+    ):
+        reader = ScoreReader(legacy, stack.scores)
+        assert _coverage_count(stack, _PROFILE, recall, vector_store=reader) == 4
+        assert legacy.calls == [(ChunkFilter(profile_id=_PROFILE), Page(0, 1))]
+
+
+def test_profile_chunk_count_inner_failure_propagates_through_the_score_seam(stack, monkeypatch) -> None:
+    inner = _CountingVectorStore(5, error=RuntimeError("inner count failed"))
+    reader = ScoreReader(inner, stack.scores)
+    monkeypatch.setattr(reader, "list_chunks", _forbid)
+    recall = HybridRecall(candidates=[], vector_hits=0, graph_hits=0)
+
+    with pytest.raises(RuntimeError, match="inner count failed"):
+        _coverage_count(stack, _PROFILE, recall, vector_store=reader)
+    assert inner.count_filters == [ChunkFilter(profile_id=_PROFILE)]
 
 
 # ------------------------------------------------------------ determinism

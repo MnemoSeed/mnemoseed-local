@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any, get_args, get_type_hints
 
 import pytest
+from memory_support import closing_memory_service
 from score_support import make_legacy_dataset
 
 from mnemoseed_local.config import Config, load_config
+from mnemoseed_local.daemon.memory import _RESIDUE_SCAN_LIMIT
 from mnemoseed_local.decay import Reinforcer
 from mnemoseed_local.decay.sweeper import DecaySweeper
 from mnemoseed_local.retrieve.readview import ScoreReader
@@ -44,6 +46,7 @@ from mnemoseed_local.storage.registry import (
     register,
 )
 from mnemoseed_local.storage.score_store import ScoreStore, ScoreUpdate, resolve_missing_score
+from mnemoseed_local.storage.version_gate import StorageVersionError
 
 _DAY = 86400.0
 _PROFILE = "p1"
@@ -106,10 +109,11 @@ def _stamp(
     ingested_at: float = 1_700_000_000.0,
     confidence: float = 1.0,
     consolidated: bool = False,
+    profile: str = _PROFILE,
 ) -> ChunkStamp:
     return ChunkStamp(
         chunk_id=chunk_id,
-        profile_id=_PROFILE,
+        profile_id=profile,
         text=f"seed text {chunk_id}",
         cognitive_tier=CognitiveTier.TIER_1,
         model_id="test-model",
@@ -217,6 +221,7 @@ class _FakeVector:
     def __init__(self, stamps: Sequence[ChunkStamp]) -> None:
         self._stamps = list(stamps)
         self.calls: list[str] = []
+        self.listings: list[tuple[ChunkFilter, Page]] = []
 
     def capabilities(self) -> frozenset[Any]:
         return frozenset()
@@ -231,6 +236,7 @@ class _FakeVector:
 
     def list_chunks(self, filter: ChunkFilter, page: Page) -> PageResult[ChunkStamp]:
         self.calls.append("list_chunks")
+        self.listings.append((filter, page))
         items = self._stamps[page.offset : page.offset + page.limit]
         return PageResult(items=list(items), total=len(self._stamps), offset=page.offset, limit=page.limit)
 
@@ -281,6 +287,29 @@ class _FakeVector:
 
     async def close(self) -> None:
         """No resources to release."""
+
+
+class _CountingVector(_FakeVector):
+    """A vector store advertising the optional exact-count capability."""
+
+    def __init__(
+        self,
+        stamps: Sequence[ChunkStamp],
+        *,
+        total: int | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        super().__init__(stamps)
+        self._total = len(stamps) if total is None else total
+        self._error = error
+        self.count_filters: list[ChunkFilter] = []
+
+    def count_chunks(self, filter: ChunkFilter) -> int:
+        self.calls.append("count_chunks")
+        self.count_filters.append(filter)
+        if self._error is not None:
+            raise self._error
+        return self._total
 
 
 def _reader(
@@ -548,3 +577,140 @@ def test_seeding_copies_the_five_columns_through_a_projection(
             assert seeded[chunk_id].last_reinforced == pytest.approx(1_700_000_000.0)
     finally:
         scores.close()
+
+
+# ----------------------------------------------- optional capability: count_chunks
+
+
+def test_count_chunks_uses_the_inner_count_without_reading_scores(tmp_path: Path) -> None:
+    store = ScoreStore(tmp_path / "scores.db", clock=lambda: _NOW)
+    inner = _CountingVector([_stamp("c1"), _stamp("c2")], total=7)
+    reader = ScoreReader(inner, store, clock=lambda: _NOW)
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("count_chunks must not read the score store")
+
+    store.get_many = forbidden  # type: ignore[method-assign]
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, min_decay=0.5, entities=("ui",))
+
+    assert reader.count_chunks(chunk_filter) == 7
+    assert inner.count_filters == [chunk_filter]
+    assert inner.calls == ["count_chunks"]
+    assert inner.listings == []
+
+
+def test_count_chunks_falls_back_to_a_single_row_listing_without_an_inner_count(
+    tmp_path: Path,
+) -> None:
+    store = ScoreStore(tmp_path / "scores.db", clock=lambda: _NOW)
+    chunk_filter = ChunkFilter(profile_id=_PROFILE, min_decay=0.5, entities=("ui",))
+    absent = _FakeVector([_stamp("c1"), _stamp("c2"), _stamp("c3")])
+    present_none = _FakeVector([_stamp("c1"), _stamp("c2"), _stamp("c3"), _stamp("c4")])
+    present_none.count_chunks = None  # type: ignore[attr-defined]
+    present_value = _FakeVector([_stamp("c1"), _stamp("c2")])
+    present_value.count_chunks = 9  # type: ignore[attr-defined]
+
+    for inner, expected in ((absent, 3), (present_none, 4), (present_value, 2)):
+        reader = ScoreReader(inner, store, clock=lambda: _NOW)
+        assert reader.count_chunks(chunk_filter) == expected
+        assert inner.calls == ["list_chunks"]
+        assert inner.listings == [(chunk_filter, Page(offset=0, limit=1))]
+
+
+def test_count_chunks_propagates_an_inner_count_failure_without_listing(tmp_path: Path) -> None:
+    store = ScoreStore(tmp_path / "scores.db", clock=lambda: _NOW)
+    inner = _CountingVector([_stamp("c1")], error=RuntimeError("inner count failed"))
+    reader = ScoreReader(inner, store, clock=lambda: _NOW)
+
+    with pytest.raises(RuntimeError, match="inner count failed"):
+        reader.count_chunks(ChunkFilter(profile_id=_PROFILE))
+    assert inner.calls == ["count_chunks"]
+    assert inner.listings == []
+
+
+def test_count_chunks_through_the_seam_matches_listing_across_filters_and_inserts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, stores = _stack(tmp_path, monkeypatch)
+    del config
+    for chunk_id, profile in (
+        ("a1", _PROFILE),
+        ("a2", _PROFILE),
+        ("b1", "bob"),
+        ("q1", "o'brien x"),
+    ):
+        _upsert(stores, _stamp(chunk_id, profile=profile))
+    reader = stores.vector
+    for chunk_filter, expected in (
+        (ChunkFilter(profile_id=_PROFILE), 2),
+        (ChunkFilter(profile_id="bob"), 1),
+        (ChunkFilter(profile_id="carol"), 0),
+        (ChunkFilter(profile_id="o'brien x"), 1),
+        (ChunkFilter(profile_id=_PROFILE, entities=("ui",)), 2),
+        (ChunkFilter(profile_id=_PROFILE, entities=("absent",)), 0),
+    ):
+        assert reader.count_chunks(chunk_filter) == expected
+        assert reader.count_chunks(chunk_filter) == reader.list_chunks(chunk_filter, Page(0, 10)).total
+
+    _upsert(stores, _stamp("a3", profile=_PROFILE))
+    alice = ChunkFilter(profile_id=_PROFILE)
+    alice_ui = ChunkFilter(profile_id=_PROFILE, entities=("ui",))
+    assert reader.count_chunks(alice) == 3
+    assert reader.count_chunks(alice_ui) == 3
+    assert reader.count_chunks(ChunkFilter(profile_id="bob")) == 1
+    assert reader.count_chunks(alice) == reader.list_chunks(alice, Page(0, 10)).total
+    assert reader.count_chunks(alice_ui) == reader.list_chunks(alice_ui, Page(0, 10)).total
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("count_chunks must not read the score store")
+
+    monkeypatch.setattr(stores.scores, "get_many", forbidden)
+    assert reader.count_chunks(alice) == 3
+
+    driver = stores.vector.inner
+    monkeypatch.setattr(driver, "_vector_schema_version", lancedb_embedded.VECTOR_SCHEMA_SCORE_SPLIT)
+    monkeypatch.setattr(driver, "_scores", None)
+    with pytest.raises(StorageVersionError):
+        reader.count_chunks(alice)
+
+
+def test_recall_counts_profile_chunks_through_the_driver_once_per_recall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, stores = _stack(tmp_path, monkeypatch)
+    _upsert(stores, _stamp("a1"))
+    _upsert(stores, _stamp("a2"))
+    _upsert(stores, _stamp("b1", profile="bob"))
+    profiles = (_PROFILE, "bob", "carol")
+    for profile in profiles:
+        stores.meta.upsert_profile(StoredProfile(profile_id=profile))
+    driver = stores.vector.inner
+    with closing_memory_service(stores, config) as service:
+        for profile in profiles:
+            service.recall(profile_id=profile, query="seed text")
+
+        counts: list[ChunkFilter] = []
+        listings: list[tuple[ChunkFilter, Page]] = []
+        original_count = driver.count_chunks
+        original_list = driver.list_chunks
+
+        def recording_count(chunk_filter: ChunkFilter) -> int:
+            counts.append(chunk_filter)
+            return original_count(chunk_filter)
+
+        def recording_list(chunk_filter: ChunkFilter, page: Page) -> Any:
+            listings.append((chunk_filter, page))
+            return original_list(chunk_filter, page)
+
+        monkeypatch.setattr(driver, "count_chunks", recording_count)
+        monkeypatch.setattr(driver, "list_chunks", recording_list)
+        expected = {profile: original_count(ChunkFilter(profile_id=profile)) for profile in profiles}
+        assert expected == {_PROFILE: 2, "bob": 1, "carol": 0}
+
+        for profile in profiles:
+            result = service.recall(profile_id=profile, query="seed text")
+            assert result["memory"]["coverage"]["profile_chunks"] == expected[profile]
+
+        assert counts == [ChunkFilter(profile_id=profile) for profile in profiles]
+        assert [call for call in listings if call[1].limit == 1] == []
+        assert [call for call in listings if call[1].limit != _RESIDUE_SCAN_LIMIT] == []
