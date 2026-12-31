@@ -8,6 +8,14 @@ overlap and the situational-weak-cue rerank weight (FR-3.14).
 
 from __future__ import annotations
 
+import hashlib
+import json
+import random
+import re
+
+import pytest
+
+from mnemoseed_local.retrieve import cues as cues_module
 from mnemoseed_local.retrieve.cues import (
     CueConfig,
     CueExtractor,
@@ -52,6 +60,12 @@ def test_cjk_runs_become_entities() -> None:
 def test_file_path_basename_becomes_entity() -> None:
     result = EXTRACT("changed src/mnemoseed/capture/scorer.py again")
     assert "scorer.py" in result.cues.entities
+
+
+def test_malformed_path_segments_are_guarded() -> None:
+    result = EXTRACT("see x/..y and a/b/.")
+    assert result.cues.entities == ["b"]
+    assert result.cues.project == "b"
 
 
 def test_entity_dedup_is_casefold_and_order_is_first_seen() -> None:
@@ -321,3 +335,493 @@ def test_shadow_tokens_are_unique() -> None:
 def test_shadow_is_deterministic() -> None:
     text = "AtlasDb loader 重构 index rebuild 夜间"
     assert lexical_shadow_tokens(text, None) == lexical_shadow_tokens(text, None)
+
+
+# --------------------------------------------------------------- sealed corpus
+
+_SEALED_SEED = 20261231
+_SEALED_COUNT = 520
+
+_SEALED_CONFIGS: tuple[CueConfig, ...] = (
+    CueConfig(),
+    CueConfig(entities_cap=2, cjk_run_min=5),
+    CueConfig(entities_cap=30),
+)
+
+_CAMEL_TOOLS = (
+    "retryQueue",
+    "syncCache",
+    "loadConfig",
+    "runSweep",
+    "parseStamp",
+    "resolveCue",
+    "buildIndex",
+    "checkHealth",
+)
+_SNAKE_TOOLS = ("connect_pool", "retry_logic", "browser_click", "score_reader")
+_KEBAB_TOOLS = ("clean-up", "spill-over", "warm-up")
+_DOTTED_TOOLS = ("memory.recall", "bridge.augment", "atlas.query")
+_MCP_TOOLS = (
+    "mcp__MCP_DOCKER__browser_click",
+    "mcp__n8n_mcp__get_node",
+    "mcp__memory__search_nodes",
+)
+_BACKTICK_FORMS = (
+    "`C:/Users/alice/Desktop/notes.txt`",
+    "`G:\\Development\\MnemoSeed\\core\\scorer.py`",
+    "`src/mnemoseed/retrieve/cues.py`",
+    "`CueExtractor`",
+    "`PRD-387`",
+    "`修复了版本链的分片问题`",
+    "`connect_pool`",
+    "`retryQueue`",
+    "`mcp__MCP_DOCKER__browser_click`",
+    "`config.toml`",
+    "`python`",
+    "`2026-12-31`",
+)
+_PATHS = (
+    "C:\\Users\\alice\\Desktop\\notes.txt",
+    "G:\\Development\\MnemoSeed\\mnemoseed-local\\src\\retrieve\\cues.py",
+    "/home/bob/work/Opmiere/retriever.py",
+    "~/projects/AlphaOne/main.ts",
+    "src/mnemoseed/capture/scorer.py",
+    "docs/zh/prd/PRD-448-recall-cue-bridge-brief-v2.md",
+    "kumhou/Opmiere",
+    "github.com/kumhou/Opmiere/pull/12",
+)
+_BARE_FILES = ("scorer.py", "config.toml", "README.md", "notes.txt", "index.ts", "data.json")
+_CJK_PHRASES = (
+    "修复了版本链的分片问题",
+    "我们之前讨论过这个方案",
+    "这个报错又卡死了",
+    "重构评分模块然后新增测试",
+    "感觉索引重建很慢",
+    "检索结果不稳定",
+    "缓存命中率下降",
+)
+_PROSE_SENTENCES = (
+    "the weather is pleasant today",
+    "we should keep the loader simple",
+    "the rebuild ran clean overnight",
+    "atlasdb index rebuild ran clean overnight",
+    "The BgeM3 model is here",
+    "LanceDb and BgeM3 are both embedded",
+    "JSON API TODO are not identifiers",
+    "the Opmiere repo needs a v2",
+    "decided to go with LanceDb instead",
+    "implement the migration and deploy it",
+    "PRD-387 hookless surfaces",
+    "L1 L2 L3",
+)
+_CAP_TOKENS = ("AlphaOne", "BetaTwo", "GammaThree", "MnemoSeed", "LanceDb", "BgeM3", "DeltaFour", "OmegaFive")
+_ID_TOKENS = ("PRD-387", "PRD-448", "L2", "ERR-42", "A1", "TICKET-9")
+_LONG_WORDS = (
+    "loader",
+    "index",
+    "rebuild",
+    "overnight",
+    "atlasdb",
+    "archival",
+    "workload",
+    "storage",
+    "nightly",
+    "primary",
+    "shadow",
+    "entity",
+    "extract",
+    "window",
+    "segment",
+    "buffer",
+    "score",
+    "vector",
+    "probe",
+    "rescue",
+    "candidate",
+    "ranking",
+    "payload",
+    "digest",
+    "golden",
+    "fixture",
+    "corpus",
+    "sample",
+    "matrix",
+    "output",
+    "prefix",
+    "suffix",
+)
+
+
+def _sealed_texts() -> list[str]:
+    """Deterministic corpus mixing the declared shape families.
+
+    Families: backticked paths, Capitalized tokens, all-caps IDs and CJK glue;
+    CamelCase/snake/kebab backticked tools; Windows, POSIX, relative and URL
+    paths; dotted and MCP tool shapes; bare filenames; prose; long lowercase
+    ASCII word runs; and tool-heavy backtick runs.
+    """
+    rng = random.Random(_SEALED_SEED)
+    texts: list[str] = []
+    for index in range(_SEALED_COUNT):
+        family = index % 8
+        if family == 0:
+            forms = [_BACKTICK_FORMS[(index + offset) % len(_BACKTICK_FORMS)] for offset in range(4)]
+            texts.append(" ".join(forms) + " " + rng.choice(_PROSE_SENTENCES))
+        elif family == 1:
+            paths = [rng.choice(_PATHS) for _ in range(3)]
+            files = [rng.choice(_BARE_FILES) for _ in range(2)]
+            texts.append("edited " + " ".join(paths + files) + " " + rng.choice(_PROSE_SENTENCES))
+        elif family == 2:
+            phrases = [rng.choice(_CJK_PHRASES) for _ in range(2)]
+            texts.append(
+                " ".join(phrases) + " `" + rng.choice(_CJK_PHRASES) + "` " + rng.choice(_PROSE_SENTENCES)
+            )
+        elif family == 3:
+            words = rng.sample(_LONG_WORDS, 28)
+            texts.append(" ".join(words) + " " + rng.choice(_PROSE_SENTENCES))
+        elif family == 4:
+            tools = [f"`runTask{i:02d}`" for i in range(20)]
+            extra = rng.choice(_CAMEL_TOOLS + _SNAKE_TOOLS + _KEBAB_TOOLS)
+            texts.append("ran " + " ".join(tools) + f" and `{extra}`")
+        elif family == 5:
+            dotted = [rng.choice(_DOTTED_TOOLS) for _ in range(2)]
+            mcp = [rng.choice(_MCP_TOOLS) for _ in range(2)]
+            texts.append("called " + " ".join(dotted + mcp) + " " + rng.choice(_PROSE_SENTENCES))
+        elif family == 6:
+            caps = [rng.choice(_CAP_TOKENS) for _ in range(2)]
+            ids = [rng.choice(_ID_TOKENS) for _ in range(2)]
+            files = [rng.choice(_BARE_FILES) for _ in range(2)]
+            texts.append(" ".join(caps + ids + files) + " " + rng.choice(_PROSE_SENTENCES))
+        else:
+            parts = [
+                rng.choice(_PROSE_SENTENCES),
+                rng.choice(_PATHS),
+                rng.choice(_CAP_TOKENS),
+                rng.choice(_DOTTED_TOOLS),
+                rng.choice(_CJK_PHRASES),
+                rng.choice(_BACKTICK_FORMS),
+            ]
+            texts.append(" ".join(parts))
+    return texts
+
+
+def _config_record(config: CueConfig) -> dict[str, int]:
+    return {
+        "entities_cap": config.entities_cap,
+        "tools_cap": config.tools_cap,
+        "cjk_run_min": config.cjk_run_min,
+        "cjk_run_max": config.cjk_run_max,
+    }
+
+
+def _sealed_records() -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for text in _sealed_texts():
+        for config in _SEALED_CONFIGS:
+            result = CueExtractor(config).extract(text)
+            records.append(
+                {
+                    "text": text,
+                    "config": _config_record(config),
+                    "entities": list(result.cues.entities),
+                    "tools_used": list(result.cues.tools_used),
+                    "project": result.cues.project,
+                    "intent": result.intent.value,
+                    "intent_reasons": list(result.intent_reasons),
+                }
+            )
+    return records
+
+
+def _sealed_stream_sha256() -> str:
+    lines = [json.dumps(record, sort_keys=True, ensure_ascii=False) for record in _sealed_records()]
+    return hashlib.sha256(("\n".join(lines) + "\n").encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------- lexical token goldens
+
+_CAP_30_TEXT = " ".join(f"`Alpha{i:02d}Zed`" for i in range(32))
+
+_Q5_CASES: tuple[tuple[str, CueConfig | None, tuple[str, ...]], ...] = (
+    ("LanceDb loader config", None, ("LanceDb", "loader", "config")),
+    (
+        "atlasdb index rebuild ran clean overnight",
+        None,
+        ("atlasdb", "index", "rebuild", "ran", "clean", "overnight"),
+    ),
+    ("the cat is on the mat at it ran", None, ("cat", "mat", "ran")),
+    ("AtlasDb atlasdb loader", None, ("AtlasDb", "loader")),
+    (
+        "AtlasDb loader 重构 index rebuild 夜间",
+        None,
+        ("AtlasDb", "重构", "夜间", "loader", "index", "rebuild"),
+    ),
+    (
+        "debug `connect_pool` in G:/Development/Opmiere after the mcp__MCP_DOCKER__browser_click run",
+        None,
+        ("connect_pool", "Opmiere", "debug", "run"),
+    ),
+    (
+        "LanceDb and BgeM3 are both embedded; MnemoSeed uses them",
+        None,
+        ("LanceDb", "BgeM3", "MnemoSeed", "both", "embedded", "uses", "them"),
+    ),
+    ("修复了版本链的分片问题", None, ("修复", "版本链", "分片")),
+    (
+        "changed src/mnemoseed/capture/scorer.py again",
+        None,
+        ("scorer.py", "changed", "src", "mnemoseed", "capture", "scorer", "again"),
+    ),
+    ("`connect_pool` then `Connect_Pool` again", None, ("connect_pool", "again")),
+    (
+        r"pushed to G:\Development\MnemoSeed\core and rebuilt",
+        None,
+        ("core", "MnemoSeed", "pushed", "rebuilt"),
+    ),
+    (
+        "check github.com/kumhou/Opmiere/pull/12",
+        None,
+        ("check", "github", "com", "kumhou", "pull"),
+    ),
+    ("run `python` to verify", None, ("python", "run", "verify")),
+    (
+        "called mcp__MCP_DOCKER__browser_click and mcp__n8n_mcp__get_node",
+        None,
+        ("called", "mcp__n8n_mcp__get_node"),
+    ),
+    ("PRD-387 hookless surfaces", None, ("PRD-387", "hookless", "surfaces")),
+    ("L1 L2 L3", None, ("L1", "L2", "L3")),
+    ("the Opmiere repo needs a v2", None, ("repo", "needs")),
+    ("JSON API TODO are not identifiers", None, ("identifiers",)),
+    ("path src/time/or", None, ("path", "src", "time")),
+    ("check G:/Development/Opmiere/at", None, ("check",)),
+    (
+        "`src/mnemoseed/retrieve/cues.py`",
+        None,
+        ("src/mnemoseed/retrieve/cues.py", "src", "mnemoseed", "retrieve", "cues"),
+    ),
+    ("`CueExtractor` parses text", None, ("CueExtractor", "parses", "text")),
+    ("`PRD-387` hookless surfaces", None, ("PRD-387", "hookless", "surfaces")),
+    ("`修复了版本链的分片问题`", None, ("修复了版本链的分片问题",)),
+    (
+        "read `config.toml` and `scorer.py`",
+        None,
+        ("config.toml", "scorer.py", "read", "config", "toml", "scorer"),
+    ),
+    (
+        "FooBar BazQux CorgePlugh GraultThud",
+        CueConfig(entities_cap=2),
+        ("FooBar", "BazQux"),
+    ),
+    (
+        "修复了版本链的分片问题",
+        CueConfig(entities_cap=2, cjk_run_min=5),
+        (),
+    ),
+    (
+        "`firstTool` `secondTool` `thirdTool`",
+        CueConfig(entities_cap=2),
+        ("firstTool", "secondTool"),
+    ),
+    (
+        _CAP_30_TEXT,
+        CueConfig(entities_cap=30),
+        (
+            "Alpha00Zed",
+            "Alpha01Zed",
+            "Alpha02Zed",
+            "Alpha03Zed",
+            "Alpha04Zed",
+            "Alpha05Zed",
+            "Alpha06Zed",
+            "Alpha07Zed",
+            "Alpha08Zed",
+            "Alpha09Zed",
+            "Alpha10Zed",
+            "Alpha11Zed",
+            "Alpha12Zed",
+            "Alpha13Zed",
+            "Alpha14Zed",
+            "Alpha15Zed",
+            "Alpha16Zed",
+            "Alpha17Zed",
+            "Alpha18Zed",
+            "Alpha19Zed",
+            "Alpha20Zed",
+            "Alpha21Zed",
+            "Alpha22Zed",
+            "Alpha23Zed",
+        ),
+    ),
+    (
+        " ".join(_LONG_WORDS),
+        None,
+        (
+            "loader",
+            "index",
+            "rebuild",
+            "overnight",
+            "atlasdb",
+            "archival",
+            "workload",
+            "storage",
+            "nightly",
+            "primary",
+            "shadow",
+            "entity",
+            "extract",
+            "window",
+            "segment",
+            "buffer",
+            "score",
+            "vector",
+            "probe",
+            "rescue",
+            "candidate",
+            "ranking",
+            "payload",
+            "digest",
+        ),
+    ),
+)
+
+_SEALED_EXTRACT_DIGEST = "9f3d587b9b7ccefe3ce1982493a78a47f22d294d5e1e1e7fa1333f662c1bbf75"
+
+
+def test_sealed_corpus_matches_pre_change_extract_digest() -> None:
+    assert len(_sealed_texts()) >= 500
+    assert _sealed_stream_sha256() == _SEALED_EXTRACT_DIGEST
+
+
+def test_sealed_corpus_covers_declared_shapes() -> None:
+    texts = _sealed_texts()
+    joined = "\n".join(texts)
+    assert "`src/mnemoseed/retrieve/cues.py`" in joined
+    assert "`CueExtractor`" in joined
+    assert "`PRD-387`" in joined
+    assert "`修复了版本链的分片问题`" in joined
+    assert "G:\\Development\\MnemoSeed" in joined
+    assert "/home/bob/work/Opmiere/retriever.py" in joined
+    assert "src/mnemoseed/capture/scorer.py" in joined
+    assert "mcp__n8n_mcp__get_node" in joined
+    assert "memory.recall" in joined
+    assert "scorer.py" in joined
+    assert any(len(re.findall(r"\b[a-z][a-z0-9_-]{2,}\b", text)) > 24 for text in texts)
+    assert any(text.count("`") >= 34 for text in texts)
+
+
+def test_shadow_entities_parity_on_sealed_corpus() -> None:
+    for text in _sealed_texts():
+        for config in _SEALED_CONFIGS:
+            extractor = CueExtractor(config)
+            assert extractor.shadow_entities(text) == extractor.extract(text).cues.entities
+
+
+def test_lexical_shadow_token_goldens() -> None:
+    for text, config, expected in _Q5_CASES:
+        assert lexical_shadow_tokens(text, config) == expected
+
+
+# --------------------------------------------------------- shadow entity surface
+
+
+def test_shadow_entities_mask_backticked_spans() -> None:
+    extractor = CueExtractor()
+    assert extractor.shadow_entities("`src/mnemoseed/retrieve/cues.py`") == ["src/mnemoseed/retrieve/cues.py"]
+    assert extractor.shadow_entities("`修复了版本链的分片问题`") == ["修复了版本链的分片问题"]
+
+
+def test_shadow_entities_order_and_casefold_dedup() -> None:
+    text = "`connect_pool` then `Connect_Pool` and `retryQueue`"
+    extractor = CueExtractor()
+    assert extractor.shadow_entities(text) == ["connect_pool", "retryQueue"]
+    assert extractor.shadow_entities(text) == extractor.extract(text).cues.entities
+
+
+def test_shadow_entities_honors_entities_cap() -> None:
+    text = "AlphaOne BetaTwo GammaThree DeltaFour"
+    assert CueExtractor(CueConfig(entities_cap=2)).shadow_entities(text) == ["AlphaOne", "BetaTwo"]
+    assert CueExtractor(CueConfig(entities_cap=3)).shadow_entities(text) == [
+        "AlphaOne",
+        "BetaTwo",
+        "GammaThree",
+    ]
+
+
+def test_shadow_entities_cap_boundaries() -> None:
+    text = " ".join(f"Alpha{i:02d}Zed" for i in range(30))
+    for cap in (23, 24, 25, 30):
+        assert len(CueExtractor(CueConfig(entities_cap=cap)).shadow_entities(text)) == cap
+
+
+def test_shadow_entities_honors_cjk_run_min() -> None:
+    text = "修复了版本链的分片问题"
+    configured = CueExtractor(CueConfig(cjk_run_min=5))
+    assert configured.shadow_entities(text) == configured.extract(text).cues.entities
+    assert configured.shadow_entities(text) == []
+    assert CueExtractor().shadow_entities(text) == ["修复", "版本链", "分片"]
+
+
+def test_shadow_entities_omit_tools_projects_and_intent() -> None:
+    extractor = CueExtractor()
+    tool_text = "called mcp__n8n_mcp__get_node and memory.recall"
+    result = extractor.extract(tool_text)
+    assert "mcp__n8n_mcp__get_node" in result.cues.tools_used
+    assert "memory.recall" in result.cues.tools_used
+    assert extractor.shadow_entities(tool_text) == []
+    intent_text = "this bug keeps crashing — fix the traceback"
+    assert extractor.extract(intent_text).intent is Intent.DEBUG
+    assert extractor.shadow_entities(intent_text) == []
+    project_text = "the Opmiere repo needs a v2"
+    assert extractor.extract(project_text).cues.project == "Opmiere"
+    assert extractor.shadow_entities(project_text) == []
+
+
+def test_shadow_entities_never_call_extract(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("extract must not run on the shadow path")
+
+    monkeypatch.setattr(CueExtractor, "extract", boom)
+    assert CueExtractor().shadow_entities("LanceDb loader config") == ["LanceDb"]
+
+
+def test_shadow_tokens_never_call_extract(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("extract must not run on the shadow path")
+
+    monkeypatch.setattr(CueExtractor, "extract", boom)
+    assert lexical_shadow_tokens("LanceDb loader config", None) == ("LanceDb", "loader", "config")
+
+
+def test_shadow_skips_tool_project_and_intent_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("shadow path must not scan tools, projects or intent")
+
+    monkeypatch.setattr(cues_module, "_classify_intent", boom)
+    monkeypatch.setattr(cues_module, "_resolve_project", boom)
+    monkeypatch.setattr(cues_module, "_is_tool_name", boom)
+    text = "the bug in `retryQueue` at G:/Development/Opmiere/core and memory.recall mcp__n8n_mcp__get_node"
+    assert CueExtractor().shadow_entities(text) == ["retryQueue", "core"]
+    assert lexical_shadow_tokens(text, None) == (
+        "retryQueue",
+        "core",
+        "bug",
+        "memory",
+        "recall",
+        "mcp__n8n_mcp__get_node",
+    )
+
+
+def test_shadow_tokens_use_passed_config_positionally() -> None:
+    text = "FooBar BazQux CorgePlugh GraultThud"
+    assert lexical_shadow_tokens(text, CueConfig(entities_cap=2)) == ("FooBar", "BazQux")
+
+
+def test_tools_are_not_derived_from_capped_entities() -> None:
+    text = " ".join(f"`runTask{i:02d}`" for i in range(20))
+    capped = CueExtractor(CueConfig(entities_cap=2)).extract(text)
+    assert capped.cues.entities == ["runTask00", "runTask01"]
+    assert capped.cues.tools_used == [f"runTask{i:02d}" for i in range(8)]
+    wide = CueExtractor(CueConfig(tools_cap=20)).extract(text)
+    assert len(wide.cues.entities) == 16
+    assert wide.cues.tools_used == [f"runTask{i:02d}" for i in range(20)]

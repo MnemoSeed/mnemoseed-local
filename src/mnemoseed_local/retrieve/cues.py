@@ -15,6 +15,7 @@ Red lines respected:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -831,6 +832,20 @@ def _chomp(tok: str) -> str:
     return tok.lstrip("([{<\"'`").rstrip(".,;:!?)]}>\"'`")
 
 
+def _path_mentions(masked: str) -> Iterator[tuple[bool, int, list[str]]]:
+    for strong, pattern in ((True, _PATH_STRONG), (False, _PATH_REL)):
+        for m in pattern.finditer(masked):
+            tok = _chomp(m.group(1))
+            if len(tok) < 2 or ".." in tok:
+                continue
+            segments = _path_segments(tok)
+            if not segments:
+                continue
+            if segments[-1].casefold() in _PROSE_TAILS:
+                continue
+            yield strong, m.start(), segments
+
+
 # ------------------------------------------------------------- tool shapes
 
 
@@ -903,21 +918,10 @@ class CueExtractor:
     def config(self) -> CueConfig:
         return self._config
 
-    def extract(
-        self,
-        text: str,
-        *,
-        host: str | None = None,
-        project: str | None = None,
-        time_bucket: str | None = None,
-    ) -> ExtractedCues:
-        """Extract cues from ``text``; context params ride through as weak cues."""
-        masked = _mask_backticks(text)
+    def _entities(self, text: str, masked: str) -> list[tuple[int, str]]:
         entities: list[tuple[int, str]] = []
-        tools: list[tuple[int, str]] = []
-        projects: list[tuple[int, str]] = []
 
-        # backticked identifiers (also the tool-name shapes inside backticks)
+        # backticked identifiers
         for m in _BACKTICK.finditer(text):
             inner_start = m.start(1)
             inner = m.group(1)
@@ -930,8 +934,6 @@ class CueExtractor:
                 if not tok or not any(ch.isalnum() for ch in tok) or tok.isdigit():
                     continue
                 entities.append((pos, tok))
-                if _is_tool_name(tok):
-                    tools.append((pos, tok))
 
         # capitalized ASCII tokens and all-caps ID-shaped tokens
         for pattern in (_CAP_TOKEN, _CAP_ID_TOKEN):
@@ -950,27 +952,59 @@ class CueExtractor:
             if tok.rsplit(".", 1)[-1].casefold() in _FILE_EXTENSIONS:
                 entities.append((m.start(), tok))
 
-        # path tokens: basename entities + project mentions
-        for strong, pattern in ((True, _PATH_STRONG), (False, _PATH_REL)):
-            for m in pattern.finditer(masked):
-                tok = _chomp(m.group(1))
-                if len(tok) < 2 or ".." in tok:
+        # path basenames
+        for _, pos, segments in _path_mentions(masked):
+            if not segments[-1].isdigit():
+                entities.append((pos, segments[-1]))
+
+        return entities
+
+    def shadow_entities(self, text: str) -> list[str]:
+        """Read-side entity scan: the same deduplicated, capped entities as
+        ``extract().cues.entities``. Never called on the capture path.
+        """
+        masked = _mask_backticks(text)
+        return _dedup_cap(self._entities(text, masked), self._config.entities_cap)
+
+    def extract(
+        self,
+        text: str,
+        *,
+        host: str | None = None,
+        project: str | None = None,
+        time_bucket: str | None = None,
+    ) -> ExtractedCues:
+        """Extract cues from ``text``; context params ride through as weak cues."""
+        masked = _mask_backticks(text)
+        entities = self._entities(text, masked)
+        tools: list[tuple[int, str]] = []
+        projects: list[tuple[int, str]] = []
+
+        # backticked tool shapes
+        for m in _BACKTICK.finditer(text):
+            inner_start = m.start(1)
+            inner = m.group(1)
+            cursor = 0
+            for raw in inner.split():
+                idx = inner.find(raw, cursor)
+                pos = inner_start + idx
+                cursor = idx + len(raw)
+                tok = _chomp(raw)
+                if not tok or not any(ch.isalnum() for ch in tok) or tok.isdigit():
                     continue
-                segments = _path_segments(tok)
-                if not segments:
-                    continue
-                if segments[-1].casefold() in _PROSE_TAILS:
-                    continue
-                if not segments[-1].isdigit():
-                    entities.append((m.start(), segments[-1]))
-                if len(segments) >= 2 and _first_seg_is_hostname(segments[0]):
-                    repo = _url_repo(segments)
-                    if repo is not None:
-                        projects.append((m.start(), repo))
-                elif strong or len(segments) == 2:
-                    root = _resolve_project(segments)
-                    if root is not None:
-                        projects.append((m.start(), root))
+                if _is_tool_name(tok):
+                    tools.append((pos, tok))
+
+        # path tokens: project mentions
+        for strong, pos, segments in _path_mentions(masked):
+            if len(segments) >= 2 and _first_seg_is_hostname(segments[0]):
+                repo = _url_repo(segments)
+                if repo is not None:
+                    projects.append((pos, repo))
+            elif strong or len(segments) == 2:
+                root = _resolve_project(segments)
+                if root is not None:
+                    projects.append((pos, root))
 
         # explicit project nouns ("X repo / X 项目")
         for m in _NOUN_PROJECT.finditer(text):
@@ -1050,8 +1084,10 @@ def lexical_shadow_tokens(text: str, config: CueConfig | None = None) -> tuple[s
         seen.add(folded)
         tokens.append(value)
 
-    for entity in extractor.extract(text).cues.entities:
+    for entity in extractor.shadow_entities(text):
         add(entity)
     for match in _SHADOW_TOKEN_RE.finditer(text):
         add(match.group(0))
+        if len(tokens) >= _SHADOW_TOKEN_CAP:
+            break
     return tuple(tokens[:_SHADOW_TOKEN_CAP])
