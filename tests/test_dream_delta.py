@@ -48,6 +48,7 @@ from mnemoseed_local.dream import (
     resolve_delta_budget,
     resume_boundary,
 )
+from mnemoseed_local.dream import delta as delta_module
 from mnemoseed_local.dream.merge import MergeOutcome, Merger
 from mnemoseed_local.dream.pipeline import DreamPipeline
 from mnemoseed_local.dream.snapshot import FileSnapshotter, Snapshot, SnapshotChunk
@@ -156,6 +157,88 @@ def test_estimate_tokens_english_accuracy_bounds() -> None:
 def test_estimate_tokens_mixed_cjk_and_ascii() -> None:
     # "你好" = 2 CJK tokens; " world" = 6 non-CJK chars -> ceil(6/4) = 2
     assert estimate_tokens("你好 world") == 4
+
+
+_LITERAL_CJK_RANGES: tuple[tuple[int, int], ...] = (
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0x3040, 0x309F),
+    (0x30A0, 0x30FF),
+    (0xAC00, 0xD7AF),
+)
+
+
+def _reference_estimate_tokens(text: str) -> int:
+    cjk = sum(1 for ch in text if any(low <= ord(ch) <= high for low, high in _LITERAL_CJK_RANGES))
+    return cjk + (len(text) - cjk + 3) // 4
+
+
+def test_cjk_re_matches_exactly_the_five_literal_ranges_over_every_code_point() -> None:
+    corpus = "".join(chr(code) for code in range(0x110000))
+    in_range = {code for low, high in _LITERAL_CJK_RANGES for code in range(low, high + 1)}
+    expected_codes = [code for code in range(0x110000) if code in in_range]
+    expected = "".join(chr(code) for code in expected_codes)
+    assert "".join(delta_module.CJK_RE.findall(corpus)) == expected
+    assert [match.start() for match in delta_module.CJK_RE.finditer(corpus)] == expected_codes
+    assert [code for code in range(0x110000) if delta_module._is_cjk(chr(code))] == expected_codes
+    assert len(expected_codes) == sum(high - low + 1 for low, high in _LITERAL_CJK_RANGES) == 38960
+
+
+def test_cjk_re_range_boundaries_and_non_cjk_astral_code_points() -> None:
+    def in_ranges(code: int) -> bool:
+        return any(low <= code <= high for low, high in _LITERAL_CJK_RANGES)
+
+    for low, high in _LITERAL_CJK_RANGES:
+        for member in (low - 1, low, high, high + 1):
+            expected = in_ranges(member)
+            assert (delta_module.CJK_RE.fullmatch(chr(member)) is not None) is expected, hex(member)
+            assert (delta_module.CJK_RE.search(chr(member)) is not None) is expected, hex(member)
+            assert delta_module._is_cjk(chr(member)) is expected, hex(member)
+    for code in (0x0000, 0x007F, 0x2026, 0x33FF, 0x4DC0, 0x4DFF, 0xA000, 0x303F, 0x3100, 0xD7B0):
+        assert not in_ranges(code), hex(code)
+        assert delta_module.CJK_RE.fullmatch(chr(code)) is None, hex(code)
+        assert not delta_module._is_cjk(chr(code)), hex(code)
+    for code in (0x10000, 0x20000, 0x2A6DF, 0x10FFFF):
+        assert not in_ranges(code), hex(code)
+        assert delta_module.CJK_RE.fullmatch(chr(code)) is None, hex(code)
+        assert not delta_module._is_cjk(chr(code)), hex(code)
+
+
+def test_estimate_tokens_mod_four_rounding_matches_reference_formula() -> None:
+    assert [estimate_tokens("a" * length) for length in range(9)] == [0, 1, 1, 1, 1, 2, 2, 2, 2]
+    assert [estimate_tokens("梦" * length) for length in range(6)] == [0, 1, 2, 3, 4, 5]
+    assert [estimate_tokens("a" * length + "梦") for length in range(9)] == [
+        1,
+        2,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        3,
+    ]
+    assert [estimate_tokens("梦" + "a" * length) for length in range(9)] == [
+        1,
+        2,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        3,
+    ]
+    samples = ["", "你好 world", "a梦b", "abc梦", "mixed 混合 123 text"]
+    for length in range(0, 13):
+        samples.append("a" * length)
+        samples.append("梦" * length)
+        for cjk in ("\u3400", "\u4dbf", "\u4e00", "\u9fff", "\u3040", "\u309f", "\u30a0", "\u30ff"):
+            for other in range(0, 10):
+                samples.append("a" * other + cjk)
+                samples.append(cjk + "b" * other)
+    for sample in samples:
+        assert estimate_tokens(sample) == _reference_estimate_tokens(sample), sample
 
 
 # ---------------------------------------------------------------- delta packing
