@@ -257,12 +257,16 @@ def test_active_focal_surface_does_not_inject_low_decay_chunk(
 
 
 def test_consolidated_reachability_sizing_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """#576 sizing fixture: counts consolidated memories and classifies each as
-    reachable through its original chunk, graph-only, or unreachable on the
-    explicit recall surface. The fixture is reproducible run to run."""
+    """#576 sizing fixture: counts consolidated memories, including CJK prose,
+    and classifies each as reachable through its original chunk, graph-only,
+    or unreachable on the explicit recall surface. The fixture is reproducible
+    run to run."""
     with _memory(tmp_path, monkeypatch, neutral=True) as (service, stores, _config_value):
         prose_text = "LanternLedger keeps the nightly checkpoint vault at midnight"
         low_text = "LanternLedger archives the weekly checkpoint manifest at dawn"
+        cjk_text = "青灯账本在午夜保存每日检查点的保险库"
+        cjk_unreachable_text = "花园笔记记录土壤与天气变化"
+        cjk_unrelated_query = "火山岩石与河流地貌的地质变化"
         # Two merged memories whose prose matches their query: reachable through
         # the verbatim original even though both are consolidated.
         _seed_chunk(
@@ -287,11 +291,24 @@ def test_consolidated_reachability_sizing_fixture(tmp_path: Path, monkeypatch: p
             decay=0.8,
             consolidated=True,
         )
+        # CJK families: the exact Chinese query prose reaches its merged
+        # original (similarity 1.0, no consolidated gate), while an unrelated
+        # Chinese query leaves its merged original unreachable by query.
+        _seed_chunk(stores, "mem-cjk-reachable", cjk_text, decay=0.8, consolidated=True)
+        _seed_chunk(
+            stores,
+            "mem-cjk-unreachable",
+            cjk_unreachable_text,
+            decay=0.8,
+            consolidated=True,
+        )
         families = {
             "mem-prose": ("mem-prose", None, prose_text),
             "mem-low": ("mem-low", None, low_text),
             "mem-graph-only": ("mem-graph-only", "node-graph-only", "LanternLedger checkpoint"),
             "mem-unreachable": ("mem-unreachable", None, "completely unrelated question about rocks"),
+            "mem-cjk-reachable": ("mem-cjk-reachable", None, cjk_text),
+            "mem-cjk-unreachable": ("mem-cjk-unreachable", None, cjk_unrelated_query),
         }
         consolidated_rows = [
             chunk
@@ -324,12 +341,15 @@ def test_consolidated_reachability_sizing_fixture(tmp_path: Path, monkeypatch: p
             "mem-low": "reachable",
             "mem-graph-only": "graph_only",
             "mem-unreachable": "unreachable",
+            "mem-cjk-reachable": "reachable",
+            "mem-cjk-unreachable": "unreachable",
         }
+        assert set(first) == set(families)
         counts = {
             "total": len(families),
             "reachable": sum(1 for value in first.values() if value == "reachable"),
             "graph_only": sum(1 for value in first.values() if value == "graph_only"),
             "unreachable": sum(1 for value in first.values() if value == "unreachable"),
         }
-        assert counts == {"total": 4, "reachable": 2, "graph_only": 1, "unreachable": 1}
+        assert counts == {"total": 6, "reachable": 3, "graph_only": 1, "unreachable": 2}
         assert counts["reachable"] + counts["graph_only"] + counts["unreachable"] == counts["total"]
