@@ -60,7 +60,7 @@ from difflib import SequenceMatcher
 from enum import StrEnum
 from typing import Any
 
-from mnemoseed_local.dream.delta import _CJK_RANGES, estimate_tokens
+from mnemoseed_local.dream.delta import CJK_RE, estimate_tokens
 from mnemoseed_local.retrieve.hybrid import Candidate, HybridRecall
 from mnemoseed_local.schema.graph import GraphNode
 from mnemoseed_local.schema.stamp import ChunkStamp, is_explicit_pin
@@ -77,7 +77,7 @@ from mnemoseed_local.storage.ports import (
 # ---------------------------------------------------------------- config
 
 TRUNCATION_MARKER = "…"
-_CJK_RE = re.compile("[" + "".join(f"\\U{low:08x}-\\U{high:08x}" for low, high in _CJK_RANGES) + "]")
+_CJK_RE = CJK_RE
 _MARKER_CJK = len(_CJK_RE.findall(TRUNCATION_MARKER))
 _MARKER_OTHER = len(TRUNCATION_MARKER) - _MARKER_CJK
 

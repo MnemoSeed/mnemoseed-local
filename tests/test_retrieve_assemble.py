@@ -25,7 +25,9 @@ from score_support import seed_score
 from track_support import TrackRetrievers
 
 from mnemoseed_local.daemon.memory import MemoryService
+from mnemoseed_local.dream import delta as delta_module
 from mnemoseed_local.dream.delta import estimate_tokens
+from mnemoseed_local.retrieve import assemble as assemble_module
 from mnemoseed_local.retrieve.assemble import (
     TRUNCATION_MARKER,
     AssembleConfig,
@@ -423,6 +425,67 @@ def test_clip_text_boundary_oracles_for_bisect_and_none_branch() -> None:
     assert _reference_clip(long_text, 5) == expected_long
 
 
+_LONG_ASCII = "long memory " * 100  # 1200 non-CJK chars -> 300 tokens
+_LONG_CJK = "记忆片段" * 50  # 200 CJK chars -> 200 tokens
+_LONG_MIXED = "混合 mixed 123 " * 20  # 260 chars, 40 CJK -> 95 tokens
+
+
+def test_clip_text_and_estimate_tokens_golden_for_long_ascii_cjk_mixed() -> None:
+    assert estimate_tokens(_LONG_ASCII) == 300
+    assert estimate_tokens(_LONG_CJK) == 200
+    assert estimate_tokens(_LONG_MIXED) == 95
+    assert _clip_text(_LONG_ASCII, 120) == (_LONG_ASCII[:479] + TRUNCATION_MARKER, 120, True)
+    assert _clip_text(_LONG_ASCII, 40) == (_LONG_ASCII[:159] + TRUNCATION_MARKER, 40, True)
+    assert _clip_text(_LONG_CJK, 120) == (_LONG_CJK[:119] + TRUNCATION_MARKER, 120, True)
+    assert _clip_text(_LONG_CJK, 40) == (_LONG_CJK[:39] + TRUNCATION_MARKER, 40, True)
+    assert _clip_text(_LONG_MIXED, 120) == (_LONG_MIXED, 95, False)
+    assert _clip_text(_LONG_MIXED, 40) == (_LONG_MIXED[:105] + TRUNCATION_MARKER, 40, True)
+    for text in (_LONG_ASCII, _LONG_CJK, _LONG_MIXED):
+        full = estimate_tokens(text)
+        budgets = (1, 2, 3, 4, 5, 7, 10, 16, 32, 64, 120, full - 1, full, full + 1)
+        for budget in budgets:
+            expected = _reference_clip(text, budget)
+            assert _clip_text(text, budget) == expected, (text[:20], budget)
+            assert _clip_text(text, budget, full) == expected, (text[:20], budget)
+
+
+def test_assemble_uses_the_shared_compiled_cjk_regex() -> None:
+    assert assemble_module._CJK_RE is delta_module.CJK_RE
+    assert assemble_module._MARKER_CJK == len(delta_module.CJK_RE.findall(TRUNCATION_MARKER))
+    assert assemble_module._MARKER_CJK == 0
+    assert assemble_module._MARKER_OTHER == len(TRUNCATION_MARKER) == 1
+
+
+def test_assemble_module_body_compiles_no_cjk_pattern(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+    import re as re_module
+    import sys
+
+    compiled: list[str] = []
+    real_compile = re_module.compile
+
+    def spy(pattern: str, *args: object, **kwargs: object) -> object:
+        compiled.append(pattern)
+        return real_compile(pattern, *args, **kwargs)  # type: ignore[arg-type]
+
+    def cjk_patterns() -> list[str]:
+        return [pattern for pattern in compiled if re_module.search(pattern, "梦")]
+
+    spec = importlib.util.spec_from_file_location("_assemble_probe", assemble_module.__file__)
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "_assemble_probe", probe)
+    monkeypatch.setattr(re_module, "compile", spy)
+    spec.loader.exec_module(probe)
+    assert probe._CJK_RE is delta_module.CJK_RE
+    assert cjk_patterns() == []
+
+    compiled.clear()
+    clipped, tokens, truncated = assemble_module._clip_text("a" * 500 + "梦", 40)
+    assert (clipped, tokens, truncated) == ("a" * 159 + TRUNCATION_MARKER, 40, True)
+    assert cjk_patterns() == []
+
+
 def test_long_entry_is_truncated_and_served_with_provenance_and_wire_fields(stack) -> None:
     text = "long memory " * 100  # 300 tokens
     _write(stack, _chunk("c_long", text, entities=("LanceDb",), session_id="sess-7", ingested_at=42.0))
@@ -462,6 +525,48 @@ def test_long_entry_is_truncated_and_served_with_provenance_and_wire_fields(stac
     assert wire["entries"][0]["original_tokens"] == estimate_tokens(text)
 
     assert _assemble(stack, recall, config) == result
+
+
+def test_golden_long_ascii_payload_original_delivered_and_truncation(stack) -> None:
+    _write(stack, _chunk("c_long_ascii", _LONG_ASCII, entities=("LanceDb",), session_id="sess-ascii"))
+    result = _assemble(
+        stack,
+        _recall(stack, "lancedb loader", _query_cues(("LanceDb",))),
+        AssembleConfig(top_k=3, budget_tokens=120),
+    )
+    assert [entry.id for entry in result.entries] == ["c_long_ascii"]
+    entry = result.entries[0]
+    assert entry.original_tokens == 300
+    assert entry.delivered_tokens == entry.tokens == 120
+    assert entry.truncated is True
+    assert entry.text == _LONG_ASCII[:479] + TRUNCATION_MARKER
+    assert result.tokens_used == 120
+    assert result.dropped_count == 0
+    wire_entry = MemoryService._entry_payload(entry)
+    assert wire_entry["original_tokens"] == 300
+    assert wire_entry["delivered_tokens"] == 120
+    assert wire_entry["truncated"] is True
+
+
+def test_golden_long_cjk_payload_original_delivered_and_truncation(stack) -> None:
+    _write(stack, _chunk("c_long_cjk", _LONG_CJK, entities=("LanceDb",), session_id="sess-cjk"))
+    result = _assemble(
+        stack,
+        _recall(stack, "lancedb loader", _query_cues(("LanceDb",))),
+        AssembleConfig(top_k=3, budget_tokens=120),
+    )
+    assert [entry.id for entry in result.entries] == ["c_long_cjk"]
+    entry = result.entries[0]
+    assert entry.original_tokens == 200
+    assert entry.delivered_tokens == entry.tokens == 120
+    assert entry.truncated is True
+    assert entry.text == _LONG_CJK[:119] + TRUNCATION_MARKER
+    assert result.tokens_used == 120
+    assert result.dropped_count == 0
+    wire_entry = MemoryService._entry_payload(entry)
+    assert wire_entry["original_tokens"] == 200
+    assert wire_entry["delivered_tokens"] == 120
+    assert wire_entry["truncated"] is True
 
 
 def test_truncated_prefix_stays_on_multibyte_character_boundary(stack) -> None:

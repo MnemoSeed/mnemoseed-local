@@ -32,6 +32,7 @@ Pure arithmetic, no network.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
@@ -87,15 +88,19 @@ def _is_cjk(char: str) -> bool:
     return any(lo <= code <= hi for lo, hi in _CJK_RANGES)
 
 
+# Compiled once from _CJK_RANGES; shared by the token estimator and the
+# assembler's truncation search.
+CJK_RE = re.compile("[" + "".join(f"\\U{low:08x}-\\U{high:08x}" for low, high in _CJK_RANGES) + "]")
+
+
 def estimate_tokens(text: str) -> int:
     """Deterministic local token estimate for one text.
 
     Formula: one token per CJK char plus ceil of the remaining chars over four
     (a documented chars/4 token approximation for English prose, exact for CJK).
     """
-    cjk = sum(1 for ch in text if _is_cjk(ch))
-    other = len(text) - cjk
-    return cjk + (other + 3) // 4
+    cjk = len(CJK_RE.findall(text))
+    return cjk + (len(text) - cjk + 3) // 4
 
 
 # ---------------------------------------------------------------- graph digest seam
