@@ -255,6 +255,31 @@ def test_near_duplicate_ranked_thresholds(stack) -> None:
     assert ranked[1][1] == pytest.approx(0.95, abs=1e-6)
 
 
+def test_find_exact_text_profile_scoped_exact_and_deterministic(stack) -> None:
+    """find_exact_text: raw equality within one profile; historical duplicates
+    resolve to the lowest chunk_id; multi-line, quoted and CJK text round-trip."""
+    assert stack.vector.find_exact_text(PROFILE, "missing") is None
+    text = "user: 你好，'世界'\nassistant: \"quoted\" line\n第二行"
+    dense = stack.embed.embed(text).dense
+    sparse = SparseVector((), ())
+    upsert_with_score(stack, make_stamp("b-dup", text, decay=0.6), dense, sparse)
+    upsert_with_score(stack, make_stamp("a-dup", text, decay=0.4), dense, sparse)
+    stack.vector.upsert_chunk(make_stamp("bob-1", text, profile_id="bob"), dense, sparse)
+
+    hit = stack.vector.find_exact_text(PROFILE, text)
+    assert hit is not None
+    assert hit.chunk_id == "a-dup"
+    assert hit.profile_id == PROFILE
+    assert hit.text == text
+    assert hit.decay_weight == pytest.approx(0.4, abs=1e-6)
+
+    bob_hit = stack.vector.find_exact_text("bob", text)
+    assert bob_hit is not None and bob_hit.chunk_id == "bob-1"
+    assert stack.vector.find_exact_text("carol", text) is None
+    assert stack.vector.find_exact_text(PROFILE, text.upper()) is None
+    assert stack.vector.find_exact_text(PROFILE, text + " ") is None
+
+
 def test_upsert_chunks_bulk(stack) -> None:
     """B6 batch write: upsert_chunks persists every entry in one commit; each
     chunk is independently readable afterward."""

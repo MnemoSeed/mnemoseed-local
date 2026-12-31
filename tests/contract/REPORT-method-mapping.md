@@ -8,13 +8,14 @@ Driver family covered by the `stack` fixture:
 
 - embedded: lancedb_embedded + sqlite_graph + sqlite_meta + synthetic embedder
 
-## VectorStore (16 methods)
+## VectorStore (17 methods)
 
 | Method | Contract test |
 |---|---|
 | capabilities | `test_contract_vector.py::test_capabilities` |
 | delete_chunk | `test_contract_vector.py::test_delete_chunk` |
 | distinct_profile_ids | `test_contract_vector.py::test_distinct_profile_ids` |
+| find_exact_text | `test_contract_vector.py::test_find_exact_text_profile_scoped_exact_and_deterministic` |
 | get_chunk | `test_contract_vector.py::test_upsert_get_roundtrip` |
 | get_dense | `test_contract_vector.py::test_get_dense_batch_projection` |
 | list_chunks | `test_contract_vector.py::test_list_chunks_filter_pagination` |

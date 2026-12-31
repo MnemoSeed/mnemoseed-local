@@ -31,7 +31,7 @@ from mnemoseed_local.capture.stamper import (
 from mnemoseed_local.schema.stamp import ChunkStamp, CognitiveTier, Cues, EmotionCue, Provenance
 from mnemoseed_local.schema.turn import HostId, Turn, TurnRole, TurnStep
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
-from mnemoseed_local.storage.ports import SparseVector, WeightUpdate
+from mnemoseed_local.storage.ports import EmbeddingResult, SparseVector, WeightUpdate
 
 SESSION = "sess-stamp-1"
 PROFILE = "prof-main"
@@ -68,6 +68,17 @@ class _FakeVectorStore:
 
     def near_duplicate(self, vector: Sequence[float], threshold: float, profile_id: str) -> list[ChunkStamp]:
         return [chunk for chunk, _ in self.near_duplicate_ranked(vector, threshold, profile_id)]
+
+    def find_exact_text(self, profile_id: str, text: str) -> ChunkStamp | None:
+        matches = sorted(
+            (
+                chunk
+                for chunk in self.chunks.values()
+                if chunk.profile_id == profile_id and chunk.text == text
+            ),
+            key=lambda chunk: chunk.chunk_id,
+        )
+        return matches[0] if matches else None
 
     def near_duplicate_ranked(
         self, vector: Sequence[float], threshold: float, profile_id: str
@@ -156,6 +167,16 @@ def _scored(
         causal_reasons=[],
         features={},
     )
+
+
+class _CountingEmbedder:
+    def __init__(self) -> None:
+        self._inner = SyntheticEmbedder()
+        self.calls: list[str] = []
+
+    def embed(self, text: str) -> EmbeddingResult:
+        self.calls.append(text)
+        return self._inner.embed(text)
 
 
 def _writer(store: _FakeVectorStore, clock: _Clock, pool: ScorePool | None = None) -> StampWriter:
@@ -454,6 +475,68 @@ def test_no_near_duplicate_writes_new_chunk() -> None:
     assert outcome.kind is WriteOutcomeKind.NEW_CHUNK
     assert len(store.upserts) == 1
     assert store.probe_thresholds == [0.85]  # B6 single probe at the conflict threshold
+
+
+def test_same_exact_text_twice_reinforces_without_second_probe_or_embed() -> None:
+    store = _FakeVectorStore()
+    clock = _Clock()
+    embedder = _CountingEmbedder()
+    writer = StampWriter(store=store, embedder=embedder, clock=clock)
+    scored = _scored("以后都用 pnpm")
+    ctx = WriteContext(profile_id=PROFILE)
+
+    first = writer.write(scored, ctx)
+    second = writer.write(scored, ctx)
+
+    assert first.kind is WriteOutcomeKind.NEW_CHUNK
+    assert second.kind is WriteOutcomeKind.REINFORCED
+    assert second.chunk_id == first.chunk_id
+    assert second.similarity is None
+    assert len(store.upserts) == 1
+    assert len(store.probe_thresholds) == 1
+    assert len(embedder.calls) == 1
+
+
+def test_exact_text_hit_rebounces_decay_without_probe_or_embed() -> None:
+    store = _FakeVectorStore()
+    existing = _existing("user: 以后都用 pnpm", decay=0.7)
+    store.chunks[existing.chunk_id] = existing
+    embedder = _CountingEmbedder()
+    writer = StampWriter(store=store, embedder=embedder, clock=_Clock())
+
+    outcome = writer.write(_scored("以后都用 pnpm"), WriteContext(profile_id=PROFILE))
+
+    assert outcome.kind is WriteOutcomeKind.REINFORCED
+    assert outcome.chunk_id == existing.chunk_id
+    assert outcome.similarity is None
+    assert store.upserts == []
+    assert store.probe_thresholds == []
+    assert embedder.calls == []
+    update = store.weight_updates[existing.chunk_id]
+    assert update.decay_weight == pytest.approx(0.8)
+    assert update.last_reinforced == pytest.approx(1000.0)
+
+
+def test_exact_text_hit_skips_consistency_conflict_and_prediction_error_credit() -> None:
+    store = _FakeVectorStore()
+    clock = _Clock()
+    pool = ScorePool(clock=clock)
+    text = "以后都不用 tabs，统一用空格"
+    existing = _existing(f"user: {text}", decay=0.7)
+    store.chunks[existing.chunk_id] = existing
+    store.script[0.9] = [existing]
+    store.script[0.85] = [existing]
+    embedder = _CountingEmbedder()
+    writer = StampWriter(store=store, embedder=embedder, clock=clock, pool=pool)
+
+    outcome = writer.write(_scored(text), WriteContext(profile_id=PROFILE))
+
+    assert outcome.kind is WriteOutcomeKind.REINFORCED
+    assert outcome.chunk_id == existing.chunk_id
+    assert store.reconcile_flags == set()
+    assert pool.stats(PROFILE) is None
+    assert store.probe_thresholds == []
+    assert embedder.calls == []
 
 
 def test_write_many_batches_new_chunk_upserts_into_one_call() -> None:

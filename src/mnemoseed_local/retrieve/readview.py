@@ -16,8 +16,8 @@ constructed once per service lifetime; shadow failures degrade fail-closed
 (the original hits return, the observability counter moves, recall proceeds).
 
 ``ScoreReader`` in the same module is the single read seam for chunk scores:
-it overlays every stamp-producing port method (``get_chunk``, ``search``,
-``list_chunks``, ``snapshot_read``, ``near_duplicate``,
+it overlays every stamp-producing port method (``get_chunk``, ``find_exact_text``,
+``search``, ``list_chunks``, ``snapshot_read``, ``near_duplicate``,
 ``near_duplicate_ranked``) with the score store's current values, so the
 vector driver never has to know the score store exists.
 """
@@ -133,6 +133,9 @@ class RecallVectorView:
 
     def get_chunk(self, chunk_id: str) -> ChunkStamp | None:
         return self._inner.get_chunk(chunk_id)
+
+    def find_exact_text(self, profile_id: str, text: str) -> ChunkStamp | None:
+        return self._inner.find_exact_text(profile_id, text)
 
     def delete_chunk(self, chunk_id: str) -> None:
         self._inner.delete_chunk(chunk_id)
@@ -260,11 +263,16 @@ class ScoreReader:
 
     # -------------------------------------------------------------- reads
 
-    def get_chunk(self, chunk_id: str) -> ChunkStamp | None:
-        chunk = self._inner.get_chunk(chunk_id)
+    def _overlaid_one(self, chunk: ChunkStamp | None) -> ChunkStamp | None:
         if chunk is None:
             return None
         return self._overlaid([chunk], 1)[0]
+
+    def get_chunk(self, chunk_id: str) -> ChunkStamp | None:
+        return self._overlaid_one(self._inner.get_chunk(chunk_id))
+
+    def find_exact_text(self, profile_id: str, text: str) -> ChunkStamp | None:
+        return self._overlaid_one(self._inner.find_exact_text(profile_id, text))
 
     def search(
         self,
