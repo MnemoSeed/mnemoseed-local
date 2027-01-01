@@ -482,7 +482,8 @@ def _merge(
     """Fuse both track pools into one order-insensitive ranked recall.
 
     ``query_text`` supplies the query content terms of the candidate-pool
-    lexical content term; a direct call that omits it scores that term 0.0.
+    lexical content term; a direct call that omits it leaves the candidates
+    untouched, and freshly built track candidates carry a zero term.
     """
     active_config = config if config is not None else HybridConfig()
     merged_candidates = _apply_lexical_content(
@@ -522,8 +523,9 @@ def _apply_lexical_content(
 ) -> list[Candidate]:
     """Rebuild chunk breakdowns with the candidate-pool lexical content term.
 
-    A zero weight or a missing query returns the candidates untouched; graph
-    candidates and textless items are never documents and keep a zero term.
+    A zero weight or a missing query returns the candidates untouched, so a
+    freshly built track candidate carries a zero term; graph candidates and
+    textless items are never documents and keep a zero term either way.
     """
     if config.weight_lexical_content == 0.0 or not query_text:
         return list(candidates)
@@ -541,6 +543,7 @@ def _apply_lexical_content(
         rebuilt[position] = _rebuild_candidate(
             candidate,
             config,
+            short_term_activation=candidate.breakdown.short_term_activation,
             lexical_content=lexical_content,
             selection_score=candidate.selection_score,
         )

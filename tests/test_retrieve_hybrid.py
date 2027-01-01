@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,12 +21,14 @@ from score_support import seed_score
 from track_support import TrackRetrievers
 
 from mnemoseed_local.retrieve import hybrid as hybrid_module
-from mnemoseed_local.retrieve.cues import ExtractedCues, Intent, extract_cues
+from mnemoseed_local.retrieve.activation import ActivationSnapshot, ShortTermActivation
+from mnemoseed_local.retrieve.cues import ExtractedCues, Intent, extract_cues, pool_lexical_content
 from mnemoseed_local.retrieve.hybrid import (
     Candidate,
     HybridConfig,
     HybridRecall,
     ScoreBreakdown,
+    _breakdown,
     _merge,
 )
 from mnemoseed_local.schema.graph import Edge, GraphNode, NodeType, RelType
@@ -1412,3 +1415,86 @@ def test_lexical_content_adds_no_storage_read(stack) -> None:
 
     assert counts[0.0] == counts[5.0]
     assert counts[0.0] == {"search": 1}
+
+
+def test_lexical_content_pool_skips_chunk_candidates_without_text(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9))
+    config = replace(HybridConfig(weight_lexical_content=5.0), min_similarity=-1e9)
+    retriever = stack.retrievers.build(config)
+    vector_candidates, floor_dropped = retriever._vector_track(
+        "lancedb loader", _query_cues().cues, _PROFILE, stack.vector, stack.embed, config
+    )
+    ghost_breakdown = _breakdown(
+        semantic=0.0,
+        cue_overlap=0.0,
+        decay_weight=0.0,
+        graph_centrality=0.0,
+        config=config,
+    )
+    textless = [
+        Candidate("chunk", "ghost-none", "vector", None, 0.0, ghost_breakdown),
+        Candidate(
+            "chunk", "ghost-node", "vector", _node("ghost", NodeType.PREFERENCE, ()), 0.0, ghost_breakdown
+        ),
+        Candidate(
+            "chunk",
+            "ghost-int",
+            "vector",
+            SimpleNamespace(text=42),
+            0.0,
+            ghost_breakdown,
+        ),
+    ]
+
+    merged = _merge(
+        [*vector_candidates, *textless],
+        [],
+        config=config,
+        floor_dropped=floor_dropped,
+        query_text="lancedb loader",
+    )
+    by_id = {candidate.id: candidate for candidate in merged.candidates}
+    expected = pool_lexical_content(["lancedb loader"], "lancedb loader")[0]
+
+    assert by_id["c_a"].breakdown.lexical_content == pytest.approx(expected)
+    for ghost in ("ghost-none", "ghost-node", "ghost-int"):
+        assert by_id[ghost].breakdown.lexical_content == 0.0
+
+
+def test_activation_composes_with_the_lexical_content_pass(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_b", "other", decay=0.9, entities=("LanceDb",)))
+    config = replace(HybridConfig(weight_lexical_content=5.0), min_similarity=-1e9)
+    retriever = stack.retrievers.build(config)
+    activation = ShortTermActivation(
+        enabled=True,
+        half_life=10.0,
+        boost_value=2.0,
+        capacity=8,
+        clock=lambda: 100.0,
+    )
+    activation.refresh("chunk:c_a", profile_id=_PROFILE, session_id="s1", now=100.0)
+    cues = _query_cues(("LanceDb",))
+
+    def recall(snapshot: ActivationSnapshot | None) -> HybridRecall:
+        return retriever.recall(
+            "lancedb loader",
+            cues,
+            profile_id=_PROFILE,
+            vector_store=stack.vector,
+            graph_store=stack.graph,
+            embedder=stack.embed,
+            activation_snapshot=snapshot,
+            session_id="s1",
+            now=100.0,
+        )
+
+    off = next(candidate for candidate in recall(None).candidates if candidate.id == "c_a")
+    on = next(candidate for candidate in recall(activation.snapshot()).candidates if candidate.id == "c_a")
+
+    assert off.breakdown.lexical_content > 0.0
+    assert on.breakdown.lexical_content == off.breakdown.lexical_content
+    assert on.selection_score == off.score
+    assert on.breakdown.short_term_activation == pytest.approx(off.score * 2.0)
+    assert on.breakdown.total == pytest.approx(off.score + on.breakdown.short_term_activation)
+    assert on.score == on.breakdown.total

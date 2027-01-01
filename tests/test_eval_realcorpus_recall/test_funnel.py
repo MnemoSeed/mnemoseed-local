@@ -171,8 +171,9 @@ def _candidate(
             "decay_weight": 1.0,
             "graph_centrality": 0.0,
             "cooccurrence": 0.0,
-            "short_term_activation": 0.0,
             "total": 0.6,
+            "short_term_activation": 0.0,
+            "lexical_content": 0.0,
         },
     )
 

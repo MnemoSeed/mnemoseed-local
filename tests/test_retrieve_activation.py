@@ -17,6 +17,7 @@ from mnemoseed_local.retrieve.hybrid import (
     HybridConfig,
     HybridRecall,
     ScoreBreakdown,
+    _apply_lexical_content,
     _breakdown,
     _merge,
 )
@@ -363,3 +364,23 @@ def test_activation_threads_lexical_content_into_the_total() -> None:
     )
     assert scored.score == scored.breakdown.total
     assert scored.selection_score == breakdown.total
+
+
+def test_lexical_content_pass_preserves_the_activation_term() -> None:
+    config = HybridConfig(weight_lexical_content=5.0)
+    breakdown = _breakdown(
+        semantic=0.2,
+        cue_overlap=0.3,
+        decay_weight=0.4,
+        graph_centrality=0.5,
+        config=config,
+        short_term_activation=0.6,
+    )
+    candidate = replace(_candidate("one", breakdown.total), breakdown=breakdown)
+
+    rebuilt = _apply_lexical_content([candidate], config, "one")[0]
+
+    assert rebuilt.breakdown.lexical_content > 0.0
+    assert rebuilt.breakdown.short_term_activation == 0.6
+    assert rebuilt.breakdown.total == pytest.approx(breakdown.total + 5.0 * rebuilt.breakdown.lexical_content)
+    assert rebuilt.score == rebuilt.breakdown.total

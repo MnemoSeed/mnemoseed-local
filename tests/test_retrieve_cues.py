@@ -839,7 +839,7 @@ def test_tools_are_not_derived_from_capped_entities() -> None:
 # ------------------------------------------------------- lexical content term
 
 _STOPWORDS_SHA256 = "586d64ae46428ad138a4cffa4f42a25cfafc26e29f0e8732d844efd25173b5d5"
-_RULE_SUMMARY_SHA256 = "ad384854b01529e0218c4fb9dfc15417f5adf0afa0f35836adde37c9447fafcf"
+_RULE_SUMMARY_SHA256 = "e11bb75215c0490978d7334f2e8a7734e2aaac7ead8a1204af3ab89c9c155d56"
 _LONG_QUERY = " ".join(f"t{i:02d}" for i in range(1, 41))
 
 
@@ -849,7 +849,7 @@ def test_lexical_content_constants_are_frozen() -> None:
     assert cues_module.LEXICAL_BM25_B == 0.75
     assert cues_module.LEXICAL_BM25_NORM == 1.0
     assert cues_module.LEXICAL_QUERY_TERM_CAP == 32
-    assert cues_module.LEXICAL_DOC_CHAR_CAP == 16000
+    assert cues_module.LEXICAL_DOC_CHAR_CAP == 8000
 
 
 def test_standardize_folds_case_diacritics_and_width_keeping_punctuation() -> None:
@@ -1016,7 +1016,7 @@ def test_content_lexical_rule_summary_binds_the_rule_identity() -> None:
     assert summary["stopwords"] == sorted(cues_module._CAP_STOPWORDS)
     assert summary["stopwords_sha256"] == _STOPWORDS_SHA256
     assert summary["query_term_cap"] == 32
-    assert summary["doc_char_cap"] == 16000
+    assert summary["doc_char_cap"] == 8000
     assert summary["bm25_k1"] == "1.2"
     assert summary["bm25_b"] == "0.75"
     assert summary["bm25_norm"] == "1.0"

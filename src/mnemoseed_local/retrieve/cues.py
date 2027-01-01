@@ -1108,7 +1108,7 @@ LEXICAL_BM25_K1 = 1.2
 LEXICAL_BM25_B = 0.75
 LEXICAL_BM25_NORM = 1.0
 LEXICAL_QUERY_TERM_CAP = 32
-LEXICAL_DOC_CHAR_CAP = 16000
+LEXICAL_DOC_CHAR_CAP = 8000
 
 #: Score field order the lexical content term is appended to.
 LEXICAL_TERM_ORDER: tuple[str, ...] = (
@@ -1135,11 +1135,11 @@ _LEXICAL_GLUE_SPLIT = re.compile(f"[{re.escape(_CJK_GLUE_STR)}]")
 
 def standardize(text: str) -> str:
     """NFKD, casefolded, combining marks stripped; punctuation is kept."""
+    if text.isascii():
+        return text.casefold()
     if not unicodedata.is_normalized("NFKD", text):
         text = unicodedata.normalize("NFKD", text)
     folded = text.casefold()
-    if folded.isascii():
-        return folded
     marks = [ch for ch in set(folded) if unicodedata.category(ch) == "Mn"]
     if not marks:
         return folded
