@@ -16,6 +16,9 @@ COVERAGE: dict[str, dict[str, str]] = {
         "capabilities": "test_contract_vector.py::test_capabilities",
         "upsert_chunk": "test_contract_vector.py::test_upsert_get_roundtrip",
         "get_chunk": "test_contract_vector.py::test_upsert_get_roundtrip",
+        "find_exact_text": (
+            "test_contract_vector.py::test_find_exact_text_profile_scoped_exact_and_deterministic"
+        ),
         "delete_chunk": "test_contract_vector.py::test_delete_chunk",
         "search": "test_contract_vector.py::test_search_profile_isolation_and_metadata_filters",
         "near_duplicate": "test_contract_vector.py::test_near_duplicate_thresholds",
@@ -158,7 +161,8 @@ COVERAGE: dict[str, dict[str, str]] = {
 # create_profile (the insert-only duplicate guard behind POST /api/v1/profiles).
 # VectorStore grew to 15 with distinct_profile_ids (observational captured-
 # namespace enumeration behind the doctor's unknown-profile check) and to 16
-# with get_dense (Atlas CHUNKS-ONLY PCA dense projection).
+# with get_dense (Atlas CHUNKS-ONLY PCA dense projection), and to 17 with
+# find_exact_text (exact raw text identity on the capture write path).
 # GraphStore grew to 23 with set_read_conflict + clear_read_conflict (read-side
 # reversible evidence pointer backing the read-conflict annotation), and to 26
 # with atomic reconciliation apply plus pending/mark audit-outbox repair.
@@ -169,7 +173,7 @@ COVERAGE: dict[str, dict[str, str]] = {
 # write — one transaction, carrier + two NODE ledger rows, typed dedup), and to
 # 51 with the append-only consumption-evidence ledger write and read seams.
 EXPECTED_METHOD_COUNTS: dict[str, int] = {
-    "VectorStore": 16,
+    "VectorStore": 17,
     "GraphStore": 28,
     "MetaStore": 51,
     "Embedder": 3,

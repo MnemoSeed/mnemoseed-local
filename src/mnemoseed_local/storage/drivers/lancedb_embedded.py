@@ -1090,6 +1090,19 @@ class LanceDbEmbeddedStore:
         rows = self._table.search().where(f"chunk_id = {_escape(chunk_id)}").limit(1).to_list()
         return self._stamps(rows)[0] if rows else None
 
+    def find_exact_text(self, profile_id: str, text: str) -> ChunkStamp | None:
+        """Exact raw text within one profile; historical duplicates pick the
+        lowest ``chunk_id``. Unindexed scan; stamp read via ``_stamps``."""
+        where = f"profile_id = {_escape(profile_id)} AND text = {_escape(text)}"
+        rows = (
+            self._table.search()
+            .where(where)
+            .order_by([ColumnOrdering(column_name="chunk_id", ascending=True)])
+            .limit(1)
+            .to_list()
+        )
+        return self._stamps(rows)[0] if rows else None
+
     def search(
         self,
         dense: Sequence[float],

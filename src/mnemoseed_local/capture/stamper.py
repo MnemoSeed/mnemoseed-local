@@ -265,11 +265,12 @@ class StampWriter:
     def write(self, scored: ScoredTurn, ctx: WriteContext, *, credit_pool: bool = True) -> WriteOutcome:
         """Write one durable scored turn; returns the outcome.
 
-        The chunk text is embedded and probed against the store: a strong and
-        consistent near-duplicate reinforces the existing chunk in place, a
-        conflict (>= 0.85 similarity) flags the hit chunk needs_reconcile and
-        credits the pool with the prediction-error bonus, anything else is
-        upserted as a fresh chunk.
+        The chunk text is checked for an exact-text hit under the profile before
+        embedding; a hit reinforces the existing chunk in place. Otherwise it is
+        embedded and probed against the store: a strong and consistent
+        near-duplicate reinforces the existing chunk in place, a conflict (>= 0.85
+        similarity) flags the hit chunk needs_reconcile and credits the pool with
+        the prediction-error bonus, anything else is upserted as a fresh chunk.
         """
         pending = self._decide(scored, ctx, self._clock())
         self._flush_single(pending, scored, ctx, credit_pool=credit_pool)
@@ -313,15 +314,24 @@ class StampWriter:
     def _decide(self, scored: ScoredTurn, ctx: WriteContext, now: float) -> _PendingWrite:
         """Probe + near-duplicate decision for one turn, with no persistence.
 
-        Pure of store writes: a single ranked probe at the conflict threshold
-        serves both the strong (>= reinforce) and band (>= conflict) sets, so
-        the drain path runs one ANN search per turn instead of two. The result
-        carries the concrete persistence action (new chunk / weight update /
-        reconcile flag) for the caller to apply single or batched.
+        An exact assembled-text hit under the profile short-circuits before
+        embedding and returns a reinforcement; otherwise a single ranked probe
+        at the conflict threshold serves both the strong (>= reinforce) and band
+        (>= conflict) sets, so the drain path runs one ANN search per turn
+        instead of two. The result carries the concrete persistence action (new
+        chunk / weight update / reconcile flag) for the caller to apply single
+        or batched.
         """
         stamp = self._assemble(scored, ctx, now)
-        embedded = self._embedder.embed(stamp.text)
         config = self._config
+        exact = self._store.find_exact_text(ctx.profile_id, stamp.text)
+        if exact is not None:
+            rebound = min(1.0, exact.decay_weight + config.reinforce_bonus)
+            return _PendingWrite(
+                WriteOutcome(WriteOutcomeKind.REINFORCED, exact.chunk_id),
+                weight_update=WeightUpdate(exact.chunk_id, decay_weight=rebound, last_reinforced=now),
+            )
+        embedded = self._embedder.embed(stamp.text)
 
         # B6 single probe: near_duplicate_ranked at the conflict threshold
         # returns everything >= 0.85 (sorted desc); strong membership is those

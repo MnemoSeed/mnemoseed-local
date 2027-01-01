@@ -1270,6 +1270,17 @@ class VectorStore(Protocol):
     def get_chunk(self, chunk_id: str) -> ChunkStamp | None:
         raise NotImplementedError
 
+    def find_exact_text(self, profile_id: str, text: str) -> ChunkStamp | None:
+        """The chunk carrying exactly ``text`` within one profile (D5 isolation).
+
+        Exact raw string equality only: no normalization, casefold or trimming.
+        ``None`` when no row matches; historical duplicates sharing the text
+        resolve to the deterministic representative with the lowest
+        ``chunk_id``. The stamp is read under the same score/split rules as
+        ``get_chunk``. The lookup scans the profile's rows unindexed.
+        """
+        raise NotImplementedError
+
     def delete_chunk(self, chunk_id: str) -> None:
         raise NotImplementedError
 

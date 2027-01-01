@@ -59,6 +59,17 @@ class _FakeVectorStore:
     def near_duplicate(self, vector: Sequence[float], threshold: float, profile_id: str) -> list[ChunkStamp]:
         return [chunk for chunk, _ in self.near_duplicate_ranked(vector, threshold, profile_id)]
 
+    def find_exact_text(self, profile_id: str, text: str) -> ChunkStamp | None:
+        matches = sorted(
+            (
+                chunk
+                for chunk in self.chunks.values()
+                if chunk.profile_id == profile_id and chunk.text == text
+            ),
+            key=lambda chunk: chunk.chunk_id,
+        )
+        return matches[0] if matches else None
+
     def near_duplicate_ranked(
         self, vector: Sequence[float], threshold: float, profile_id: str
     ) -> list[tuple[ChunkStamp, float]]:

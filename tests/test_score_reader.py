@@ -254,6 +254,14 @@ class _FakeVector:
         self.calls.append("near_duplicate_ranked")
         return [(stamp, 0.95) for stamp in self._stamps]
 
+    def find_exact_text(self, profile_id: str, text: str) -> ChunkStamp | None:
+        self.calls.append("find_exact_text")
+        matches = sorted(
+            (stamp for stamp in self._stamps if stamp.profile_id == profile_id and stamp.text == text),
+            key=lambda stamp: stamp.chunk_id,
+        )
+        return matches[0] if matches else None
+
     # writers the seam passes through untouched
     def upsert_chunk(self, chunk: ChunkStamp, dense: Sequence[float], sparse: Any = None) -> None:
         self.calls.append("upsert_chunk")
@@ -358,6 +366,7 @@ _PORT_ARGS: dict[str, Any] = {
     "vector": [0.0],
     "threshold": 0.9,
     "profile_id": _PROFILE,
+    "text": "seed text c1",
 }
 
 

@@ -189,6 +189,10 @@ def test_view_reads_pass_through_unenriched(tmp_path: Path) -> None:
     paged = view.list_chunks(ChunkFilter(profile_id=_PROFILE), Page(offset=0, limit=10))
     assert [chunk.cues.entities for chunk in paged.items] == [[]]
     assert view.get_chunk(stamp.chunk_id) is not None
+    exact = view.find_exact_text(_PROFILE, stamp.text)
+    assert exact is not None
+    assert exact.chunk_id == stamp.chunk_id
+    assert view.find_exact_text(_PROFILE, "absent exact text") is None
     assert view.distinct_profile_ids() == {_PROFILE}
 
 
