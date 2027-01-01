@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from score_support import seed_score
 
+from mnemoseed_local.capture.stamper import ConsistencyVerdict, NearDuplicateChecker
 from mnemoseed_local.config import Config, load_config
 from mnemoseed_local.daemon.memory import (
     _RESIDUE_SCAN_LIMIT,
@@ -411,6 +412,30 @@ class TestExactTextIdentity:
         assert stored.needs_reconcile is False
         assert [_chunk.chunk_id for _chunk in _rows(stores)] == ["drift-same"]
 
+    def test_exact_identity_precedes_an_in_band_neighbour(self, service) -> None:
+        """Identity is resolved by exact text before the geometric probe: a
+        verbatim row outside the band still wins over an in-band neighbour that
+        holds different wording, and that neighbour stands untouched."""
+        svc, stores, _config = service
+        neighbour_text = "AtlasDb keeps the export window in another timezone"
+        self._seed_drifted(stores, "drift-exact", decay_weight=0.5)
+        _seed_chunk(stores, "in-band-neighbour", neighbour_text, dense=_dense(self.TEXT))
+
+        result = svc.remember(profile_id=_PROFILE, text=self.TEXT)
+
+        assert result == {"outcome": "reinforced", "chunk_id": "drift-exact"}
+        exact = stores.vector.get_chunk("drift-exact")
+        assert exact.decay_weight == pytest.approx(0.6)
+        assert [event.action for event in exact.provenance.history] == ["created"]
+        neighbour = stores.vector.get_chunk("in-band-neighbour")
+        assert neighbour.text == neighbour_text
+        assert neighbour.decay_weight == pytest.approx(1.0)
+        assert [event.action for event in neighbour.provenance.history] == ["created"]
+        assert sorted(_chunk.chunk_id for _chunk in _rows(stores)) == [
+            "drift-exact",
+            "in-band-neighbour",
+        ]
+
     def test_exact_repin_lookup_is_profile_scoped(self, service) -> None:
         """Exact identity is resolved inside the caller's profile only: the same
         text stored under another profile neither reinforces nor blocks the pin."""
@@ -472,6 +497,52 @@ class TestExactTextIdentity:
         assert again == {"outcome": "reinforced", "chunk_id": "drift-rules"}
         kept = stores.vector.get_chunk("drift-rules")
         assert {(tuple(rule["value"]), rule["scope"]) for rule in kept.rules} == expected
+
+    def test_band_identical_branch_still_reinforces_when_the_lookup_misses(
+        self, service, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A write landing between the exact lookup and the probe is still
+        reinforced by the band branch, with the same persistence: rebound weight
+        in the vector row and in the score store."""
+        svc, stores, _config = service
+        _seed_chunk(stores, "band-same", self.TEXT, dense=_dense(self.TEXT), decay_weight=0.5)
+        monkeypatch.setattr(stores.vector, "find_exact_text", lambda profile_id, text: None)
+
+        result = svc.remember(profile_id=_PROFILE, text=self.TEXT)
+
+        assert result == {"outcome": "reinforced", "chunk_id": "band-same"}
+        stored = stores.vector.get_chunk("band-same")
+        assert stored.decay_weight == pytest.approx(0.6)
+        assert stored.text == self.TEXT
+        assert [event.action for event in stored.provenance.history] == ["created"]
+        assert stores.scores.get_many(["band-same"])["band-same"].decay_weight == pytest.approx(0.6)
+        assert [_chunk.chunk_id for _chunk in _rows(stores)] == ["band-same"]
+
+    def test_self_conflicting_exact_repin_flags_needs_reconcile(self, service) -> None:
+        """The exact branch runs the conflict verdict before reinforcing: a
+        stored statement that contradicts itself is flagged, its text stands,
+        and the branch stamps no score row."""
+        svc, stores, _config = service
+        text = "AtlasDb prefers pnpm but the team switched to npm for package management"
+        assert NearDuplicateChecker().check(text, text) is ConsistencyVerdict.CONFLICT
+        _seed_chunk(
+            stores,
+            "drift-conflict",
+            text,
+            dense=_blend(text, self.FILLER, cosine=self.DRIFT),
+            decay_weight=0.5,
+        )
+        stores.scores.delete_scores(["drift-conflict"])
+
+        result = svc.remember(profile_id=_PROFILE, text=text)
+
+        assert result == {"outcome": "needs_reconcile", "chunk_id": "drift-conflict"}
+        stored = stores.vector.get_chunk("drift-conflict")
+        assert stored.text == text
+        assert stored.needs_reconcile is True
+        assert [event.action for event in stored.provenance.history] == ["created"]
+        assert stores.scores.get_many(["drift-conflict"]) == {}
+        assert [_chunk.chunk_id for _chunk in _rows(stores)] == ["drift-conflict"]
 
     @pytest.mark.parametrize("variant", [TEXT.lower(), TEXT + " "])
     def test_case_and_space_variants_of_the_stored_text_never_hit_the_exact_path(
