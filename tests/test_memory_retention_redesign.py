@@ -11,12 +11,17 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any
 
 import pytest
 from score_support import seed_score
 
 from mnemoseed_local.config import Config, load_config
-from mnemoseed_local.daemon.memory import CAPTURED_CHAT_SOURCE, MemoryService
+from mnemoseed_local.daemon.memory import (
+    _RESIDUE_SCAN_LIMIT,
+    CAPTURED_CHAT_SOURCE,
+    MemoryService,
+)
 from mnemoseed_local.schema.stamp import (
     EXPLICIT_PIN_SOURCE,
     ChunkStamp,
@@ -28,7 +33,7 @@ from mnemoseed_local.schema.stamp import (
 from mnemoseed_local.storage.drivers import lancedb_embedded, sqlite_graph, sqlite_meta
 from mnemoseed_local.storage.drivers.synthetic_embedder import SyntheticEmbedder
 from mnemoseed_local.storage.factory import Stores, build_stores
-from mnemoseed_local.storage.ports import ChunkFilter, Page, StoredProfile
+from mnemoseed_local.storage.ports import ChunkFilter, Page, RecallRule, StoredProfile
 from mnemoseed_local.storage.registry import (
     EMBED_DRIVERS,
     GRAPH_DRIVERS,
@@ -107,11 +112,13 @@ def _seed_chunk(
     decay_weight: float = 1.0,
     source: str = EXPLICIT_PIN_SOURCE,
     entities: tuple[str, ...] = (),
+    profile: str = _PROFILE,
+    rules: list[dict[str, Any]] | None = None,
 ) -> str:
     sparse = _EMBEDDER.embed(text).sparse
     stamp = ChunkStamp(
         chunk_id=chunk_id,
-        profile_id=_PROFILE,
+        profile_id=profile,
         text=text,
         cognitive_tier=CognitiveTier.TIER_1,
         model_id="test-model",
@@ -125,10 +132,16 @@ def _seed_chunk(
         ),
         decay_weight=decay_weight,
         ingested_at=1_700_000_000.0,
+        rules=rules or [],
     )
     stores.vector.upsert_chunk(stamp, dense, sparse)
     seed_score(stores.scores, stamp)
     return chunk_id
+
+
+def _rows(stores: Stores, profile: str = _PROFILE) -> list[ChunkStamp]:
+    page = stores.vector.list_chunks(ChunkFilter(profile_id=profile), Page(offset=0, limit=100))
+    return list(page.items)
 
 
 # ------------------------------------------------------------ supersede-in-place
@@ -346,6 +359,165 @@ class TestSupersedeInPlace:
         stored = stores.vector.get_chunk("weak-same")
         assert stored.decay_weight == pytest.approx(0.6)
         assert [event.action for event in stored.provenance.history] == ["created"]
+
+
+# ------------------------------------------------------------ exact-text identity
+
+
+class TestExactTextIdentity:
+    """design/09 §3.3: raw exact text resolves identity before the geometric
+    probe, so a verbatim re-pin reinforces at any embedding drift."""
+
+    TEXT = "AtlasDb keeps the nightly export window at 02:00 UTC"
+    FILLER = "unrelated filler body text"
+    DRIFT = 0.55
+
+    @classmethod
+    def _seed_drifted(cls, stores: Stores, chunk_id: str, **kwargs: Any) -> str:
+        return _seed_chunk(
+            stores,
+            chunk_id,
+            cls.TEXT,
+            dense=_blend(cls.TEXT, cls.FILLER, cosine=cls.DRIFT),
+            **kwargs,
+        )
+
+    def test_identical_repin_below_the_band_reinforces_instead_of_duplicating(
+        self, service, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A verbatim re-pin whose embedding drifted out of the band reinforces
+        the stored chunk: one row, rebound weight, provenance untouched, and the
+        stored text is embedded exactly once."""
+        svc, stores, _config = service
+        self._seed_drifted(stores, "drift-same", decay_weight=0.5)
+        calls: list[str] = []
+        original_embed = stores.embed.embed
+
+        def counting_embed(text: str):
+            calls.append(text)
+            return original_embed(text)
+
+        monkeypatch.setattr(stores.embed, "embed", counting_embed)
+
+        result = svc.remember(profile_id=_PROFILE, text=self.TEXT)
+
+        assert result == {"outcome": "reinforced", "chunk_id": "drift-same"}
+        assert calls == [self.TEXT]
+        stored = stores.vector.get_chunk("drift-same")
+        assert stored.decay_weight == pytest.approx(0.6)
+        assert stored.text == self.TEXT
+        assert stored.provenance.source == EXPLICIT_PIN_SOURCE
+        assert [event.action for event in stored.provenance.history] == ["created"]
+        assert stored.needs_reconcile is False
+        assert [_chunk.chunk_id for _chunk in _rows(stores)] == ["drift-same"]
+
+    def test_exact_repin_lookup_is_profile_scoped(self, service) -> None:
+        """Exact identity is resolved inside the caller's profile only: the same
+        text stored under another profile neither reinforces nor blocks the pin."""
+        svc, stores, _config = service
+        stores.meta.upsert_profile(StoredProfile(profile_id="other"))
+        self._seed_drifted(stores, "foreign-pin", decay_weight=0.5, profile="other")
+
+        result = svc.remember(profile_id=_PROFILE, text=self.TEXT)
+
+        assert result["outcome"] == "new_chunk"
+        assert result["chunk_id"] != "foreign-pin"
+        foreign = stores.vector.get_chunk("foreign-pin")
+        assert foreign.decay_weight == pytest.approx(0.5)
+        assert [event.action for event in foreign.provenance.history] == ["created"]
+        assert [_chunk.chunk_id for _chunk in _rows(stores)] == [result["chunk_id"]]
+
+    def test_capture_identical_below_the_band_only_reinforces(self, service) -> None:
+        """A captured write identical to a stored pin reinforces it: the pin's
+        source, text and history stand, never rewritten by the capture."""
+        svc, stores, _config = service
+        self._seed_drifted(stores, "drift-pin", decay_weight=0.5)
+
+        result = svc.remember(profile_id=_PROFILE, text=self.TEXT, capture=True)
+
+        assert result == {"outcome": "reinforced", "chunk_id": "drift-pin"}
+        stored = stores.vector.get_chunk("drift-pin")
+        assert stored.text == self.TEXT
+        assert stored.provenance.source == EXPLICIT_PIN_SOURCE
+        assert [event.action for event in stored.provenance.history] == ["created"]
+        assert stored.decay_weight == pytest.approx(0.6)
+        assert [_chunk.chunk_id for _chunk in _rows(stores)] == ["drift-pin"]
+
+    def test_exact_repin_below_the_band_merges_rules(self, service) -> None:
+        """The exact branch merges incoming standing rules with the stored ones;
+        a later rules-free re-pin never clears them."""
+        svc, stores, _config = service
+        seeded = {
+            "kind": "exclude_entities",
+            "value": ["a"],
+            "ttl_turns": 1,
+            "scope": "session",
+            "session_id": "sx",
+        }
+        self._seed_drifted(stores, "drift-rules", decay_weight=0.5, rules=[seeded])
+
+        result = svc.remember(
+            profile_id=_PROFILE,
+            text=self.TEXT,
+            rules=[RecallRule(kind="exclude_entities", value=["b"], ttl_turns=5, scope="profile")],
+        )
+
+        assert result == {"outcome": "reinforced", "chunk_id": "drift-rules"}
+        expected = {(("a",), "session"), (("b",), "profile")}
+        merged = stores.vector.get_chunk("drift-rules")
+        assert {(tuple(rule["value"]), rule["scope"]) for rule in merged.rules} == expected
+
+        again = svc.remember(profile_id=_PROFILE, text=self.TEXT)
+
+        assert again == {"outcome": "reinforced", "chunk_id": "drift-rules"}
+        kept = stores.vector.get_chunk("drift-rules")
+        assert {(tuple(rule["value"]), rule["scope"]) for rule in kept.rules} == expected
+
+    @pytest.mark.parametrize("variant", [TEXT.lower(), TEXT + " "])
+    def test_case_and_space_variants_of_the_stored_text_never_hit_the_exact_path(
+        self, service, variant: str
+    ) -> None:
+        """Exact identity is raw equality: a case or trailing-space variant is a
+        revised wording that supersedes in place, never an exact re-pin."""
+        svc, stores, _config = service
+        _seed_chunk(stores, "stored-pin", self.TEXT, dense=_dense(variant))
+
+        result = svc.remember(profile_id=_PROFILE, text=variant)
+
+        assert result == {"outcome": "superseded", "chunk_id": "stored-pin"}
+        stored = stores.vector.get_chunk("stored-pin")
+        assert stored.text == variant
+        assert [event.action for event in stored.provenance.history] == ["created", "superseded"]
+        assert [_chunk.chunk_id for _chunk in _rows(stores)] == ["stored-pin"]
+
+    def test_exact_repin_still_invalidates_the_residue_cache(
+        self, service, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An exact re-pin is a write: the warmed residue block is dropped and
+        the next explicit recall rescans."""
+        svc, stores, _config = service
+        self._seed_drifted(stores, "dead-drift", decay_weight=0.05)
+        original_list_chunks = stores.vector.list_chunks
+        scans = {"count": 0}
+
+        def counting_list_chunks(*args: Any, **kwargs: Any):
+            page = kwargs.get("page", args[1] if len(args) > 1 else None)
+            if page is not None and getattr(page, "limit", None) == _RESIDUE_SCAN_LIMIT:
+                scans["count"] += 1
+            return original_list_chunks(*args, **kwargs)
+
+        monkeypatch.setattr(stores.vector, "list_chunks", counting_list_chunks)
+        svc.recall(profile_id=_PROFILE, query=self.FILLER)
+        warm = svc.recall(profile_id=_PROFILE, query=self.FILLER)
+        assert warm["memory"]["index_residue"]["cached"] is True
+        before = scans["count"]
+
+        result = svc.remember(profile_id=_PROFILE, text=self.TEXT)
+
+        assert result == {"outcome": "reinforced", "chunk_id": "dead-drift"}
+        after = svc.recall(profile_id=_PROFILE, query=self.FILLER)
+        assert after["memory"]["index_residue"]["cached"] is False
+        assert scans["count"] > before
 
 
 # ---------------------------------------------------------------- index residue
