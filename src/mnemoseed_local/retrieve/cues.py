@@ -1102,7 +1102,7 @@ def lexical_shadow_tokens(text: str, config: CueConfig | None = None) -> tuple[s
 
 #: Rule identity for the candidate-pool lexical content term; any change to the
 #: constants below or to the stopword set bound into the rule summary bumps it.
-LEXICAL_CONTENT_RULE_ID = "mnemoseed-lexical-content/1"
+LEXICAL_CONTENT_RULE_ID = "mnemoseed-lexical-content/2"
 
 LEXICAL_BM25_K1 = 1.2
 LEXICAL_BM25_B = 0.75

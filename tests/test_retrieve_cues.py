@@ -839,12 +839,12 @@ def test_tools_are_not_derived_from_capped_entities() -> None:
 # ------------------------------------------------------- lexical content term
 
 _STOPWORDS_SHA256 = "586d64ae46428ad138a4cffa4f42a25cfafc26e29f0e8732d844efd25173b5d5"
-_RULE_SUMMARY_SHA256 = "e11bb75215c0490978d7334f2e8a7734e2aaac7ead8a1204af3ab89c9c155d56"
+_RULE_SUMMARY_SHA256 = "b6bc7a9dfd65527f9f98e11a2f0f9bb9a56c7d0aabc94968fbfb1e909388e116"
 _LONG_QUERY = " ".join(f"t{i:02d}" for i in range(1, 41))
 
 
 def test_lexical_content_constants_are_frozen() -> None:
-    assert cues_module.LEXICAL_CONTENT_RULE_ID == "mnemoseed-lexical-content/1"
+    assert cues_module.LEXICAL_CONTENT_RULE_ID == "mnemoseed-lexical-content/2"
     assert cues_module.LEXICAL_BM25_K1 == 1.2
     assert cues_module.LEXICAL_BM25_B == 0.75
     assert cues_module.LEXICAL_BM25_NORM == 1.0
@@ -1011,7 +1011,7 @@ def test_content_lexical_rule_summary_binds_the_rule_identity() -> None:
         "df_source",
         "term_order",
     }
-    assert summary["rule_id"] == "mnemoseed-lexical-content/1"
+    assert summary["rule_id"] == "mnemoseed-lexical-content/2"
     assert isinstance(summary["tokenizer"], str)
     assert summary["stopwords"] == sorted(cues_module._CAP_STOPWORDS)
     assert summary["stopwords_sha256"] == _STOPWORDS_SHA256
