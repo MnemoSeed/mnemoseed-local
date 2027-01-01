@@ -14,8 +14,13 @@ Red lines respected:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import re
-from collections.abc import Iterator
+import unicodedata
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -1091,3 +1096,160 @@ def lexical_shadow_tokens(text: str, config: CueConfig | None = None) -> tuple[s
         if len(tokens) >= _SHADOW_TOKEN_CAP:
             break
     return tuple(tokens[:_SHADOW_TOKEN_CAP])
+
+
+# ------------------------------------------------------- lexical content term
+
+#: Rule identity for the candidate-pool lexical content term; any change to the
+#: constants below or to the stopword set bound into the rule summary bumps it.
+LEXICAL_CONTENT_RULE_ID = "mnemoseed-lexical-content/2"
+
+LEXICAL_BM25_K1 = 1.2
+LEXICAL_BM25_B = 0.75
+LEXICAL_BM25_NORM = 1.0
+LEXICAL_QUERY_TERM_CAP = 32
+LEXICAL_DOC_CHAR_CAP = 8000
+
+#: Score field order the lexical content term is appended to.
+LEXICAL_TERM_ORDER: tuple[str, ...] = (
+    "semantic",
+    "cue_overlap",
+    "decay_weight",
+    "graph_centrality",
+    "cooccurrence",
+    "total",
+    "short_term_activation",
+    "lexical_content",
+)
+
+_LEXICAL_DF_SOURCE = "candidate_pool_chunk_documents"
+_LEXICAL_TOKENIZER = (
+    "NFKD -> casefold -> strip Mn marks; [a-z0-9]+ runs (length >= 2); "
+    "[\\u4e00-\\u9fff]+ runs split at glue characters, pieces bigrammed "
+    "(length >= 2) or kept whole (length == 1)"
+)
+
+_LEXICAL_RUN = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+_LEXICAL_GLUE_SPLIT = re.compile(f"[{re.escape(_CJK_GLUE_STR)}]")
+
+
+def standardize(text: str) -> str:
+    """NFKD, casefolded, combining marks stripped; punctuation is kept."""
+    if text.isascii():
+        return text.casefold()
+    if not unicodedata.is_normalized("NFKD", text):
+        text = unicodedata.normalize("NFKD", text)
+    folded = text.casefold()
+    marks = [ch for ch in set(folded) if unicodedata.category(ch) == "Mn"]
+    if not marks:
+        return folded
+    return folded.translate(dict.fromkeys(map(ord, marks)))
+
+
+def _tokens(text: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for match in _LEXICAL_RUN.finditer(standardize(text)):
+        run = match.group(0)
+        if run.isascii():
+            if len(run) >= 2:
+                tokens.append(run)
+            continue
+        for piece in _LEXICAL_GLUE_SPLIT.split(run):
+            if len(piece) == 1:
+                tokens.append(piece)
+            elif len(piece) >= 2:
+                tokens += [piece[index : index + 2] for index in range(len(piece) - 1)]
+    return tuple(tokens)
+
+
+def content_tokens(text: str) -> tuple[str, ...]:
+    """Document stream tokens; English stopwords stay and count in the length."""
+    return _tokens(text[:LEXICAL_DOC_CHAR_CAP])
+
+
+def query_content_terms(query: str) -> tuple[str, ...]:
+    """Query content terms: stopwords dropped, first occurrence kept, capped."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for token in _tokens(query):
+        if token in _CAP_STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        terms.append(token)
+        if len(terms) >= LEXICAL_QUERY_TERM_CAP:
+            break
+    return tuple(terms)
+
+
+def pool_document_frequency(
+    documents: Sequence[Sequence[str]],
+    terms: Sequence[str],
+) -> dict[str, int]:
+    """Pool documents containing each term; a repeating term counts once."""
+    counts = {term: 0 for term in terms}
+    wanted = set(counts)
+    for tokens in documents:
+        for term in wanted.intersection(tokens):
+            counts[term] += 1
+    return counts
+
+
+def pool_bm25(
+    documents: Sequence[Sequence[str]],
+    terms: Sequence[str],
+    document_frequency: Mapping[str, int],
+) -> tuple[float, ...]:
+    """Classical BM25 of each pool document against the query terms."""
+    document_count = len(documents)
+    lengths = [len(tokens) for tokens in documents]
+    average_length = sum(lengths) / document_count if document_count else 0.0
+    if not document_count or average_length <= 0.0 or not terms:
+        return tuple(0.0 for _ in documents)
+    idf: dict[str, float] = {}
+    for term in terms:
+        df = document_frequency.get(term, 0)
+        idf[term] = math.log(1.0 + (document_count - df + 0.5) / (df + 0.5))
+    scores: list[float] = []
+    for tokens, length in zip(documents, lengths, strict=True):
+        frequencies = Counter(tokens)
+        total = 0.0
+        for term in terms:
+            frequency = frequencies.get(term, 0)
+            if frequency == 0:
+                continue
+            denominator = frequency + LEXICAL_BM25_K1 * (
+                1.0 - LEXICAL_BM25_B + LEXICAL_BM25_B * length / average_length
+            )
+            total += idf[term] * frequency * (LEXICAL_BM25_K1 + 1.0) / denominator
+        scores.append(total)
+    return tuple(scores)
+
+
+def pool_lexical_content(documents: Sequence[str], query: str) -> tuple[float, ...]:
+    """Normalized lexical content term of each pool document against the query."""
+    terms = query_content_terms(query)
+    if not terms or not documents:
+        return tuple(0.0 for _ in documents)
+    tokens = [content_tokens(text) for text in documents]
+    raw = pool_bm25(tokens, terms, pool_document_frequency(tokens, terms))
+    return tuple(score / (score + LEXICAL_BM25_NORM) for score in raw)
+
+
+def content_lexical_rule_summary() -> dict[str, object]:
+    """Ledger-only rule summary: identity, stopword binding and caps."""
+    stopwords = sorted(_CAP_STOPWORDS)
+    return {
+        "rule_id": LEXICAL_CONTENT_RULE_ID,
+        "tokenizer": _LEXICAL_TOKENIZER,
+        "stopwords": stopwords,
+        "stopwords_sha256": hashlib.sha256(
+            json.dumps(stopwords, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest(),
+        "query_term_cap": LEXICAL_QUERY_TERM_CAP,
+        "doc_char_cap": LEXICAL_DOC_CHAR_CAP,
+        "bm25_k1": "1.2",
+        "bm25_b": "0.75",
+        "bm25_norm": "1.0",
+        "df_source": _LEXICAL_DF_SOURCE,
+        "term_order": list(LEXICAL_TERM_ORDER),
+    }

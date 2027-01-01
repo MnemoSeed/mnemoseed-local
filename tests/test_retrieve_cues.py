@@ -10,19 +10,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import re
 
 import pytest
 
+from mnemoseed_local.eval.benchmarks.hashing import canonical_json
 from mnemoseed_local.retrieve import cues as cues_module
 from mnemoseed_local.retrieve.cues import (
     CueConfig,
     CueExtractor,
     ExtractedCues,
     Intent,
+    content_lexical_rule_summary,
+    content_tokens,
     extract_cues,
     lexical_shadow_tokens,
+    pool_bm25,
+    pool_document_frequency,
+    pool_lexical_content,
+    query_content_terms,
+    standardize,
 )
 from mnemoseed_local.schema.stamp import Cues
 
@@ -825,3 +834,220 @@ def test_tools_are_not_derived_from_capped_entities() -> None:
     wide = CueExtractor(CueConfig(tools_cap=20)).extract(text)
     assert len(wide.cues.entities) == 16
     assert wide.cues.tools_used == [f"runTask{i:02d}" for i in range(20)]
+
+
+# ------------------------------------------------------- lexical content term
+
+_STOPWORDS_SHA256 = "586d64ae46428ad138a4cffa4f42a25cfafc26e29f0e8732d844efd25173b5d5"
+_RULE_SUMMARY_SHA256 = "b6bc7a9dfd65527f9f98e11a2f0f9bb9a56c7d0aabc94968fbfb1e909388e116"
+_LONG_QUERY = " ".join(f"t{i:02d}" for i in range(1, 41))
+
+
+def test_lexical_content_constants_are_frozen() -> None:
+    assert cues_module.LEXICAL_CONTENT_RULE_ID == "mnemoseed-lexical-content/2"
+    assert cues_module.LEXICAL_BM25_K1 == 1.2
+    assert cues_module.LEXICAL_BM25_B == 0.75
+    assert cues_module.LEXICAL_BM25_NORM == 1.0
+    assert cues_module.LEXICAL_QUERY_TERM_CAP == 32
+    assert cues_module.LEXICAL_DOC_CHAR_CAP == 8000
+
+
+def test_standardize_folds_case_diacritics_and_width_keeping_punctuation() -> None:
+    assert standardize("café / Straße / Ｌｏａｄｅｒ") == "cafe / strasse / loader"
+    assert standardize("lancedb_embedded.py") == "lancedb_embedded.py"
+
+
+def test_content_tokens_keep_stopwords_and_split_identifiers() -> None:
+    assert content_tokens("the lancedb loader") == ("the", "lancedb", "loader")
+    assert len(content_tokens("the lancedb loader")) == 3
+    assert content_tokens("lancedb_embedded") == ("lancedb", "embedded")
+    assert content_tokens("lancedb-loader/v2") == ("lancedb", "loader", "v2")
+
+
+def test_content_tokens_drop_one_character_runs_and_keep_digits() -> None:
+    assert content_tokens("a b 12 x1") == ("12", "x1")
+
+
+def test_content_tokens_cjk_bigrams_and_glue_split_goldens() -> None:
+    assert content_tokens("我们的服务") == ("服务",)
+    assert content_tokens("加载器") == ("加载", "载器")
+    assert content_tokens("记录导入") == ("记录", "录导", "导入")
+    assert content_tokens("的了") == ()
+
+
+def test_content_tokens_cap_bounds_the_document_text() -> None:
+    inside = "zz " * 10 + "lancedb"
+    beyond = "zz " * (cues_module.LEXICAL_DOC_CHAR_CAP // 3) + "lancedb"
+
+    assert "lancedb" in content_tokens(inside)
+    assert len(beyond) > cues_module.LEXICAL_DOC_CHAR_CAP
+    assert "lancedb" not in content_tokens(beyond)
+
+
+def test_query_content_terms_drop_stopwords_dedup_and_cap() -> None:
+    assert query_content_terms("the lancedb loader") == ("lancedb", "loader")
+    assert query_content_terms("lancedb lancedb Loader") == ("lancedb", "loader")
+    assert query_content_terms("的了") == ()
+    assert query_content_terms("the and of") == ()
+    assert query_content_terms("") == ()
+
+    terms = query_content_terms(_LONG_QUERY)
+    assert len(terms) == cues_module.LEXICAL_QUERY_TERM_CAP
+    assert terms[0] == "t01"
+    assert terms[-1] == "t32"
+    assert "t33" not in terms
+
+
+def test_pool_document_frequency_counts_distinct_documents() -> None:
+    documents = [
+        content_tokens("lancedb lancedb lancedb"),
+        content_tokens("other"),
+        content_tokens("lancedb loader"),
+    ]
+
+    assert pool_document_frequency(documents, ("lancedb", "loader")) == {"lancedb": 2, "loader": 1}
+    assert pool_document_frequency([content_tokens("lancedb")], ("lancedb",)) == {"lancedb": 1}
+    assert pool_document_frequency([], ("lancedb",)) == {"lancedb": 0}
+
+
+def test_pool_bm25_matches_the_classical_formula() -> None:
+    single = pool_bm25([("lancedb",)], ("lancedb",), {"lancedb": 1})
+    shared = pool_bm25([("lancedb",), ("lancedb",)], ("lancedb",), {"lancedb": 2})
+
+    assert single[0] == pytest.approx(math.log(4.0 / 3.0), abs=1e-9)
+    assert shared[0] == pytest.approx(math.log(1.2), abs=1e-9)
+    assert pool_bm25([("other",), ("other",)], ("lancedb",), {"lancedb": 0}) == (0.0, 0.0)
+
+
+def test_pool_bm25_guards_empty_pools_and_empty_queries() -> None:
+    assert pool_bm25([], ("lancedb",), {"lancedb": 0}) == ()
+    assert pool_bm25([(), ()], ("lancedb",), {"lancedb": 0}) == (0.0, 0.0)
+    assert pool_bm25([("lancedb",)], (), {}) == (0.0,)
+
+
+def test_pool_lexical_content_pins_single_and_full_pool_numerics() -> None:
+    single = pool_lexical_content(["lancedb"], "lancedb")
+    shared = pool_lexical_content(["lancedb", "lancedb"], "lancedb")
+
+    assert single[0] == pytest.approx(0.2234, abs=1e-4)
+    assert shared == (pytest.approx(0.1542, abs=1e-4), pytest.approx(0.1542, abs=1e-4))
+
+
+def test_pool_lexical_content_worked_example() -> None:
+    values = pool_lexical_content(["lancedb loader", "other"], "lancedb loader")
+
+    assert values[0] == pytest.approx(0.5495, abs=1e-4)
+    assert values[1] == 0.0
+
+
+def test_pool_lexical_content_stays_below_one_on_repetition() -> None:
+    values = pool_lexical_content(["lancedb lancedb lancedb"], "lancedb")
+    repeated_doc = pool_lexical_content(["lancedb " * 50], "lancedb")
+
+    assert 0.0 < values[0] < 1.0
+    assert 0.0 < repeated_doc[0] < 1.0
+
+
+def test_pool_lexical_content_repeated_query_terms_match_one_occurrence() -> None:
+    once = pool_lexical_content(["lancedb loader", "other"], "lancedb loader")
+    twice = pool_lexical_content(["lancedb loader", "other"], "lancedb lancedb loader")
+
+    assert once == twice
+
+
+def test_pool_lexical_content_normalizes_case_diacritics_and_width() -> None:
+    baseline = pool_lexical_content(["lancedb loader", "other"], "lancedb loader")
+
+    assert pool_lexical_content(["LanceDB loader", "other"], "lancedb loader") == baseline
+    assert pool_lexical_content(["Ｌｏａｄｅｒ lancedb", "other"], "lancedb loader") == baseline
+    assert pool_lexical_content(["läncedb loader", "other"], "lancedb loader") == baseline
+    assert query_content_terms("STRASSE") == query_content_terms("Straße") == ("strasse",)
+    assert query_content_terms("café") == query_content_terms("cafe") == ("cafe",)
+
+
+def test_pool_lexical_content_cjk_bigram_match_and_glue_only_query() -> None:
+    assert pool_lexical_content(["记录导入"], "记录")[0] > 0.0
+    assert pool_lexical_content(["加载器"], "加载")[0] > 0.0
+    assert pool_lexical_content(["记录导入"], "的了") == (0.0,)
+
+
+def test_pool_lexical_content_empty_and_stopword_queries_score_zero() -> None:
+    assert pool_lexical_content(["lancedb loader"], "") == (0.0,)
+    assert pool_lexical_content(["lancedb loader"], "the and of") == (0.0,)
+    assert pool_lexical_content(["lancedb loader"], "!!!") == (0.0,)
+
+
+def test_pool_lexical_content_guards_empty_pools_and_empty_texts() -> None:
+    assert pool_lexical_content([], "lancedb") == ()
+    assert pool_lexical_content(["", "   ", "!!!"], "lancedb") == (0.0, 0.0, 0.0)
+    assert all(math.isfinite(value) for value in pool_lexical_content(["lancedb", ""], "lancedb"))
+    assert all(math.isfinite(value) for value in pool_lexical_content(["", "lancedb"], "lancedb"))
+
+
+def test_pool_lexical_content_bounds_query_terms_and_document_chars() -> None:
+    beyond = "zz " * (cues_module.LEXICAL_DOC_CHAR_CAP // 3) + "lancedb"
+
+    assert pool_lexical_content(["t01"], _LONG_QUERY)[0] > 0.0
+    assert pool_lexical_content(["t33"], _LONG_QUERY) == (0.0,)
+    assert pool_lexical_content([beyond, "other"], "lancedb")[0] == 0.0
+    assert pool_lexical_content(["other", beyond], "lancedb")[1] == 0.0
+    assert pool_lexical_content(["lancedb", beyond], "lancedb")[0] > 0.0
+
+
+def test_content_lexical_rule_summary_binds_the_rule_identity() -> None:
+    summary = content_lexical_rule_summary()
+
+    assert summary == content_lexical_rule_summary()
+    assert set(summary) == {
+        "rule_id",
+        "tokenizer",
+        "stopwords",
+        "stopwords_sha256",
+        "query_term_cap",
+        "doc_char_cap",
+        "bm25_k1",
+        "bm25_b",
+        "bm25_norm",
+        "df_source",
+        "term_order",
+    }
+    assert summary["rule_id"] == "mnemoseed-lexical-content/2"
+    assert isinstance(summary["tokenizer"], str)
+    assert summary["stopwords"] == sorted(cues_module._CAP_STOPWORDS)
+    assert summary["stopwords_sha256"] == _STOPWORDS_SHA256
+    assert summary["query_term_cap"] == 32
+    assert summary["doc_char_cap"] == 8000
+    assert summary["bm25_k1"] == "1.2"
+    assert summary["bm25_b"] == "0.75"
+    assert summary["bm25_norm"] == "1.0"
+    assert summary["df_source"] == "candidate_pool_chunk_documents"
+    assert summary["term_order"] == [
+        "semantic",
+        "cue_overlap",
+        "decay_weight",
+        "graph_centrality",
+        "cooccurrence",
+        "total",
+        "short_term_activation",
+        "lexical_content",
+    ]
+    stopwords = summary["stopwords"]
+    assert isinstance(stopwords, list)
+    assert (
+        summary["stopwords_sha256"] == hashlib.sha256(canonical_json(stopwords).encode("utf-8")).hexdigest()
+    )
+    assert hashlib.sha256(canonical_json(summary).encode("utf-8")).hexdigest() == _RULE_SUMMARY_SHA256
+
+
+def test_lexical_content_never_touches_the_cue_extractor() -> None:
+    extractor = CueExtractor()
+    text = "修复了版本链的分片问题 with the LanceDb loader"
+
+    before = extractor.extract(text)
+    content_tokens(text)
+    query_content_terms(text)
+    pool_lexical_content([text], text)
+    after = extractor.extract(text)
+
+    assert after == before
+    assert len(cues_module._CAP_STOPWORDS) == 93

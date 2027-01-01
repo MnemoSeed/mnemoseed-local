@@ -11,19 +11,24 @@ score breakdown. Determinism is contractual: no clocks, no randomness, no networ
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from score_support import seed_score
 from track_support import TrackRetrievers
 
-from mnemoseed_local.retrieve.cues import ExtractedCues, Intent, extract_cues
+from mnemoseed_local.retrieve import hybrid as hybrid_module
+from mnemoseed_local.retrieve.activation import ActivationSnapshot, ShortTermActivation
+from mnemoseed_local.retrieve.cues import ExtractedCues, Intent, extract_cues, pool_lexical_content
 from mnemoseed_local.retrieve.hybrid import (
     Candidate,
     HybridConfig,
     HybridRecall,
     ScoreBreakdown,
+    _breakdown,
     _merge,
 )
 from mnemoseed_local.schema.graph import Edge, GraphNode, NodeType, RelType
@@ -1147,3 +1152,349 @@ def test_rescued_pin_below_floor_is_still_admitted(stack) -> None:
     assert len(pins) == 1
     assert pins[0].rescued is True
     assert result.floor_dropped == 0
+
+
+# ------------------------------------------------------- lexical content term
+
+_COUNTED_STORE_CALLS = frozenset({"search", "get_chunk", "list_chunks"})
+
+
+class _CountingVectorStore:
+    """Vector store proxy counting the read calls a recall issues."""
+
+    def __init__(self, inner: LanceDbEmbeddedStore) -> None:
+        self._inner = inner
+        self.calls: dict[str, int] = {}
+
+    def __getattr__(self, item: str) -> Any:
+        attribute = getattr(self._inner, item)
+        if item not in _COUNTED_STORE_CALLS or not callable(attribute):
+            return attribute
+
+        def counted(*args: object, **kwargs: object) -> object:
+            self.calls[item] = self.calls.get(item, 0) + 1
+            return attribute(*args, **kwargs)
+
+        return counted
+
+
+def test_lexical_content_defaults_are_zero() -> None:
+    assert HybridConfig().weight_lexical_content == 0.0
+    assert ScoreBreakdown(0, 0, 0, 0, 0, 0).lexical_content == 0.0
+
+
+def test_score_breakdown_fixed_order_ends_with_lexical_content() -> None:
+    assert [item.name for item in fields(ScoreBreakdown)] == [
+        "semantic",
+        "cue_overlap",
+        "decay_weight",
+        "graph_centrality",
+        "cooccurrence",
+        "total",
+        "short_term_activation",
+        "lexical_content",
+    ]
+    positional = ScoreBreakdown(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    assert positional.short_term_activation == 0.0
+    assert positional.lexical_content == 0.0
+
+
+def test_zero_weight_is_byte_identical_and_runs_no_lexical_work(stack, monkeypatch) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9))
+    _write(stack, _chunk("c_b", "other", decay=0.9))
+    cues = _query_cues()
+    default = _recall(stack, "lancedb loader", cues)
+    explicit_zero = _recall(stack, "lancedb loader", cues, HybridConfig(weight_lexical_content=0.0))
+
+    assert default == explicit_zero
+    assert all(candidate.breakdown.lexical_content == 0.0 for candidate in default.candidates)
+
+    def boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("lexical scoring must not run without a weight or a query")
+
+    monkeypatch.setattr(hybrid_module, "pool_lexical_content", boom)
+    assert _recall(stack, "lancedb loader", cues) == default
+    weighted = HybridConfig(weight_lexical_content=5.0)
+    assert _merge([], [], config=weighted) == _merge([], [])
+
+
+def test_positive_weight_scores_the_pool_documents(stack, monkeypatch) -> None:
+    original = hybrid_module.pool_lexical_content
+    calls: list[tuple[tuple[str, ...], str]] = []
+
+    def spy(documents, query):
+        calls.append((tuple(documents), query))
+        return original(documents, query)
+
+    monkeypatch.setattr(hybrid_module, "pool_lexical_content", spy)
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9))
+    _write(stack, _chunk("c_b", "other", decay=0.9))
+
+    _recall(stack, "lancedb loader", _query_cues(), HybridConfig(weight_lexical_content=5.0))
+
+    assert len(calls) == 1
+    documents, query = calls[0]
+    assert sorted(documents) == ["lancedb loader", "other"]
+    assert query == "lancedb loader"
+
+
+def test_lexical_content_scores_pool_text_and_flips_order_by_weight(stack) -> None:
+    _write(stack, _chunk("z_lex", "lancedb loader", decay=0.9))
+    _write(stack, _chunk("a_plain", "other", decay=0.9))
+    cues = _query_cues()
+    weighted = _recall(stack, "lancedb loader", cues, HybridConfig(weight_lexical_content=5.0))
+    by_id = {candidate.id: candidate for candidate in weighted.candidates}
+
+    assert by_id["z_lex"].breakdown.lexical_content == pytest.approx(0.5495, abs=1e-4)
+    assert by_id["a_plain"].breakdown.lexical_content == 0.0
+    assert weighted.candidates[0].id == "z_lex"
+
+    zero_weights = HybridConfig(
+        weight_semantic=0.0,
+        weight_cue_overlap=0.0,
+        weight_decay=0.0,
+        weight_centrality=0.0,
+    )
+    off = _recall(stack, "lancedb loader", cues, zero_weights)
+    on = _recall(stack, "lancedb loader", cues, replace(zero_weights, weight_lexical_content=5.0))
+    assert [c.id for c in off.candidates] == ["a_plain", "z_lex"]
+    assert [c.id for c in on.candidates] == ["z_lex", "a_plain"]
+
+
+def test_lexical_content_total_arithmetic_at_weight_five(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9, host="cursor", entities=("LanceDb",)))
+    result = _recall(
+        stack,
+        "lancedb loader",
+        _query_cues(("LanceDb",), host="cursor"),
+        HybridConfig(weight_lexical_content=5.0),
+    )
+    candidate = next(c for c in result.candidates if c.id == "c_a")
+    breakdown = candidate.breakdown
+
+    assert breakdown.lexical_content > 0.0
+    assert breakdown.total == pytest.approx(
+        1.0 * breakdown.semantic
+        + 1.0 * breakdown.cue_overlap
+        + 0.2 * breakdown.decay_weight
+        + 0.5 * breakdown.graph_centrality
+        + breakdown.short_term_activation
+        + 5.0 * breakdown.lexical_content
+    )
+    assert candidate.score == breakdown.total
+
+
+def test_lexical_content_document_frequencies_come_from_the_candidate_pool(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9))
+    _write(stack, _chunk("c_b", "other", decay=0.9))
+    for i in range(3):
+        _write(stack, _chunk(f"c_merged_{i}", "lancedb loader", decay=0.9, consolidated=True))
+    result = _recall(stack, "lancedb loader", _query_cues(), HybridConfig(weight_lexical_content=5.0))
+    by_id = {candidate.id: candidate for candidate in _chunk_candidates(result)}
+
+    assert set(by_id) == {"c_a", "c_b"}
+    assert by_id["c_a"].breakdown.lexical_content == pytest.approx(0.5495, abs=1e-4)
+    assert by_id["c_b"].breakdown.lexical_content == 0.0
+
+
+def test_lexical_content_excludes_graph_candidates_from_the_pool(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_b", "other", decay=0.9, entities=("LanceDb",)))
+    stack.graph.upsert_node(_node("g1", NodeType.PREFERENCE, ("LanceDb",), decay=0.9))
+    stack.graph.upsert_node(_node("g2", NodeType.EPISODE, (), decay=0.9))
+    _edge(stack, "g1", "g2")
+    result = _recall(
+        stack,
+        "lancedb loader",
+        _query_cues(("LanceDb",)),
+        HybridConfig(weight_lexical_content=5.0),
+    )
+    graph = _graph_candidates(result)
+    chunk = next(c for c in _chunk_candidates(result) if c.id == "c_a")
+
+    assert graph
+    assert all(candidate.breakdown.lexical_content == 0.0 for candidate in graph)
+    assert chunk.breakdown.lexical_content == pytest.approx(0.5495, abs=1e-4)
+
+
+def test_merge_without_query_text_leaves_the_term_zero(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9))
+    config = replace(HybridConfig(weight_lexical_content=5.0), min_similarity=-1e9)
+    retriever = stack.retrievers.build(config)
+    vector_candidates, floor_dropped = retriever._vector_track(
+        "lancedb loader", _query_cues().cues, _PROFILE, stack.vector, stack.embed, config
+    )
+
+    merged = _merge(vector_candidates, [], config=config, floor_dropped=floor_dropped)
+
+    assert merged.candidates
+    assert all(candidate.breakdown.lexical_content == 0.0 for candidate in merged.candidates)
+    assert [candidate.score for candidate in merged.candidates] == [
+        candidate.breakdown.total for candidate in merged.candidates
+    ]
+
+
+def test_lexical_content_leaves_admission_unchanged(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_b", "other", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_low", "lancedb loader", decay=0.02, entities=("LanceDb",)))
+    _write(
+        stack,
+        _chunk("c_merged", "lancedb loader", decay=0.9, entities=("LanceDb",), consolidated=True),
+    )
+    stack.graph.upsert_node(_node("g1", NodeType.PREFERENCE, ("LanceDb",), decay=0.9))
+    cues = _query_cues(("LanceDb",))
+    off = _recall(stack, "lancedb loader", cues)
+    on = _recall(stack, "lancedb loader", cues, HybridConfig(weight_lexical_content=5.0))
+    ids_on = {candidate.id for candidate in on.candidates}
+
+    assert sorted(candidate.id for candidate in off.candidates) == sorted(ids_on)
+    assert len(on.candidates) == len(off.candidates)
+    assert (on.vector_hits, on.graph_hits, on.floor_dropped) == (
+        off.vector_hits,
+        off.graph_hits,
+        off.floor_dropped,
+    )
+    assert "c_low" not in ids_on
+    assert "c_merged" not in ids_on
+
+
+def test_lexical_content_never_outranks_the_rescue_tier(stack) -> None:
+    config = HybridConfig(rescue_min_decay=0.25, rescue_cue_min=0.3, weight_lexical_content=5.0)
+    _write(stack, _chunk("c_normal", "unrelated topic", decay=0.9, entities=("LanceDb",)))
+    _write(
+        stack,
+        _chunk("c_rescued", "lancedb loader", decay=0.3, entities=("LanceDb",), source=EXPLICIT_PIN_SOURCE),
+    )
+    result = _recall(stack, "lancedb loader", _query_cues(("LanceDb",)), config)
+    ids = [candidate.id for candidate in _chunk_candidates(result)]
+    rescued = next(c for c in result.candidates if c.id == "c_rescued")
+    normal = next(c for c in result.candidates if c.id == "c_normal")
+
+    assert ids == ["c_normal", "c_rescued"]
+    assert rescued.rescued is True
+    assert rescued.breakdown.lexical_content > normal.breakdown.lexical_content
+    assert rescued.score > normal.score
+
+
+def test_lexical_content_keeps_determinism_and_the_id_tie_break(stack) -> None:
+    for chunk_id, text in (
+        ("c-b", "lancedb loader"),
+        ("c-a", "loader lancedb"),
+        ("c-c", "lancedb_loader"),
+    ):
+        _write_sharing_embedding(stack, _chunk(chunk_id, text, decay=0.9), "lancedb loader")
+    config = HybridConfig(weight_lexical_content=5.0)
+    first = _recall(stack, "lancedb loader", _query_cues(), config)
+    repeat = _recall(stack, "lancedb loader", _query_cues(), config)
+
+    assert first == repeat
+    assert [candidate.id for candidate in _chunk_candidates(first)] == ["c-a", "c-b", "c-c"]
+    assert first.candidates[0].breakdown.lexical_content > 0.0
+
+
+def test_lexical_content_adds_no_storage_read(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_b", "other", decay=0.9, entities=("LanceDb",)))
+    cues = _query_cues(("LanceDb",))
+    counts: dict[float, dict[str, int]] = {}
+    for weight in (0.0, 5.0):
+        spy = _CountingVectorStore(stack.vector)
+        retriever = stack.retrievers.build(
+            replace(HybridConfig(weight_lexical_content=weight), min_similarity=-1e9)
+        )
+        retriever.recall(
+            "lancedb loader",
+            cues,
+            profile_id=_PROFILE,
+            vector_store=spy,
+            graph_store=stack.graph,
+            embedder=stack.embed,
+        )
+        counts[weight] = dict(spy.calls)
+
+    assert counts[0.0] == counts[5.0]
+    assert counts[0.0] == {"search": 1}
+
+
+def test_lexical_content_pool_skips_chunk_candidates_without_text(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9))
+    config = replace(HybridConfig(weight_lexical_content=5.0), min_similarity=-1e9)
+    retriever = stack.retrievers.build(config)
+    vector_candidates, floor_dropped = retriever._vector_track(
+        "lancedb loader", _query_cues().cues, _PROFILE, stack.vector, stack.embed, config
+    )
+    ghost_breakdown = _breakdown(
+        semantic=0.0,
+        cue_overlap=0.0,
+        decay_weight=0.0,
+        graph_centrality=0.0,
+        config=config,
+    )
+    textless = [
+        Candidate("chunk", "ghost-none", "vector", None, 0.0, ghost_breakdown),
+        Candidate(
+            "chunk", "ghost-node", "vector", _node("ghost", NodeType.PREFERENCE, ()), 0.0, ghost_breakdown
+        ),
+        Candidate(
+            "chunk",
+            "ghost-int",
+            "vector",
+            SimpleNamespace(text=42),
+            0.0,
+            ghost_breakdown,
+        ),
+    ]
+
+    merged = _merge(
+        [*vector_candidates, *textless],
+        [],
+        config=config,
+        floor_dropped=floor_dropped,
+        query_text="lancedb loader",
+    )
+    by_id = {candidate.id: candidate for candidate in merged.candidates}
+    expected = pool_lexical_content(["lancedb loader"], "lancedb loader")[0]
+
+    assert by_id["c_a"].breakdown.lexical_content == pytest.approx(expected)
+    for ghost in ("ghost-none", "ghost-node", "ghost-int"):
+        assert by_id[ghost].breakdown.lexical_content == 0.0
+
+
+def test_activation_composes_with_the_lexical_content_pass(stack) -> None:
+    _write(stack, _chunk("c_a", "lancedb loader", decay=0.9, entities=("LanceDb",)))
+    _write(stack, _chunk("c_b", "other", decay=0.9, entities=("LanceDb",)))
+    config = replace(HybridConfig(weight_lexical_content=5.0), min_similarity=-1e9)
+    retriever = stack.retrievers.build(config)
+    activation = ShortTermActivation(
+        enabled=True,
+        half_life=10.0,
+        boost_value=2.0,
+        capacity=8,
+        clock=lambda: 100.0,
+    )
+    activation.refresh("chunk:c_a", profile_id=_PROFILE, session_id="s1", now=100.0)
+    cues = _query_cues(("LanceDb",))
+
+    def recall(snapshot: ActivationSnapshot | None) -> HybridRecall:
+        return retriever.recall(
+            "lancedb loader",
+            cues,
+            profile_id=_PROFILE,
+            vector_store=stack.vector,
+            graph_store=stack.graph,
+            embedder=stack.embed,
+            activation_snapshot=snapshot,
+            session_id="s1",
+            now=100.0,
+        )
+
+    off = next(candidate for candidate in recall(None).candidates if candidate.id == "c_a")
+    on = next(candidate for candidate in recall(activation.snapshot()).candidates if candidate.id == "c_a")
+
+    assert off.breakdown.lexical_content > 0.0
+    assert on.breakdown.lexical_content == off.breakdown.lexical_content
+    assert on.selection_score == off.score
+    assert on.breakdown.short_term_activation == pytest.approx(off.score * 2.0)
+    assert on.breakdown.total == pytest.approx(off.score + on.breakdown.short_term_activation)
+    assert on.score == on.breakdown.total

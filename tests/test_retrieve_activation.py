@@ -17,6 +17,7 @@ from mnemoseed_local.retrieve.hybrid import (
     HybridConfig,
     HybridRecall,
     ScoreBreakdown,
+    _apply_lexical_content,
     _breakdown,
     _merge,
 )
@@ -319,3 +320,67 @@ def test_fixed_clock_serialization_is_stable() -> None:
     expected = b"(('one', 0.8999999999999999, 0.3, 0.6, 'chunk'),)"
     assert serialized() == expected
     assert serialized() == expected
+
+
+def test_activation_threads_lexical_content_into_the_total() -> None:
+    config = HybridConfig(
+        weight_semantic=2.0,
+        weight_cue_overlap=3.0,
+        weight_decay=4.0,
+        weight_centrality=5.0,
+        weight_lexical_content=6.0,
+    )
+    breakdown = _breakdown(
+        semantic=0.2,
+        cue_overlap=0.3,
+        decay_weight=0.4,
+        graph_centrality=0.5,
+        config=config,
+        lexical_content=0.25,
+    )
+    candidate = replace(_candidate("lexical", breakdown.total), breakdown=breakdown)
+    snapshot = _activation(capacity=8)
+    snapshot.refresh("chunk:lexical", profile_id="p", session_id="s", now=100.0)
+    result = _merge(
+        [candidate],
+        [],
+        activation_snapshot=snapshot.snapshot(),
+        profile_id="p",
+        session_id="s",
+        now=100.0,
+        config=config,
+    )
+    scored = result.candidates[0]
+    activation = scored.selection_score * 2.0
+
+    assert scored.breakdown.semantic == breakdown.semantic
+    assert scored.breakdown.cue_overlap == breakdown.cue_overlap
+    assert scored.breakdown.decay_weight == breakdown.decay_weight
+    assert scored.breakdown.graph_centrality == breakdown.graph_centrality
+    assert scored.breakdown.lexical_content == breakdown.lexical_content
+    assert scored.breakdown.short_term_activation == pytest.approx(activation)
+    assert scored.breakdown.total == pytest.approx(
+        2.0 * 0.2 + 3.0 * 0.3 + 4.0 * 0.4 + 5.0 * 0.5 + activation + 6.0 * 0.25
+    )
+    assert scored.score == scored.breakdown.total
+    assert scored.selection_score == breakdown.total
+
+
+def test_lexical_content_pass_preserves_the_activation_term() -> None:
+    config = HybridConfig(weight_lexical_content=5.0)
+    breakdown = _breakdown(
+        semantic=0.2,
+        cue_overlap=0.3,
+        decay_weight=0.4,
+        graph_centrality=0.5,
+        config=config,
+        short_term_activation=0.6,
+    )
+    candidate = replace(_candidate("one", breakdown.total), breakdown=breakdown)
+
+    rebuilt = _apply_lexical_content([candidate], config, "one")[0]
+
+    assert rebuilt.breakdown.lexical_content > 0.0
+    assert rebuilt.breakdown.short_term_activation == 0.6
+    assert rebuilt.breakdown.total == pytest.approx(breakdown.total + 5.0 * rebuilt.breakdown.lexical_content)
+    assert rebuilt.score == rebuilt.breakdown.total

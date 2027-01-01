@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -180,6 +180,7 @@ def _canonical(result: HybridRecall) -> bytes:
             candidate.breakdown.graph_centrality,
             candidate.breakdown.cooccurrence,
             candidate.breakdown.total,
+            candidate.breakdown.lexical_content,
             candidate.item.model_dump_json(),
         )
         for candidate in result.candidates
@@ -234,6 +235,35 @@ def test_concurrent_recall_byte_identical_to_sequential_reference(stack) -> None
     assert concurrent.vector_hits == sequential.vector_hits
     assert concurrent.graph_hits == sequential.graph_hits
     assert _canonical(concurrent) == _canonical(sequential)
+
+
+def test_lexical_content_weight_keeps_concurrent_and_sequential_parity(stack) -> None:
+    _seed(stack)
+    _write(stack, _chunk("c-lex", "lancedb loader loader", entities=("LanceDb",)))
+    text = "lancedb loader"
+    cues = _query_cues(("LanceDb",), host="cursor")
+    retriever = stack.retrievers.build(replace(_NO_FLOOR_CONFIG, weight_lexical_content=5.0))
+    concurrent = retriever.recall(
+        text,
+        cues,
+        profile_id=_PROFILE,
+        vector_store=stack.vector,
+        graph_store=stack.graph,
+        embedder=stack.embed,
+    )
+    sequential = retriever._recall_sequential(
+        text,
+        cues,
+        profile_id=_PROFILE,
+        vector_store=stack.vector,
+        graph_store=stack.graph,
+        embedder=stack.embed,
+    )
+
+    assert concurrent.vector_hits == sequential.vector_hits
+    assert concurrent.graph_hits == sequential.graph_hits
+    assert _canonical(concurrent) == _canonical(sequential)
+    assert any(candidate.breakdown.lexical_content > 0.0 for candidate in concurrent.candidates)
 
 
 def test_floor_accounting_byte_identical_on_concurrent_and_sequential_paths(stack) -> None:

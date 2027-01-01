@@ -576,6 +576,7 @@ def _hybrid_payload(hybrid: Any) -> dict[str, Any]:
         "weight_cue_overlap": float(hybrid.weight_cue_overlap),
         "weight_decay": float(hybrid.weight_decay),
         "weight_centrality": float(hybrid.weight_centrality),
+        "weight_lexical_content": float(hybrid.weight_lexical_content),
         "min_decay": float(hybrid.min_decay),
         "min_similarity": float(hybrid.min_similarity),
         "rescue_min_decay": float(hybrid.rescue_min_decay),

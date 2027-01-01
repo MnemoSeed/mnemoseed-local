@@ -293,7 +293,7 @@ Memory（现有）
 
 4. **Scores & Retrieval Signals**
    - `score`（chunks，`stamp.py:105`）/ `confidence`（`graph.py:77`）
-   - 最近一次 `HybridRecall` 的 `ScoreBreakdown{semantic, cue_overlap, decay_weight, graph_centrality}`（若是从 Search 跳入则带入，否则显示"— not from a recall"）
+   - 最近一次 `HybridRecall` 的 `ScoreBreakdown{semantic, cue_overlap, decay_weight, graph_centrality, cooccurrence, total, short_term_activation, lexical_content}`（若是从 Search 跳入则带入，否则显示"— not from a recall"）
    - `rescued` / `pending_consolidation` / `conflict_pair` 标记解释
 
 5. **Graph & Edges**
