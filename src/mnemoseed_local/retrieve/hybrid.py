@@ -15,9 +15,15 @@ Two independent retrieval tracks produce one ranked candidate pool:
   decayed fact can still surface; sub-floor nodes never enter the pool.
 
 The fusion rerank (FR-3.4) scores every candidate as
-``alpha*semantic + beta*cue_overlap + gamma*decay_weight + delta*graph_centrality``.
-Each component is normalized to [0, 1], so the weights express relative
-importance and alpha/beta/gamma/delta need not sum to 1. The epsilon
+``alpha*semantic + beta*cue_overlap + gamma*decay_weight + delta*graph_centrality
++ short_term_activation + lambda*lexical_content``, with the ``ScoreBreakdown``
+fields in the fixed order ``semantic, cue_overlap, decay_weight,
+graph_centrality, cooccurrence, total, short_term_activation,
+lexical_content``. Each component is normalized to [0, 1], so the weights
+express relative importance and need not sum to 1. ``lexical_content`` is the
+candidate-pool BM25 content term: the pool's own chunk texts are its
+documents, the query's content terms are its terms, and the default
+``weight_lexical_content`` of 0.0 leaves the ranking untouched. The epsilon
 co-occurrence term is not in use: the port exposes no cheap edge read, the
 breakdown field stays 0.0, and ``HybridRecall.cooccurrence_term`` reports the
 omission.
@@ -54,7 +60,7 @@ from typing import Any
 
 from mnemoseed_local.config import DEFAULT_RECALL_RESCUE_CUE_MIN, DEFAULT_RECALL_RESCUE_FLOOR
 from mnemoseed_local.retrieve.activation import ActivationSnapshot
-from mnemoseed_local.retrieve.cues import ExtractedCues
+from mnemoseed_local.retrieve.cues import ExtractedCues, pool_lexical_content
 from mnemoseed_local.retrieve.temporal import evaluate_temporal
 from mnemoseed_local.schema.graph import GraphNode
 from mnemoseed_local.schema.stamp import EXPLICIT_PIN_SOURCE, ChunkStamp, Cues
@@ -104,12 +110,17 @@ class HybridConfig:
     weight disables the sparse term and leaves the dense-only answer
     byte-identical; a zero dense weight removes the dense contribution and its
     floor gate.
+
+    ``weight_lexical_content`` weights the candidate-pool BM25 content term
+    appended last to the fused score; non-negative by convention, and a zero
+    weight skips the term entirely so the ranking stays byte-identical.
     """
 
     weight_semantic: float = 1.0
     weight_cue_overlap: float = 1.0
     weight_decay: float = 0.2
     weight_centrality: float = 0.5
+    weight_lexical_content: float = 0.0
     min_decay: float = 0.4
     min_similarity: float = 0.45
     rescue_min_decay: float = DEFAULT_RECALL_RESCUE_FLOOR
@@ -127,7 +138,8 @@ class HybridConfig:
 @dataclass(frozen=True)
 class ScoreBreakdown:
     """Per-candidate fused-score components (transparency for debugging and
-    the later top-k / dropped_count assembly)."""
+    the later top-k / dropped_count assembly). Field order is the fixed term
+    order reported by the rule summary."""
 
     semantic: float
     cue_overlap: float
@@ -136,6 +148,7 @@ class ScoreBreakdown:
     cooccurrence: float
     total: float
     short_term_activation: float = 0.0
+    lexical_content: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -258,6 +271,7 @@ class HybridRetriever:
             now=now,
             config=config,
             floor_dropped=floor_dropped,
+            query_text=query_text,
         )
 
     def _recall_sequential(
@@ -285,7 +299,13 @@ class HybridRetriever:
             query_text, query, profile_id, vector_store, embedder, config, now, surface
         )
         graph_candidates = self._graph_track(query, profile_id, graph_store, config)
-        return _merge(vector_candidates, graph_candidates, config=config, floor_dropped=floor_dropped)
+        return _merge(
+            vector_candidates,
+            graph_candidates,
+            config=config,
+            floor_dropped=floor_dropped,
+            query_text=query_text,
+        )
 
     # ----------------------------------------------------------- vector track
 
@@ -457,10 +477,17 @@ def _merge(
     now: float | None = None,
     config: HybridConfig | None = None,
     floor_dropped: int = 0,
+    query_text: str | None = None,
 ) -> HybridRecall:
-    """Fuse both track pools into one order-insensitive ranked recall."""
-    merged_candidates = [*vector_candidates, *graph_candidates]
+    """Fuse both track pools into one order-insensitive ranked recall.
+
+    ``query_text`` supplies the query content terms of the candidate-pool
+    lexical content term; a direct call that omits it scores that term 0.0.
+    """
     active_config = config if config is not None else HybridConfig()
+    merged_candidates = _apply_lexical_content(
+        [*vector_candidates, *graph_candidates], active_config, query_text
+    )
     if (
         activation_snapshot is not None
         and profile_id is not None
@@ -480,6 +507,46 @@ def _merge(
     )
 
 
+def _chunk_document_text(candidate: Candidate) -> str | None:
+    """The candidate's own text when it is a chunk document of the pool."""
+    if candidate.kind != "chunk":
+        return None
+    text = getattr(candidate.item, "text", None)
+    return text if isinstance(text, str) else None
+
+
+def _apply_lexical_content(
+    candidates: Sequence[Candidate],
+    config: HybridConfig,
+    query_text: str | None,
+) -> list[Candidate]:
+    """Rebuild chunk breakdowns with the candidate-pool lexical content term.
+
+    A zero weight or a missing query returns the candidates untouched; graph
+    candidates and textless items are never documents and keep a zero term.
+    """
+    if config.weight_lexical_content == 0.0 or not query_text:
+        return list(candidates)
+    positions: list[int] = []
+    documents: list[str] = []
+    for position, candidate in enumerate(candidates):
+        text = _chunk_document_text(candidate)
+        if text is not None:
+            positions.append(position)
+            documents.append(text)
+    scores = pool_lexical_content(documents, query_text)
+    rebuilt = list(candidates)
+    for position, lexical_content in zip(positions, scores, strict=True):
+        candidate = rebuilt[position]
+        rebuilt[position] = _rebuild_candidate(
+            candidate,
+            config,
+            lexical_content=lexical_content,
+            selection_score=candidate.selection_score,
+        )
+    return rebuilt
+
+
 def _apply_activation(
     candidate: Candidate,
     snapshot: ActivationSnapshot,
@@ -497,20 +564,39 @@ def _apply_activation(
     if activation_rate == 0.0:
         return candidate
     activation = candidate.score * activation_rate
+    return _rebuild_candidate(
+        candidate,
+        config,
+        short_term_activation=activation,
+        lexical_content=candidate.breakdown.lexical_content,
+        selection_score=candidate.score,
+    )
+
+
+def _rebuild_candidate(
+    candidate: Candidate,
+    config: HybridConfig,
+    *,
+    short_term_activation: float = 0.0,
+    lexical_content: float = 0.0,
+    selection_score: float | None = None,
+) -> Candidate:
+    """Recompute one candidate's breakdown and total from its score components."""
     breakdown = _breakdown(
         semantic=candidate.breakdown.semantic,
         cue_overlap=candidate.breakdown.cue_overlap,
         decay_weight=candidate.breakdown.decay_weight,
         graph_centrality=candidate.breakdown.graph_centrality,
         config=config,
-        short_term_activation=activation,
+        short_term_activation=short_term_activation,
+        lexical_content=lexical_content,
     )
     return Candidate(
         **{
             **candidate.__dict__,
             "score": breakdown.total,
             "breakdown": breakdown,
-            "selection_score": candidate.score,
+            "selection_score": selection_score,
         }
     )
 
@@ -523,6 +609,7 @@ def _breakdown(
     graph_centrality: float,
     config: HybridConfig,
     short_term_activation: float = 0.0,
+    lexical_content: float = 0.0,
 ) -> ScoreBreakdown:
     total = (
         config.weight_semantic * semantic
@@ -530,6 +617,7 @@ def _breakdown(
         + config.weight_decay * decay_weight
         + config.weight_centrality * graph_centrality
         + short_term_activation
+        + config.weight_lexical_content * lexical_content
     )
     return ScoreBreakdown(
         semantic=semantic,
@@ -539,6 +627,7 @@ def _breakdown(
         cooccurrence=0.0,
         total=total,
         short_term_activation=short_term_activation,
+        lexical_content=lexical_content,
     )
 
 

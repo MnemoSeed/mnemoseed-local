@@ -366,6 +366,25 @@ def test_explain_matches_recall_inputs(tmp_path: Path) -> None:
     assert count == (0,)
 
 
+def test_explain_breakdown_carries_lexical_content(tmp_path: Path) -> None:
+    home = _build_home(tmp_path)
+    with _memory_service(home, neutral=True) as (service, _stores):
+        explain = service.explain(profile_id=PROFILE, query=GOLDEN_QUERY)
+        assert explain.candidates
+        for candidate in explain.candidates:
+            assert list(candidate.breakdown) == [
+                "semantic",
+                "cue_overlap",
+                "decay_weight",
+                "graph_centrality",
+                "cooccurrence",
+                "total",
+                "short_term_activation",
+                "lexical_content",
+            ]
+            assert candidate.breakdown["lexical_content"] == 0.0
+
+
 def test_explain_forwards_context_and_retriever_arguments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
