@@ -948,6 +948,20 @@ class VectorFace:
             rows.sort(key=_chunk_id)
             return rows
 
+    def count_profile(self, profile_id: str) -> int:
+        """Live slots of one profile: the default admission, counted.
+
+        The predicate is the one ``select`` admits with no other field set: a
+        slot whose profile code matches and that is not a tombstone. A profile
+        with no slot in the band counts zero. The empty profile id never reaches
+        this method: the caller keeps that filter on the store's own count.
+        """
+        with self._lock:
+            code = self._profiles.get(profile_id)
+            if code is None:
+                return 0
+            return int(numpy.count_nonzero(self._profile_codes[: self._used] == code))
+
     def rank(self, chunk_ids: list[str], query: numpy.ndarray) -> list[tuple[FaceRow, float]]:
         """Exact cosine of `query` against `chunk_ids`, dense similarity desc.
 

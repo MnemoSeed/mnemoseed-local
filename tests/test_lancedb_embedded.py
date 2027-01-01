@@ -926,6 +926,393 @@ def test_count_chunks_score_split_requires_scores(store, embedder, monkeypatch):
     assert store.count_chunks(ChunkFilter(profile_id="nobody")) == 0
 
 
+# --------------------------------------------------- face-served profile counts
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _face_store(tmp_path, *, clock: _Clock | None = None) -> tuple[LanceDbEmbeddedStore, ScoreStore]:
+    scores = ScoreStore(tmp_path / "scores.db")
+    store = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM, clock=clock)
+    store.attach_scores(scores)
+    store.select_recall_path("split")
+    return store, scores
+
+
+def _assert_profile_count(store: LanceDbEmbeddedStore, profile_id: str, expected: int | None = None) -> int:
+    chunk_filter = ChunkFilter(profile_id=profile_id)
+    total = store.count_chunks(chunk_filter)
+    assert total == store.list_chunks(chunk_filter, Page(limit=1000)).total
+    assert total == store._count_where(store._filter_sql(chunk_filter))
+    if expected is not None:
+        assert total == expected
+    return total
+
+
+def test_count_chunks_face_serves_every_local_write(tmp_path, embedder):
+    store, scores = _face_store(tmp_path)
+    assert store.face is not None
+    _write(store, embedder, _make("a1", "alpha", entities=("math",), ingested_at=10.0, session="s1"))
+    _write(store, embedder, _make("a2", "beta", consolidated=True, ingested_at=20.0, session="s2"))
+    _write(
+        store,
+        embedder,
+        _make("a3", "gamma", ingested_at=30.0, session="s1", turn_start=2, turn_end=2),
+    )
+    _write(store, embedder, _make("b1", "delta", profile_id="bob", ingested_at=15.0))
+    _write(store, embedder, _make("q1", "epsilon", profile_id="o'brien x", ingested_at=25.0))
+
+    assert _assert_profile_count(store, "alice", 3) == 3
+    assert _assert_profile_count(store, "bob", 1) == 1
+    assert _assert_profile_count(store, "o'brien x", 1) == 1
+    assert _assert_profile_count(store, "nobody", 0) == 0
+
+    _write(store, embedder, _make("a4", "zeta", ingested_at=40.0))
+    assert _assert_profile_count(store, "alice", 4) == 4
+
+    _write(store, embedder, _make("a2", "beta rewritten", consolidated=True, ingested_at=20.0, session="s2"))
+    assert _assert_profile_count(store, "alice", 4) == 4
+
+    _write(store, embedder, _make("a4", "moved", profile_id="bob", ingested_at=40.0))
+    assert _assert_profile_count(store, "alice", 3) == 3
+    assert _assert_profile_count(store, "bob", 2) == 2
+
+    batch = [_make("a5", "batch one", ingested_at=50.0), _make("a6", "batch two", ingested_at=60.0)]
+    entries = []
+    for stamp in batch:
+        vector = embedder.embed(stamp.text)
+        entries.append((stamp, vector.dense, vector.sparse))
+    store.upsert_chunks(entries)
+    for stamp in batch:
+        seed_score(scores, stamp)
+    assert _assert_profile_count(store, "alice", 5) == 5
+
+    store.delete_chunk("a5")
+    assert _assert_profile_count(store, "alice", 4) == 4
+
+    assert store.purge_range("s1", 2, 2) == 1
+    assert _assert_profile_count(store, "alice", 3) == 3
+
+    store.mark_consolidated(["a1"])
+    assert _assert_profile_count(store, "alice", 3) == 3
+
+    store.update_chunk_state(["a1"], needs_reconcile=True)
+    assert _assert_profile_count(store, "alice", 3) == 3
+
+    with pytest.raises(StorageVersionError):
+        store.update_weights([WeightUpdate(chunk_id="a1", decay_weight=0.5)])
+    assert _assert_profile_count(store, "alice", 3) == 3
+
+
+def test_count_chunks_face_serves_across_compaction(tmp_path, embedder):
+    store, _scores = _face_store(tmp_path)
+    _write(store, embedder, _make("a1", "alpha"))
+    _write(store, embedder, _make("b1", "beta", profile_id="bob"))
+    _write(store, embedder, _make("q1", "gamma", profile_id="o'brien x"))
+    assert store.face is not None
+    assert _assert_profile_count(store, "alice", 1) == 1
+
+    for _ in range(70):
+        _write(store, embedder, _make("a1", "alpha rewritten"))
+
+    assert store.face.used < 16
+    assert _assert_profile_count(store, "alice", 1) == 1
+    assert _assert_profile_count(store, "bob", 1) == 1
+    assert _assert_profile_count(store, "o'brien x", 1) == 1
+
+
+def test_count_chunks_face_path_skips_the_table_count(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, _scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha"))
+    _write(store, embedder, _make("a2", "beta"))
+    _write(store, embedder, _make("b1", "gamma", profile_id="bob"))
+    assert store.face is not None
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the face path must not query the table")
+
+    monkeypatch.setattr(store, "_count_where", forbidden)
+    monkeypatch.setattr(store, "_filter_sql", forbidden)
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert store.count_chunks(ChunkFilter(profile_id="bob")) == 1
+    assert store.count_chunks(ChunkFilter(profile_id="nobody")) == 0
+
+
+def test_count_chunks_non_default_filters_take_the_sql_path(tmp_path, embedder, monkeypatch):
+    store, _scores = _face_store(tmp_path)
+    _write(store, embedder, _make("a1", "alpha", entities=("math",), ingested_at=10.0, session="s1"))
+    _write(store, embedder, _make("a2", "beta", consolidated=True, ingested_at=20.0, session="s2"))
+    _write(store, embedder, _make("a3", "gamma", entities=("math",), ingested_at=30.0, session="s1"))
+    _write(
+        store,
+        embedder,
+        _make("b1", "delta", profile_id="bob", entities=("math",), ingested_at=15.0),
+    )
+    assert store.face is not None
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+    filters = (
+        ChunkFilter(profile_id="alice", entities=("math",)),
+        ChunkFilter(profile_id="alice", consolidated=True),
+        ChunkFilter(profile_id="alice", ingested_after=15.0),
+        ChunkFilter(profile_id="alice", ingested_before=15.0),
+        ChunkFilter(profile_id="alice", chunk_ids=("a2", "b1")),
+        ChunkFilter(profile_id="alice", session_id="s2"),
+    )
+    expected = [store.list_chunks(chunk_filter, Page(limit=10)).total for chunk_filter in filters]
+    assert expected == [2, 1, 2, 1, 1, 1]
+
+    calls: list[str] = []
+    original = store._count_where
+
+    def recording(where: str) -> int:
+        calls.append(where)
+        return original(where)
+
+    monkeypatch.setattr(store, "_count_where", recording)
+    for chunk_filter, want in zip(filters, expected, strict=True):
+        assert store.count_chunks(chunk_filter) == want
+        assert calls[-1] == store._filter_sql(chunk_filter)
+    assert len(calls) == len(filters)
+
+    with pytest.raises(StorageError):
+        store.count_chunks(ChunkFilter(profile_id="alice", min_decay=0.5))
+    assert len(calls) == len(filters)
+
+
+def test_count_chunks_empty_profile_id_stays_on_sql(tmp_path, embedder, monkeypatch):
+    store, _scores = _face_store(tmp_path)
+    _write(store, embedder, _make("e1", "empty profile", profile_id=""))
+    _write(store, embedder, _make("a1", "alice", profile_id="alice"))
+    assert store.face is not None
+    chunk_filter = ChunkFilter(profile_id="")
+    expected = store.list_chunks(chunk_filter, Page(limit=10)).total
+    assert expected == 1
+
+    calls: list[str] = []
+    original = store._count_where
+
+    def recording(where: str) -> int:
+        calls.append(where)
+        return original(where)
+
+    monkeypatch.setattr(store, "_count_where", recording)
+    assert store.count_chunks(chunk_filter) == expected
+    assert calls == [store._filter_sql(chunk_filter)]
+
+
+def test_count_chunks_degraded_face_takes_sql_without_building(tmp_path, embedder, monkeypatch):
+    store, _scores = _face_store(tmp_path)
+    _write(store, embedder, _make("a1", "alpha"))
+    _write(store, embedder, _make("a2", "beta"))
+    assert store.face is not None
+    store._face = None
+    rebuilds = store.face_rebuilds
+    build_calls: list[str] = []
+
+    def forbidden_build() -> Any:
+        build_calls.append("build")
+        raise AssertionError("count_chunks must not build a face")
+
+    monkeypatch.setattr(store, "_build_face", forbidden_build)
+    chunk_filter = ChunkFilter(profile_id="alice")
+    expected = store.list_chunks(chunk_filter, Page(limit=10)).total
+    calls: list[str] = []
+    original = store._count_where
+
+    def recording(where: str) -> int:
+        calls.append(where)
+        return original(where)
+
+    monkeypatch.setattr(store, "_count_where", recording)
+    assert store.count_chunks(chunk_filter) == expected == 2
+    assert calls == [store._filter_sql(chunk_filter)]
+    assert build_calls == []
+    assert store.face is None
+    assert store.face_rebuilds == rebuilds
+    assert store.face_failures == 0
+
+
+def test_count_chunks_band_failure_takes_sql(tmp_path, embedder, monkeypatch):
+    store, _scores = _face_store(tmp_path)
+    _write(store, embedder, _make("a1", "alpha"))
+    assert store.face is not None
+    store._band_failures = 1
+    chunk_filter = ChunkFilter(profile_id="alice")
+    calls: list[str] = []
+    original = store._count_where
+
+    def recording(where: str) -> int:
+        calls.append(where)
+        return original(where)
+
+    monkeypatch.setattr(store, "_count_where", recording)
+    assert store.count_chunks(chunk_filter) == 1
+    assert calls == [store._filter_sql(chunk_filter)]
+    assert store._band_failures == 1
+
+
+def test_count_chunks_follows_foreign_writes_after_the_window(tmp_path, embedder):
+    clock = _Clock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha"))
+    _write(store, embedder, _make("a2", "beta"))
+    _write(store, embedder, _make("b1", "gamma", profile_id="bob"))
+    uri = tmp_path / "chunks.lance"
+
+    def foreign_upsert(chunk_id: str, text: str = "foreign", *, profile_id: str = "alice") -> None:
+        other = LanceDbEmbeddedStore(uri=uri, dimensions=_DIM)
+        stamp = _make(chunk_id, text, profile_id=profile_id)
+        vector = embedder.embed(text)
+        other.upsert_chunk(stamp, vector.dense, vector.sparse)
+        seed_score(scores, stamp)
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+
+    foreign_upsert("a3")
+    clock.now += 0.5
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert store.face_rebuilds == 1
+    clock.now += 0.6
+    assert _assert_profile_count(store, "alice", 3) == 3
+    assert store.face_rebuilds == 2
+
+    foreign_upsert("a1", "moved to bob", profile_id="bob")
+    clock.now += 0.5
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+    assert store.count_chunks(ChunkFilter(profile_id="bob")) == 1
+    assert store.face_rebuilds == 2
+    clock.now += 0.6
+    assert _assert_profile_count(store, "alice", 2) == 2
+    assert _assert_profile_count(store, "bob", 2) == 2
+    assert store.face_rebuilds == 3
+
+    other = LanceDbEmbeddedStore(uri=uri, dimensions=_DIM)
+    other.delete_chunk("a2")
+    clock.now += 0.5
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert store.face_rebuilds == 3
+    clock.now += 0.6
+    assert _assert_profile_count(store, "alice", 1) == 1
+    assert _assert_profile_count(store, "bob", 2) == 2
+    assert store.face_rebuilds == 4
+
+
+def test_count_chunks_probe_failure_falls_back_to_sql(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, _scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha"))
+    chunk_filter = ChunkFilter(profile_id="alice")
+    assert store.count_chunks(chunk_filter) == 1
+    checked = store._face_checked_at
+
+    class _BrokenDb:
+        def open_table(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("probe unavailable")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_db, name)
+
+    real_db = store._db
+    monkeypatch.setattr(store, "_db", _BrokenDb())
+    clock.now += 2.0
+    calls: list[str] = []
+    original = store._count_where
+
+    def recording(where: str) -> int:
+        calls.append(where)
+        return original(where)
+
+    monkeypatch.setattr(store, "_count_where", recording)
+    assert store.count_chunks(chunk_filter) == 1
+    assert calls == [store._filter_sql(chunk_filter)]
+    assert store._face_checked_at == checked
+
+    clock.now += 2.0
+
+    def explode() -> Any:
+        raise RuntimeError("face check unavailable")
+
+    monkeypatch.setattr(store, "_current_face", explode)
+    assert store.count_chunks(chunk_filter) == 1
+    assert calls[-1] == store._filter_sql(chunk_filter)
+
+
+def test_count_chunks_fails_open_after_a_failed_rebuild(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha"))
+    _write(store, embedder, _make("a2", "beta"))
+    other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    chunk_filter = ChunkFilter(profile_id="alice")
+    assert store.count_chunks(chunk_filter) == 2
+    assert store.face is not None
+    assert store.face.count_profile("alice") == 2
+
+    foreign = _make("a3", "gamma")
+    vector = embedder.embed("gamma")
+    other.upsert_chunk(foreign, vector.dense, vector.sparse)
+    seed_score(scores, foreign)
+    clock.now += 2.0
+
+    original_build = store._build_face
+    attempts: list[int] = []
+
+    def flaky_build() -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("simulated rebuild failure")
+        return original_build()
+
+    monkeypatch.setattr(store, "_build_face", flaky_build)
+    assert store.count_chunks(chunk_filter) == 3
+    assert len(attempts) == 1
+    assert store.list_chunks(chunk_filter, Page(limit=10)).total == 3
+    assert store.face is not None
+    assert store.face.count_profile("alice") == 2
+    assert store.face_rebuilds == 1
+
+    clock.now += 0.5
+    assert store.count_chunks(chunk_filter) == 3
+    assert store.list_chunks(chunk_filter, Page(limit=10)).total == 3
+    assert len(attempts) == 1
+
+    clock.now += 1.0
+    assert store.count_chunks(chunk_filter) == 3
+    assert len(attempts) == 2
+    assert store.face_rebuilds == 2
+    assert store.face is not None
+    assert store.face.count_profile("alice") == 3
+
+
+def test_count_chunks_score_split_guard_applies_when_face_serves(tmp_path, embedder, monkeypatch):
+    store, _scores = _face_store(tmp_path)
+    _write(store, embedder, _make("a1", "alpha"))
+    _write(store, embedder, _make("a2", "beta"))
+    assert store.face is not None
+    calls: list[str] = []
+    original = store._count_where
+
+    def recording(where: str) -> int:
+        calls.append(where)
+        return original(where)
+
+    monkeypatch.setattr(store, "_count_where", recording)
+    monkeypatch.setattr(store, "_scores", None)
+    with pytest.raises(StorageVersionError):
+        store.count_chunks(ChunkFilter(profile_id="alice"))
+    assert calls == []
+    assert store.count_chunks(ChunkFilter(profile_id="nobody")) == 0
+    assert calls == []
+
+
 # ---------------------------------------------------------------- concurrent writes
 
 
