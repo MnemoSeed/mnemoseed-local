@@ -1313,6 +1313,212 @@ def test_count_chunks_score_split_guard_applies_when_face_serves(tmp_path, embed
     assert calls == []
 
 
+# ------------------------------------------- searched face snapshot reuse
+
+
+def _search_hits(
+    store: LanceDbEmbeddedStore, embedder: SyntheticEmbedder, profile_id: str = "alice"
+) -> list[Any]:
+    query = embedder.embed("alpha beta")
+    return store.search(query.dense, query.sparse, ChunkFilter(profile_id=profile_id), top_k=5)
+
+
+def _foreign_upsert(
+    tmp_path: Any,
+    scores: ScoreStore,
+    embedder: SyntheticEmbedder,
+    chunk_id: str,
+    text: str = "foreign alpha",
+    *,
+    profile_id: str = "alice",
+) -> None:
+    other = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    stamp = _make(chunk_id, text, profile_id=profile_id)
+    vector = embedder.embed(text)
+    other.upsert_chunk(stamp, vector.dense, vector.sparse)
+    seed_score(scores, stamp)
+
+
+def _fresh_profile_count(tmp_path: Any, scores: ScoreStore, profile_id: str = "alice") -> int:
+    """The profile's count from a store opened now, so the SQL path reads the store's latest."""
+    fresh = LanceDbEmbeddedStore(uri=tmp_path / "chunks.lance", dimensions=_DIM)
+    fresh.attach_scores(scores)
+    return fresh.count_chunks(ChunkFilter(profile_id=profile_id))
+
+
+def _watch_count_reads(store: LanceDbEmbeddedStore, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every table open and SQL count a read pays for."""
+    calls: list[str] = []
+    real_db = store._db
+
+    class _WatchingDb:
+        def open_table(self, *args: Any, **kwargs: Any) -> Any:
+            calls.append("open_table")
+            return real_db.open_table(*args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_db, name)
+
+    original = store._count_where
+
+    def recording(where: str) -> int:
+        calls.append("count_where")
+        return original(where)
+
+    monkeypatch.setattr(store, "_db", _WatchingDb())
+    monkeypatch.setattr(store, "_count_where", recording)
+    return calls
+
+
+def test_count_chunks_reuses_the_face_the_search_served(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, _scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.95
+    assert _search_hits(store, embedder)
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.9
+    calls = _watch_count_reads(store, monkeypatch)
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert calls == []
+    assert store._face_checked_at == 1000.0
+
+    _write(store, embedder, _make("a3", "delta epsilon"))
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+    assert calls == []
+    assert store._face_checked_at == 1000.0
+
+
+def test_count_chunks_probes_again_after_the_reuse_window(tmp_path, embedder):
+    clock = _Clock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    clock.now += 0.95
+    assert _search_hits(store, embedder)
+    _foreign_upsert(tmp_path, scores, embedder, "a3")
+    clock.now += 0.9
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+
+    clock.now += 1.1
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+    assert store._face_checked_at == clock.now
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+
+
+def test_count_chunks_serves_the_searched_snapshot_inside_the_store_window(tmp_path, embedder):
+    clock = _Clock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.9
+    assert _search_hits(store, embedder)
+    assert store._face_checked_at == 1000.0
+    _foreign_upsert(tmp_path, scores, embedder, "a3")
+    clock.now += 0.6
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+
+    clock.now += 1.2
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == _fresh_profile_count(tmp_path, scores) == 3
+
+
+def test_count_chunks_anchors_the_reuse_window_at_the_search_return(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, _scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    admit = store._admit_ids
+
+    def slow_admit(face: Any, admission: Any) -> list[str]:
+        ids = admit(face, admission)
+        clock.now += 2.0
+        return ids
+
+    monkeypatch.setattr(store, "_admit_ids", slow_admit)
+    assert _search_hits(store, embedder)
+    calls = _watch_count_reads(store, monkeypatch)
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert calls == []
+
+
+def test_count_chunks_reuses_only_the_face_the_search_served(tmp_path, embedder):
+    clock = _Clock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    clock.now += 0.2
+    store._face_checked_at = 0.0
+    store._face = store._rebuild_face("test")
+    rebuilds = store.face_rebuilds
+    _foreign_upsert(tmp_path, scores, embedder, "a3")
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+    assert store.face_rebuilds == rebuilds + 1
+    assert store._face_checked_at == clock.now
+
+
+def test_count_chunks_reuses_a_fresh_stamp_without_building(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, _scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    clock.now += 0.2
+    builds: list[str] = []
+
+    def poisoned_build() -> Any:
+        builds.append("build")
+        raise AssertionError("a reused snapshot must not build a face")
+
+    monkeypatch.setattr(store, "_build_face", poisoned_build)
+    calls = _watch_count_reads(store, monkeypatch)
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert builds == []
+    assert calls == []
+
+
+def test_count_chunks_keeps_the_version_guard_on_the_reused_snapshot(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    clock.now += 0.2
+    _foreign_upsert(tmp_path, scores, embedder, "a3")
+    store._table.checkout_latest()
+    assert int(store._table.version) != int(store._face_version)
+    calls = _watch_count_reads(store, monkeypatch)
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+    assert calls == ["count_where"]
+
+
+def test_count_chunks_takes_sql_when_the_band_failed_after_a_search(tmp_path, embedder, monkeypatch):
+    clock = _Clock()
+    store, _scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    clock.now += 0.2
+    store._band_failures = 1
+    calls = _watch_count_reads(store, monkeypatch)
+
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert calls == ["count_where"]
+    assert store._band_failures == 1
+
+
 # ---------------------------------------------------------------- concurrent writes
 
 
