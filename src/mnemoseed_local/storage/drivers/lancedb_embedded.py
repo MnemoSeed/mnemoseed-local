@@ -479,10 +479,9 @@ class LanceDbEmbeddedStore:
         self._face: VectorFace | None = None
         self._face_version = 0
         self._face_checked_at = 0.0
-        # The face the last search on this store served, held weakly so a
-        # rebuild's predecessor is not kept alive, and the clock it returned at.
-        self._served_face: weakref.ref[VectorFace] | None = None
-        self._served_face_at = 0.0
+        # The face the last search on this store served, held weakly, and the
+        # clock it returned at, published as one record.
+        self._served: tuple[weakref.ref[VectorFace], float] | None = None
         self._face_rebuilds = 0
         self._face_build_failures = 0
         self._face_retry_at = 0.0
@@ -1258,9 +1257,9 @@ class LanceDbEmbeddedStore:
         any failed check along the face path fall back to the table's exact SQL
         count. A standalone count sees a foreign writer's rows after at most the
         one-second store check; a count that follows a search answers from the
-        snapshot that search served, so a foreign writer's rows reach it after at
-        most two such intervals plus the search's own duration. The score-split
-        guard applies to both paths.
+        snapshot that search served, so a foreign writer's rows reach it no later
+        than the face's last store check plus two such intervals and that
+        search's own duration. The score-split guard applies to both paths.
         """
         total = self._face_profile_count(filter)
         if total is None:
@@ -1283,9 +1282,13 @@ class LanceDbEmbeddedStore:
             return None
         try:
             face = self._face
-            served = self._served_face() if self._served_face is not None else None
-            if not (served is face and self._clock() - self._served_face_at < rebuild_interval_s()):
+            record = self._served
+            if record is None:
                 face = self._current_face()
+            else:
+                served_face, served_at = record
+                if not (served_face() is face and self._clock() - served_at < rebuild_interval_s()):
+                    face = self._current_face()
             if int(self._face_version) != int(self._table.version):
                 return None
             return face.count_profile(filter.profile_id)
@@ -2386,17 +2389,15 @@ class LanceDbEmbeddedStore:
         self._face_version = int(self._table.version)
 
     def _note_served_face(self) -> None:
-        """Record the face the search that just returned served.
+        """Publish the face the search that just returned served, with the clock it returned at.
 
-        The reference is written before the timestamp: a reader that sees the
-        new face with the older time under-reports the window instead of
-        widening it.
+        Both elements are evaluated before the single store, so a stalled writer
+        can only ever publish its own face with its own search's stamp.
         """
         face = self._face
         if face is None:
             return
-        self._served_face = weakref.ref(face)
-        self._served_face_at = self._clock()
+        self._served = (weakref.ref(face), self._clock())
 
     def _current_face(self) -> VectorFace:
         """The face, re-checked against the store at most once a second.

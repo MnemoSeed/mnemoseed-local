@@ -28,6 +28,7 @@ from mnemoseed_local.storage.ports import (
 )
 from mnemoseed_local.storage.registry import VECTOR_DRIVERS, register
 from mnemoseed_local.storage.score_store import ScoreStore
+from mnemoseed_local.storage.vector_face import rebuild_interval_s
 from mnemoseed_local.storage.version_gate import StorageVersionError
 
 
@@ -1450,15 +1451,24 @@ def test_count_chunks_anchors_the_reuse_window_at_the_search_return(tmp_path, em
     assert calls == []
 
 
-def test_count_chunks_reuses_only_the_face_the_search_served(tmp_path, embedder):
+def test_count_chunks_reuses_only_the_face_the_search_served(tmp_path, embedder, monkeypatch):
     clock = _Clock()
     store, scores = _face_store(tmp_path, clock=clock)
     _write(store, embedder, _make("a1", "alpha beta"))
     _write(store, embedder, _make("a2", "beta gamma"))
     assert _search_hits(store, embedder)
-    clock.now += 0.2
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.95
+    assert _search_hits(store, embedder)
+    clock.now += 0.9
+    calls = _watch_count_reads(store, monkeypatch)
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert calls == []
+
+    superseded = store._face
     store._face_checked_at = 0.0
     store._face = store._rebuild_face("test")
+    assert superseded is not store._face
     rebuilds = store.face_rebuilds
     _foreign_upsert(tmp_path, scores, embedder, "a3")
 
@@ -1473,7 +1483,11 @@ def test_count_chunks_reuses_a_fresh_stamp_without_building(tmp_path, embedder, 
     _write(store, embedder, _make("a1", "alpha beta"))
     _write(store, embedder, _make("a2", "beta gamma"))
     assert _search_hits(store, embedder)
-    clock.now += 0.2
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.95
+    assert _search_hits(store, embedder)
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.9
     builds: list[str] = []
 
     def poisoned_build() -> Any:
@@ -1484,6 +1498,7 @@ def test_count_chunks_reuses_a_fresh_stamp_without_building(tmp_path, embedder, 
     calls = _watch_count_reads(store, monkeypatch)
 
     assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert store._face_checked_at == 1000.0
     assert builds == []
     assert calls == []
 
@@ -1494,10 +1509,13 @@ def test_count_chunks_keeps_the_version_guard_on_the_reused_snapshot(tmp_path, e
     _write(store, embedder, _make("a1", "alpha beta"))
     _write(store, embedder, _make("a2", "beta gamma"))
     assert _search_hits(store, embedder)
-    clock.now += 0.2
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.95
+    assert _search_hits(store, embedder)
     _foreign_upsert(tmp_path, scores, embedder, "a3")
     store._table.checkout_latest()
     assert int(store._table.version) != int(store._face_version)
+    clock.now += 0.9
     calls = _watch_count_reads(store, monkeypatch)
 
     assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
@@ -1510,13 +1528,115 @@ def test_count_chunks_takes_sql_when_the_band_failed_after_a_search(tmp_path, em
     _write(store, embedder, _make("a1", "alpha beta"))
     _write(store, embedder, _make("a2", "beta gamma"))
     assert _search_hits(store, embedder)
-    clock.now += 0.2
+    assert store._face_checked_at == 1000.0
+    clock.now += 0.95
+    assert _search_hits(store, embedder)
+    clock.now += 0.9
     store._band_failures = 1
     calls = _watch_count_reads(store, monkeypatch)
 
     assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
     assert calls == ["count_where"]
     assert store._band_failures == 1
+
+    store._band_failures = 0
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert calls == ["count_where"]
+
+
+def test_count_chunks_probes_at_the_documented_two_interval_plus_search_duration_bound(
+    tmp_path, embedder, monkeypatch
+):
+    interval = rebuild_interval_s()
+    duration = 2.0
+    eps = 0.01
+    clock = _Clock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    last_check = store._face_checked_at
+    assert last_check == 1000.0
+    _foreign_upsert(tmp_path, scores, embedder, "a3")
+    admit = store._admit_ids
+
+    def slow_admit(face: Any, admission: Any) -> list[str]:
+        ids = admit(face, admission)
+        clock.now += duration
+        return ids
+
+    monkeypatch.setattr(store, "_admit_ids", slow_admit)
+    clock.now = last_check + interval - 0.001
+    assert _search_hits(store, embedder)
+    bound = last_check + 2.0 * interval + duration
+    calls = _watch_count_reads(store, monkeypatch)
+
+    clock.now = bound - eps
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 2
+    assert calls == []
+    assert store._face_checked_at == last_check
+
+    clock.now = bound + eps
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == 3
+    assert calls == ["open_table"]
+    assert store._face_checked_at == clock.now
+    assert store.count_chunks(ChunkFilter(profile_id="alice")) == _fresh_profile_count(tmp_path, scores) == 3
+
+
+class _ServedRaceClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.armed = False
+        self.paused = threading.Event()
+        self.release = threading.Event()
+        self._publisher_calls = 0
+
+    def __call__(self) -> float:
+        if self.armed and threading.current_thread().name == "search-a":
+            self._publisher_calls += 1
+            if self._publisher_calls == 2:
+                self.paused.set()
+                if not self.release.wait(10.0):
+                    raise TimeoutError("the stalled search was never released")
+                return 1010.0
+        return self.now
+
+
+def test_count_chunks_probes_past_the_bound_when_two_searches_overlap(tmp_path, embedder):
+    clock = _ServedRaceClock()
+    store, scores = _face_store(tmp_path, clock=clock)
+    _write(store, embedder, _make("a1", "alpha beta"))
+    _write(store, embedder, _make("a2", "beta gamma"))
+    assert _search_hits(store, embedder)
+    assert store._face_checked_at == 1000.0
+    query = embedder.embed("alpha beta")
+    chunk_filter = ChunkFilter(profile_id="alice")
+    clock.now = 1000.5
+    clock.armed = True
+    errors: list[BaseException] = []
+
+    def run_a() -> None:
+        try:
+            store.search(query.dense, query.sparse, chunk_filter, top_k=5)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=run_a, name="search-a")
+    thread_a.start()
+    assert clock.paused.wait(10.0)
+    _foreign_upsert(tmp_path, scores, embedder, "a3")
+    clock.now = 1002.0
+    assert _search_hits(store, embedder)
+    clock.now = 1002.1
+    _foreign_upsert(tmp_path, scores, embedder, "a4")
+    clock.release.set()
+    thread_a.join(10.0)
+    assert not thread_a.is_alive()
+    assert errors == []
+    clock.now = 1010.5
+    assert clock.now - 1002.0 > 2.0 * rebuild_interval_s()
+    assert store.count_chunks(chunk_filter) == _fresh_profile_count(tmp_path, scores) == 4
+    assert store._face_checked_at == clock.now
 
 
 # ---------------------------------------------------------------- concurrent writes
