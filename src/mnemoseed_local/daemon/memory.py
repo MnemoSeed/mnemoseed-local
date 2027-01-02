@@ -1415,12 +1415,19 @@ class MemoryService:
         closed to it — a transcription never rewrites a verbatim entry.
         B2.7: every branch persists the standing ``rules`` on the chunk
         (``rules_json``) — the driver merges them by identity on a re-upsert, so
-        a near-duplicate re-pin never drops rules."""
+        a near-duplicate re-pin never drops rules. Exact raw text under the
+        profile resolves identity before the geometric probe, so a verbatim
+        re-pin reinforces at any embedding drift."""
         self._residue_cache.pop(profile_id, None)
         now = time.time()
         rules_dicts = [rule.model_dump() for rule in rules] if rules else []
-        extracted = self._cues.extract(text)
         vector = self._stores.vector
+        exact = vector.find_exact_text(profile_id, text)
+        if exact is not None:
+            if NearDuplicateChecker().check(text, exact.text) is ConsistencyVerdict.CONFLICT:
+                return self._flag_stored_conflict(exact, rules_dicts, profile_id=profile_id, actor=actor)
+            return self._reinforce_stored_chunk(exact, rules_dicts, now, profile_id=profile_id, actor=actor)
+        extracted = self._cues.extract(text)
         embedded = self._stores.embed.embed(text)
         config = WriteConfig()
         stamp = ChunkStamp(
@@ -1454,42 +1461,9 @@ class MemoryService:
         hit = band[0]
         verdict = NearDuplicateChecker().check(stamp.text, hit.text)
         if verdict is ConsistencyVerdict.CONFLICT:
-            # A real statement contradiction is never silently overwritten: the
-            # stored text stands and the explicit adjudication flag goes up.
-            hit_emb = self._stores.embed.embed(hit.text)
-            vector.upsert_chunk(
-                hit.model_copy(update={"rules": rules_dicts}),
-                hit_emb.dense,
-                hit_emb.sparse,
-            )
-            vector.update_chunk_state([hit.chunk_id], needs_reconcile=True)
-            self._audit(
-                profile_id,
-                "remember",
-                {"chunk_id": hit.chunk_id, "profile_id": profile_id, "outcome": "needs_reconcile"},
-                actor=actor,
-            )
-            return {"outcome": "needs_reconcile", "chunk_id": hit.chunk_id}
+            return self._flag_stored_conflict(hit, rules_dicts, profile_id=profile_id, actor=actor)
         if hit.text == text:
-            # Identical wording is the strongest consistency evidence there is:
-            # the pre-existing pure reinforcement applies at any band strength.
-            rebound = min(1.0, hit.decay_weight + config.reinforce_bonus)
-            hit_emb = self._stores.embed.embed(hit.text)
-            vector.upsert_chunk(
-                hit.model_copy(
-                    update={"decay_weight": rebound, "last_reinforced": now, "rules": rules_dicts}
-                ),
-                hit_emb.dense,
-                hit_emb.sparse,
-            )
-            self._record_score(hit, decay_weight=rebound, last_reinforced=now)
-            self._audit(
-                profile_id,
-                "remember",
-                {"chunk_id": hit.chunk_id, "profile_id": profile_id, "outcome": "reinforced"},
-                actor=actor,
-            )
-            return {"outcome": "reinforced", "chunk_id": hit.chunk_id}
+            return self._reinforce_stored_chunk(hit, rules_dicts, now, profile_id=profile_id, actor=actor)
         if stamp.provenance.source != EXPLICIT_PIN_SOURCE or hit.provenance.source != EXPLICIT_PIN_SOURCE:
             # Supersede is flashbulb-class only, and symmetric: the branch is
             # open to an incoming pin hitting a stored pin, and to nothing else.
@@ -1542,6 +1516,61 @@ class MemoryService:
             actor=actor,
         )
         return {"outcome": "superseded", "chunk_id": hit.chunk_id}
+
+    def _flag_stored_conflict(
+        self,
+        hit: ChunkStamp,
+        rules_dicts: list[dict[str, Any]],
+        *,
+        profile_id: str,
+        actor: str,
+    ) -> dict[str, Any]:
+        """A real statement contradiction is never silently overwritten: the
+        stored text stands and the explicit adjudication flag goes up."""
+        vector = self._stores.vector
+        hit_emb = self._stores.embed.embed(hit.text)
+        vector.upsert_chunk(
+            hit.model_copy(update={"rules": rules_dicts}),
+            hit_emb.dense,
+            hit_emb.sparse,
+        )
+        vector.update_chunk_state([hit.chunk_id], needs_reconcile=True)
+        self._audit(
+            profile_id,
+            "remember",
+            {"chunk_id": hit.chunk_id, "profile_id": profile_id, "outcome": "needs_reconcile"},
+            actor=actor,
+        )
+        return {"outcome": "needs_reconcile", "chunk_id": hit.chunk_id}
+
+    def _reinforce_stored_chunk(
+        self,
+        hit: ChunkStamp,
+        rules_dicts: list[dict[str, Any]],
+        now: float,
+        *,
+        profile_id: str,
+        actor: str,
+    ) -> dict[str, Any]:
+        """Identical wording is the strongest consistency evidence there is: the
+        stored chunk rebounds in place at any band strength. Provenance stands
+        untouched — reinforcement is never a text write."""
+        vector = self._stores.vector
+        rebound = min(1.0, hit.decay_weight + WriteConfig().reinforce_bonus)
+        hit_emb = self._stores.embed.embed(hit.text)
+        vector.upsert_chunk(
+            hit.model_copy(update={"decay_weight": rebound, "last_reinforced": now, "rules": rules_dicts}),
+            hit_emb.dense,
+            hit_emb.sparse,
+        )
+        self._record_score(hit, decay_weight=rebound, last_reinforced=now)
+        self._audit(
+            profile_id,
+            "remember",
+            {"chunk_id": hit.chunk_id, "profile_id": profile_id, "outcome": "reinforced"},
+            actor=actor,
+        )
+        return {"outcome": "reinforced", "chunk_id": hit.chunk_id}
 
     def _record_score(
         self,

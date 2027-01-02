@@ -116,11 +116,13 @@ flowchart LR
 
 | 子情形 | 行为 | 现状对照 |
 |---|---|---|
-| 文本逐字相同 | 就地回弹刷新——判定**先于带强**：任何带强（含弱带）的逐字重钉都走纯强化，不产生自我取代事件 | 原设计仅强相似带回弹；弱带逐字重钉曾误标 superseded |
+| 文本逐字相同 | 就地回弹刷新——身份**先于几何探针**按原始全文精确解析（同 profile 精确匹配）：逐字重钉在任何向量漂移下都走纯强化，不产生自我取代事件，也不新建第二条 | 原设计仅强相似带回弹；弱带逐字重钉曾误标 superseded；漂移出带外的逐字重钉曾重复建行 |
 | 文本判定冲突 | 在同一实体上标 needs_reconcile（不变）——真正的说法矛盾留给显式裁决，不静默覆盖 | 不变 |
 | 判定一致但换措辞（含强相似带） | **就地替换**——同 chunk_id upsert 新 verbatim 文本 + 权重回弹刷新 + 向既有 `provenance.history` 追加一条 `ProvenanceEvent(action="superseded", ...)`。原表把"强相似 ∧ 一致"归入纯回弹，实现批修正为替换 | 原表该格为"就地回弹刷新" |
 
 类边界红线（QA BLOCKER 修复语义）：替换分支只对**钉住类**开放——带内命中的是普通捕获 chunk 时一律落为新 chunk，捕获的 verbatim 会话文本永不被钉住路径改写（provenance 保持 capture 籍不动）。
+
+实现注记（精确文本身份）：`remember()` 在嵌入与探针之前先按原始全文（不折叠大小写、不裁剪首尾空白）在同 profile 内精确查找既有 chunk；命中后仍先做冲突判定——冲突标 needs_reconcile，否则就地回弹并合并 standing rules。精确分支只对命中文本嵌入一次，重写向量以保留 sparse 列。
 
 - action 词汇表已有 `superseded` 值（`schema/stamp.py:55`）；首条 created 事件在钉入时生成（`memory.py:538`），修订史追加在同一条链上，不建第二实体;
 - superseded 事件的 detail 携带 `{superseded_text, superseded_at}`：被替换原文退居 provenance 史（append-only 红线兑现"原文永不销毁"），搜索面上只剩最新版本；
