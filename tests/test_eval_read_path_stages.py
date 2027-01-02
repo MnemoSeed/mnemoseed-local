@@ -52,6 +52,12 @@ _FIXTURE_STAGED_SHARE = 0.5
 _SUM_TOLERANCE_FLOOR_MS = 1.0
 _SUM_TOLERANCE_SHARE = 0.05
 
+#: The stage whose clock this fixture leaves at zero: the store re-check is throttled once per second.
+_THROTTLED_STAGES = frozenset({"face_check"})
+
+#: The staged milliseconds a scripted pass reports for every stage.
+_SCRIPTED_STAGE_MS = 1.0
+
 
 def _stamp(chunk_id: str) -> ChunkStamp:
     return ChunkStamp(
@@ -85,24 +91,38 @@ def _write_config(tmp_path: Path) -> None:
 _PROBE_TEXT = "the corpus says " * 20
 
 
-def _boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, padded: bool = False) -> object:
+def _boot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    padded: bool = False,
+    rows: int = _ROWS,
+    batched: bool = False,
+) -> object:
     """A tiny home whose weights are current, so the gate and the hits are real.
 
-    ``padded`` gives every chunk the probe-length text the selector needs.
+    ``padded`` gives every chunk the probe-length text the selector needs;
+    ``batched`` seeds the rows in one commit instead of one fragment each.
     """
     _write_config(tmp_path)
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     stores = build_stores(load_config(tmp_path / "config.toml"))
     driver = stores.vector.inner  # type: ignore[attr-defined]
-    for index in range(_ROWS):
+    entries: list[tuple[ChunkStamp, list[float], SparseVector | None]] = []
+    for index in range(rows):
         vector = [0.0] * _DIM
         vector[index % _DIM] = 1.0
         stamp = _stamp(f"c{index}")
         if padded:
             stamp = stamp.model_copy(update={"text": f"{_PROBE_TEXT} {index}"})
-        driver.upsert_chunk(stamp, vector, None)
+        entries.append((stamp, vector, None))
+    if batched:
+        driver.upsert_chunks(entries)
+    else:
+        for chunk, vector, sparse in entries:
+            driver.upsert_chunk(chunk, vector, sparse)
     driver._scores.record_new(  # noqa: SLF001 - the weights the ranking joins
-        [ScoreUpdate(chunk_id=f"c{index}", decay_weight=1.0, last_reinforced=1.0) for index in range(_ROWS)]
+        [ScoreUpdate(chunk_id=f"c{index}", decay_weight=1.0, last_reinforced=1.0) for index in range(rows)]
     )
     driver.select_recall_path(RECALL_PATH_SPLIT)
     return stores
@@ -235,6 +255,56 @@ def test_the_record_carries_real_hits_and_matches_the_staged_pass(
     assert record["sum_check"]["tolerance_ms"] == round(
         max(_SUM_TOLERANCE_FLOOR_MS, _SUM_TOLERANCE_SHARE * total_p50), 3
     )
+
+
+def test_the_measured_record_prices_every_clocked_stage_and_the_throttled_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each clocked stage costs something; the throttled re-check is priced by its probe."""
+    rows = 200
+    stores = _boot(tmp_path, monkeypatch, rows=rows, batched=True)
+
+    record = stages.measure_stores(
+        stores, rows=rows, queries=2, repeats=1, probes=["body of c1", "body of c3"]
+    )
+
+    assert record["stage_order"] == list(stages.STAGES)
+    clocked = [name for name in stages.STAGES if name not in _THROTTLED_STAGES]
+    assert len(clocked) == 6
+    for name in clocked:
+        assert float(record["stages"][name]["p50_ms"]) > 0.0, name
+    for name in _THROTTLED_STAGES:
+        assert record["stages"][name]["n"] == record["samples"]
+    assert record["face_probe_ms"] > 0.0
+
+
+@pytest.mark.parametrize("missing", stages.STAGES)
+def test_a_staged_payload_missing_a_stage_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """A payload without any one stage must never become a record."""
+    stores = _boot(tmp_path, monkeypatch)
+
+    def dropped(*args: object, **kwargs: object) -> stages.StagedSearch:
+        return stages.StagedSearch(
+            stages_ms={name: _SCRIPTED_STAGE_MS for name in stages.STAGES if name != missing},
+            total_ms=len(stages.STAGES) * _SCRIPTED_STAGE_MS,
+            hits=(),
+            counts={
+                "admitted_ids": _ROWS,
+                "scored": _ROWS,
+                "gated": _ROWS,
+                "candidates": _ROWS,
+                "hits": 0,
+                "banded": 0,
+            },
+            fallbacks={"sparse_scoring": 0, "sparse_union": 0},
+        )
+
+    monkeypatch.setattr(stages, "staged_search", dropped)
+
+    with pytest.raises(KeyError, match=missing):
+        _single_probe_record(stores)
 
 
 def test_the_fixture_notices_a_staged_pass_that_measured_nothing(
